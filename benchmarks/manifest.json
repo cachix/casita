@@ -270,6 +270,30 @@
       "gate": false
     },
     {
+      "id": "writer_rotations",
+      "measure": "git-closure-writer-rotations",
+      "unit": "rotations",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
+      "id": "written_bytes",
+      "measure": "git-closure-written-bytes",
+      "unit": "bytes",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
+      "id": "peak_rss_bytes",
+      "measure": "git-closure-import-peak-rss-bytes",
+      "unit": "bytes",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
       "id": "throughput_bytes_per_second",
       "measure": "throughput-bytes-per-second",
       "unit": "bytes/second",
@@ -736,6 +760,25 @@
       "default_arguments": ["--counts", "16384", "--file-bytes", "64", "--max-buffered-bytes", "67108864", "--concurrency", "16", "--layout", "packed", "--backend", "local"],
       "profiles": ["smoke", "standard"],
       "correctness": ["exact imported and reused object counts", "blob witnesses exactly as each probe's declared witness policy requires", "exhaustive closure verification", "zero source bytes for warm imports"]
+    },
+    {
+      "id": "git-closure-import-rotation",
+      "suite_id": "native-git",
+      "title": "Local Git closure imports across the first and subsequent writer rotations",
+      "kind": "module",
+      "target": "benchmarks.suites.git_closure_import",
+      "default_arguments": ["--rotation-profile", "--file-bytes", "1024", "--max-buffered-bytes", "67108864", "--concurrency", "16", "--layout", "loose", "--backend", "local"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact imported and reused object counts", "blob witnesses exactly as each probe's declared witness policy requires", "exhaustive closure verification", "zero source bytes for warm imports", "exact cold rotations and no warm or delta rotations for each candidate"]
+    },
+    {
+      "id": "git-closure-import-links",
+      "suite_id": "native-git",
+      "title": "Git closure writer rotation across link publication limits",
+      "kind": "module",
+      "target": "benchmarks.suites.git_closure_links",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact tree imports and shared blob reuse", "exact writer rotations", "complete witnessed closures after collection"]
     },
     {
       "id": "git-closure-audit",

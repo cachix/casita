@@ -14,7 +14,7 @@ import sys
 from collections import defaultdict
 from typing import Any, Iterable, Sequence
 
-from benchmarks.suites import git_closure_audit, git_closure_import, git_ingest_concurrency
+from benchmarks.suites import git_closure_audit, git_closure_import, git_closure_links, git_ingest_concurrency
 from benchmarks.suites import repository as common
 from benchmarks.metrics import MetricRegistryError, load_metric_registry
 
@@ -344,10 +344,14 @@ def normalize_graph_traversal_result(path: pathlib.Path, result: dict[str, Any])
 
 
 GIT_CLOSURE_WORKLOADS = {
+    "casita.git-closure-links.v1": ("git-closure-import-links", git_closure_links.WORKLOAD),
     "casita.git-closure-import.v1": ("git-closure-import", git_closure_import.WORKLOAD),
     "casita.git-closure-audit.v1": ("git-closure-audit", git_closure_audit.WORKLOAD),
 }
 GIT_CLOSURE_COUNTS = (
+    "writer_rotations",
+    "written_bytes",
+    "peak_rss_bytes",
     "imported_objects",
     "reused_objects",
     "source_bytes",

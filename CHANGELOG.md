@@ -163,6 +163,11 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   pins or newer descendants.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
+- `Repository::import` limits how many Git closure publications accumulate
+  on one staging pin. After eight publications it finishes the current
+  decoded group and replaces the writer if another group arrives. A read
+  hold protects earlier publications. Imports into a caller's
+  `MutationSession` keep that session's writer.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
   larger individual chunks run alone. A lone chunk of at most 4 KiB
   is hashed inline.
