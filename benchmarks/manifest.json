@@ -246,6 +246,30 @@
       "gate": true
     },
     {
+      "id": "peak_writer_objects",
+      "measure": "peak-writer-objects",
+      "unit": "objects",
+      "direction": "lower",
+      "comparison": "exact",
+      "gate": true
+    },
+    {
+      "id": "mutation_admissions",
+      "measure": "mutation-admissions",
+      "unit": "admissions",
+      "direction": "lower",
+      "comparison": "exact",
+      "gate": true
+    },
+    {
+      "id": "mutation_collections",
+      "measure": "mutation-collections",
+      "unit": "collections",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
       "id": "throughput_bytes_per_second",
       "measure": "throughput-bytes-per-second",
       "unit": "bytes/second",
@@ -643,6 +667,16 @@
         "smoke",
         "standard"
       ]
+    },
+    {
+      "id": "mutation-rotation",
+      "suite_id": "state-and-publication",
+      "title": "Writer rotation, pin bounds and maintenance admission at eight-publication boundaries",
+      "kind": "module",
+      "target": "benchmarks.suites.mutation_rotation",
+      "profiles": ["smoke", "standard"],
+      "publication_counts": [7, 8, 9, 16, 17],
+      "correctness": ["exact bytes after collection", "per-writer pin bounds", "admission counts", "final pin release"]
     },
     {
       "id": "filesystem-outputs",

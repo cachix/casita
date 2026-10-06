@@ -237,8 +237,9 @@ impl<'session, PS: BlobStore, SS: MetadataStore> Importer<crate::MutationSession
     type Report = GitClosureImportReport;
     type Error = GitClosureImportError;
 
-    /// The receiving session retains the imported closures. Acquire a reader
-    /// or publish roots before dropping it.
+    /// The receiving session retains the imported closures until its next
+    /// successful rotation or until it is dropped. Acquire a reader or
+    /// publish roots before either event to keep the closures live.
     async fn import(
         self,
         session: &crate::MutationSession<'session, PS, SS>,

@@ -106,8 +106,8 @@ where
         roots: &[ObjectKey],
         pending: PendingGitWitnesses,
     ) -> Result<ProvenGitClosures<'s, 'r, PS, SS>, RepositoryError> {
-        // Retained for the session, not a snapshot: proofs taken against this
-        // one stay valid for every later witness commit.
+        // The proof borrows the current writer, so its pin protects the
+        // selected roots through the last witness commit.
         self.retain_objects(roots.iter().cloned()).await?;
         let pending = pending.keys.freeze().await?;
         if !self.repository.formats.is_builtin() {
