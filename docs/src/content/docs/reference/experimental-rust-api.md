@@ -148,6 +148,14 @@ retention-policy change in the same commit. `expected: None` requires absence;
 `retention: None` preserves the policy. An explicit policy requires a backend
 that supports root retention.
 
+A session keeps every object it published pinned until it ends. `rotate`
+replaces the session's staging pin and payload batch within the same admitted
+operation, without repeating start-of-mutation maintenance or discovery, so a
+long writer can release what earlier publications pinned. Retain published
+objects that must survive independently, for example through a retained
+reader, before rotating. Staged objects must be published or dropped first. A
+failed or cancelled rotation leaves the original session usable.
+
 `publish_closures` verifies staged or existing targets with normal format and
 link checks before atomically publishing records and requested witnesses.
 Staged-object and target counts are each limited by `max_batch_objects`.
