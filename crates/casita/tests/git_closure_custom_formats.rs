@@ -715,6 +715,82 @@ async fn a_repeated_import_completes_witnesses_cancelled_between_batches() {
     }
 }
 
+/// Completeness marking, once started, runs to completion: a cancellation
+/// requested between witness batches is never polled, and every owed
+/// closure is still witnessed.
+#[tokio::test]
+async fn cancellation_requested_during_marking_lets_marking_finish() {
+    const COMMITS: usize = 64;
+    const BATCH: usize = 16;
+    let (source, history) = linear_history(COMMITS);
+    for registry in ["builtin", "custom"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (formats, owed) = match registry {
+            "builtin" => (
+                FormatRegistry::builtin(),
+                BUILTIN_WITNESSES_PER_COMMIT * COMMITS,
+            ),
+            _ => (counting_registry(&calls), 3 * COMMITS),
+        };
+        let entered = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let (store, repository) = witness_repository(
+            WitnessLog {
+                pause: Some((entered.clone(), resume.clone())),
+                ..WitnessLog::new()
+            },
+            formats,
+            BATCH,
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let polled_after_stop = Arc::new(AtomicUsize::new(0));
+        let request = GitClosureImport::new(source.path().join("objects"), [history[0].clone()])
+            .with_cancellation_check({
+                let stop = stop.clone();
+                let polled_after_stop = polled_after_stop.clone();
+                move || {
+                    let stopped = stop.load(Ordering::SeqCst);
+                    if stopped {
+                        polled_after_stop.fetch_add(1, Ordering::SeqCst);
+                    }
+                    stopped
+                }
+            });
+        let importer = repository.clone();
+        let import = tokio::spawn(async move { importer.import(request).await.map(drop) });
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            // The first witness batch is committed and the next is starting.
+            entered.notified().await;
+            stop.store(true, Ordering::SeqCst);
+            resume.notify_one();
+            import.await.unwrap()
+        })
+        .await
+        .expect("witness publication must resume")
+        .unwrap_or_else(|error| panic!("{registry} registry: {error}"));
+        assert_eq!(
+            polled_after_stop.load(Ordering::SeqCst),
+            0,
+            "{registry} registry: marking polled cancellation"
+        );
+        let batches = store.batches();
+        assert!(batches.len() > 1, "{registry} registry: {batches:?}");
+        assert!(
+            batches.iter().all(|&batch| batch <= BATCH),
+            "{registry} registry: {batches:?}"
+        );
+        assert_eq!(batches.iter().sum::<usize>(), owed, "{registry} registry");
+        assert!(all_witnessed(&store, &history).await, "{registry} registry");
+        assert_eq!(
+            repository.verify_closure(&history[0]).await.unwrap(),
+            ClosureStatus::Complete {
+                objects: 3 * COMMITS
+            },
+            "{registry} registry"
+        );
+    }
+}
+
 /// Imports a linear history once, timing the cold import and recording how
 /// many custom link audits it needed. Warm reuse and the exhaustive closure
 /// audit are correctness gates outside the timed region.
