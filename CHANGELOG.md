@@ -25,6 +25,14 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   input before decoding. Closure witnesses are committed in batches of at most
   `max_batch_objects`, and only once the whole selection is proven complete.
   Repeating an interrupted import completes them.
+- `GitClosureImport::with_cancellation_check` stops an import cooperatively
+  between discovery, decoding and object publication batches, between decoded
+  objects, and before completeness marking. Once marking starts, the importer
+  stops polling for cancellation. The experimental API returns
+  `GitClosureImportError::Cancelled` on cancellation. The application API
+  reports the non-retryable `ErrorKind::Cancelled`.
+  Partially imported records stay unrooted without completeness marks, and
+  repeating the import reuses any that collection has not removed.
 
 - `MutationSession::stage_object_reader_with_size` verifies an exact-length
   source while writing it, avoiding a verification reread of the stored payload.

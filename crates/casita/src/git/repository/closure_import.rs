@@ -12,6 +12,7 @@ use gix::odb::HeaderExt;
 
 use crate::ObjectKey;
 use crate::blob::BlobStore;
+use crate::cancellation::Cancellation;
 use crate::git::{GitError, GitObjectFormat, GitObjectKind, git_key_parts};
 use crate::importers::{GitClosureImport, GitClosureImportError, GitClosureImportReport};
 use crate::metadata::MetadataStore;
@@ -63,6 +64,7 @@ struct Source {
     objects: gix::odb::Handle,
     /// Canonically ordered selected roots, for classifying type mismatches.
     roots: Arc<[ObjectKey]>,
+    cancellation: Cancellation,
     decoded_bytes: u64,
 }
 
@@ -72,6 +74,7 @@ impl Source {
         format: GitObjectFormat,
         limit: u64,
         roots: Arc<[ObjectKey]>,
+        cancellation: Cancellation,
     ) -> Result<Self> {
         let object_hash = match format {
             GitObjectFormat::Sha1 => gix::hash::Kind::Sha1,
@@ -91,6 +94,7 @@ impl Source {
         Ok(Self {
             objects,
             roots,
+            cancellation,
             decoded_bytes: 0,
         })
     }
@@ -103,9 +107,10 @@ impl Source {
         payload_limit: u64,
         metadata_limit: u64,
     ) -> Result<Vec<(ObjectKey, Vec<u8>)>> {
-        let mut decoded = Vec::new();
+        let mut decoded = Vec::with_capacity(count.min(pending.len()));
         let mut bytes = 0u64;
         while decoded.len() < count {
+            self.cancellation.check()?;
             let Some(key) = pending.front() else { break };
             let (_, kind, oid) = git_key_parts(key)?;
             let oid = gix::ObjectId::from_bytes_or_panic(oid);
@@ -163,6 +168,7 @@ pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
     session: &MutationSession<'_, PS, SS>,
     request: &GitClosureImport,
 ) -> Result<GitClosureImportReport> {
+    request.cancellation.check()?;
     let repository = session.repository();
     let limits = repository.limits();
     if limits.max_batch_objects == 0 {
@@ -214,10 +220,15 @@ pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
             .await
             .map_err(RepositoryError::from)?;
     }
-    let mut source: Option<Source> = None;
+    let mut source = None;
     let mut staged = Vec::new();
     let mut staged_links = 0usize;
+    let concurrency = request.concurrency.get().min(limits.max_batch_objects);
+    let budget = request.max_buffered_bytes.get();
+    let payload_limit = limits.max_payload_bytes;
+    let metadata_limit = limits.max_metadata_bytes;
     loop {
+        request.cancellation.check()?;
         let mut keys = Vec::new();
         while keys.len() < FRONTIER {
             let Some((_, key)) = queue.pop().await.map_err(RepositoryError::from)? else {
@@ -323,17 +334,8 @@ pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
             .await
             .map_err(RepositoryError::from)?;
         while !missing.is_empty() {
-            let path = request.objects_dir.clone();
-            let concurrency = request.concurrency.get().min(limits.max_batch_objects);
-            let budget = request.max_buffered_bytes.get();
-            let payload_limit = limits.max_payload_bytes;
-            let metadata_limit = limits.max_metadata_bytes;
-            let roots = roots.clone();
-            let (next_source, next_missing, decoded) = tokio::task::spawn_blocking(move || {
-                let mut source = match source.and_then(Source::within_window) {
-                    Some(source) => source,
-                    None => Source::open(path, format, payload_limit, roots)?,
-                };
+            request.cancellation.check()?;
+            let decode = move |mut source: Source| -> Result<_> {
                 let decoded = source.decode(
                     &mut missing,
                     concurrency,
@@ -341,11 +343,29 @@ pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
                     payload_limit,
                     metadata_limit,
                 )?;
-                Ok::<_, GitClosureImportError>((source, missing, decoded))
-            })
-            .await
-            .map_err(source_error)??;
-            source = Some(next_source);
+                // Release a full window on the blocking worker before staging.
+                Ok((source.within_window(), missing, decoded))
+            };
+            let worker = match source {
+                Some(source) => tokio::task::spawn_blocking(move || decode(source)),
+                None => {
+                    let path = request.objects_dir.clone();
+                    let roots = Arc::clone(&roots);
+                    let cancellation = request.cancellation.clone();
+                    tokio::task::spawn_blocking(move || {
+                        decode(Source::open(
+                            path,
+                            format,
+                            payload_limit,
+                            roots,
+                            cancellation,
+                        )?)
+                    })
+                }
+            };
+            let (next_source, next_missing, decoded) = worker.await.map_err(source_error)??;
+            request.cancellation.check()?;
+            source = next_source;
             missing = next_missing;
             report.imported_objects += decoded.len();
             for (_, body) in &decoded {
@@ -373,6 +393,7 @@ pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
                 if staged.len() == limits.max_batch_objects
                     || staged_links >= super::MAX_GIT_IMPORT_BATCH_LINKS
                 {
+                    request.cancellation.check()?;
                     session
                         .publish_unrooted(std::mem::take(&mut staged))
                         .await?;
@@ -382,6 +403,7 @@ pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
         }
     }
     if !staged.is_empty() {
+        request.cancellation.check()?;
         session.publish_unrooted(staged).await?;
     }
     // Only now does every discovered native record have all its canonical
@@ -389,11 +411,10 @@ pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
     // custom registry audits its own before any mark becomes visible.
     // Mark in bounded batches without rereading payloads or retaining an O(N)
     // in-memory inventory. A failed discovery cannot publish any false marks.
-    session
-        .prove_git_closures(&request.roots, pending)
-        .await?
-        .publish()
-        .await?;
+    request.cancellation.check()?;
+    let proof = session.prove_git_closures(&request.roots, pending).await?;
+    request.cancellation.check()?;
+    proof.publish().await?;
     Ok(report)
 }
 
@@ -443,6 +464,7 @@ mod tests {
             GitObjectFormat::Sha1,
             limit,
             roots.into(),
+            Cancellation::never(),
         )
         .unwrap()
     }

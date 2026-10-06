@@ -50,6 +50,16 @@ only once the whole selection is proven complete; repeating an interrupted
 import completes them. Report counters describe work performed and reuse
 boundaries, not the size of the complete reachable graph.
 
+`with_cancellation_check` polls a callback between discovery, decoding and
+object publication batches, between decoded objects, and before and after
+proving the selected closures. A custom closure audit may finish before the
+next check. Once witness publication starts, the importer stops polling the
+callback and attempts to publish every remaining witness batch.
+
+A cancelled import returns `ErrorKind::Cancelled` with `RetryDisposition::Never`.
+It adds no completeness witnesses. Published records stay unrooted and a
+later import can reuse any that collection has kept.
+
 `Reader` implements Tokio `AsyncRead` and `AsyncSeek`. It keeps the selected
 object's content protected from collection until dropped. `VerifiedReader`
 provides sequential reads that authenticate bytes before returning them.
