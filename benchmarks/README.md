@@ -2489,6 +2489,23 @@ python3 -m unittest benchmarks.tests.test_retained_wal
 The [retained WAL report](reports/2026-10-06-retained-wal/README.md) retains
 both processes per case and their build and host provenance.
 
+## Protected object reads
+
+`object_reads` reads a 128-object working set of locally stored blobs through
+a held `RetainedReader` snapshot (`snapshot`) and through an `ObjectReader`,
+which looks each object up with its own short metadata read (`objects`). Each
+pass opens a verified reader for every key and reads it to the end, checking
+the exact bytes. Both readers run in the same process on the same repository,
+so the snapshot is a control for host drift. Payloads are 128 B and 4 KiB. `benchmark all` runs it in `core-primitives`.
+
+```sh
+cargo bench --no-default-features --features native,experimental --bench object_reads
+cargo bench --no-default-features --features native,experimental --bench object_reads -- --test
+```
+
+The [protected object read report](reports/2026-10-06-protected-object-reads/README.md)
+compares both readers per process and records build and host provenance.
+
 ## Native Git import phase profiling
 
 `git-import-profile` runs the permanent `git-scale` many-object, delta-heavy,
