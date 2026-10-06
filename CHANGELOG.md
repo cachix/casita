@@ -143,6 +143,12 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
+- A `GitClosureImport` run through `Repository::import` replaces its mutation
+  writer after every eight object publications, once more objects arrive, so
+  objects published earlier stay protected by one read hold instead of
+  accumulating in a single pin. A local 131,072-file import's peak RSS fell
+  by a median 27%, with import time unchanged; a single rotation costs about
+  13 MiB. Imports into a caller's `MutationSession` keep that session.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
   larger individual chunks run alone. A lone chunk of at most 4 KiB
   is hashed inline.
