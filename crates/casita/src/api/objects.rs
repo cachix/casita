@@ -62,27 +62,30 @@ impl ObjectReader {
             .app()
     }
 
+    /// Look up protected object handles in one batch. Order, duplicate keys and
+    /// absent/future entries match [`Self::object_batch`]. Each handle can open
+    /// verified payloads without another metadata lookup. It retains this
+    /// reader's protection without retaining a database cursor or payload I/O.
+    pub async fn objects(&self, keys: &[ObjectKey]) -> Result<Vec<Option<ProtectedObject>>, Error> {
+        Ok(self
+            .object_batch(keys)
+            .await?
+            .into_iter()
+            .map(|record| {
+                record.map(|record| ProtectedObject {
+                    record,
+                    inner: self.inner.clone(),
+                })
+            })
+            .collect())
+    }
+
     /// Open a seekable payload while sharing this reader's collection protection.
     pub async fn open(&self, key: &ObjectKey) -> Result<Option<Reader>, Error> {
         let Some(record) = self.object(key).await? else {
             return Ok(None);
         };
-        let inner = self
-            .inner
-            .repository
-            .payloads()
-            .open_read(&record.payload())
-            .await
-            .map_err(RepositoryError::Payload)
-            .app()?
-            .ok_or(RepositoryError::MissingPayload(record.payload()))
-            .app()?;
-        Ok(Some(Reader {
-            record,
-            inner,
-            _hold: Some(self.inner.clone()),
-            nar_health: crate::nar::store::ReadHealth::new(self.inner.repository.nar_store.clone()),
-        }))
+        open_record(&self.inner, record).await.map(Some)
     }
 
     /// Open a sequential payload that authenticates bytes before returning them.
@@ -95,4 +98,59 @@ impl ObjectReader {
             .await
             .map(Some)
     }
+}
+
+/// An immutable record bound to the collection protection that admitted it.
+/// Created by [`ObjectReader::objects`]; [`Self::open`] and
+/// [`Self::open_verified`] reuse this verified metadata without querying it
+/// again. Verified reads still authenticate every payload byte. Clones and
+/// opened streams keep the same protection alive.
+#[derive(Clone)]
+pub struct ProtectedObject {
+    record: ObjectRecord,
+    inner: Arc<Inner>,
+}
+
+impl ProtectedObject {
+    /// Immutable logical metadata selected by the protected batch lookup.
+    pub fn record(&self) -> &ObjectRecord {
+        &self.record
+    }
+
+    /// Open a seekable payload without another metadata lookup. Like
+    /// [`ObjectReader::open`], it does not authenticate payload bytes; use
+    /// [`Self::open_verified`] for that. A missing payload is an error.
+    pub async fn open(&self) -> Result<Reader, Error> {
+        open_record(&self.inner, self.record.clone()).await
+    }
+
+    /// Open a sequential reader that authenticates every byte before returning it.
+    /// A missing or damaged payload is an error, even though the record exists.
+    pub async fn open_verified(&self) -> Result<VerifiedReader, Error> {
+        open_verified_record(
+            &self.inner.repository,
+            self.record.clone(),
+            self.inner.clone(),
+        )
+        .await
+    }
+}
+
+/// Open a seekable payload that shares the reader's collection protection.
+async fn open_record(inner: &Arc<Inner>, record: ObjectRecord) -> Result<Reader, Error> {
+    let payload = inner
+        .repository
+        .payloads()
+        .open_read(&record.payload())
+        .await
+        .map_err(RepositoryError::Payload)
+        .app()?
+        .ok_or(RepositoryError::MissingPayload(record.payload()))
+        .app()?;
+    Ok(Reader {
+        record,
+        inner: payload,
+        _hold: Some(inner.clone()),
+        nar_health: crate::nar::store::ReadHealth::new(inner.repository.nar_store.clone()),
+    })
 }
