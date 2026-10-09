@@ -129,6 +129,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   The experimental `TarImportError::UnsupportedEntry` now carries
   `tar_codec::SpecialKind`.
 
+- Native Git imports reopen their source after decoding 32 MiB instead of 128
+  MiB, releasing pack mappings and caches sooner. Git closure imports also
+  release the previous source before opening its replacement, instead of keeping
+  both through the next decoded batch.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
