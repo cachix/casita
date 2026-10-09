@@ -11,7 +11,7 @@ use crate::{
     blob::{BlobStreamReader, ChunkMeta, MAX_CHUNK_SIZE},
 };
 use bao_tree::{BaoTree, io::outboard::PreOrderOutboard};
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use object_store::{ObjectStoreExt, path::Path};
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -138,13 +138,15 @@ impl ProofData {
                     return Err(io::Error::other("short manifest page"));
                 }
             }
-            let row = self.rows.split_to(MANIFEST_ROW_BYTES);
-            self.next_row += 1;
+            let row = &self.rows[..MANIFEST_ROW_BYTES];
             let (digest, size) = row.split_at(DIGEST_LEN);
-            ChunkMeta {
+            let meta = ChunkMeta {
                 digest: ChunkId::new(Digest::try_from(digest).map_err(io::Error::other)?),
                 size: u64::from_le_bytes(size.try_into().unwrap()),
-            }
+            };
+            self.rows.advance(MANIFEST_ROW_BYTES);
+            self.next_row += 1;
+            meta
         };
         if meta.size == 0 || meta.size > MAX_CHUNK_SIZE {
             return Err(io::Error::other("invalid proof source chunk size"));
@@ -265,49 +267,50 @@ impl ChunkedBlobStore {
         size: u64,
     ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
         let path = self.blob_path(digest);
-        let paged =
-            match super::pages::descriptor(self, &path, super::pages::PageKind::Chunks).await? {
-                Some(root) => {
-                    if root.span != size {
-                        return Err(io::Error::other("manifest size mismatch").into());
-                    }
-                    Some(super::pages::Data::new(self, root).await?)
+        use super::pages::LooseDescriptor;
+        // One request classifies the manifest. It returns a paged descriptor,
+        // or a flat manifest's length, count and leading rows: every row of a
+        // manifest the writer keeps flat. Absence is observed once per open
+        // and never cached: an open overlapping first publication may miss the
+        // manifest, and a fresh open probes again.
+        let probe = super::pages::probe_loose_descriptor(
+            self,
+            &path,
+            super::pages::PageKind::Chunks,
+            super::pages::FLAT_MANIFEST_BYTES,
+        )
+        .await?;
+        let (paged, count, rows, bare) = match probe {
+            LooseDescriptor::Paged(root) => {
+                if root.span != size {
+                    return Err(io::Error::other("manifest size mismatch").into());
                 }
-                None => None,
-            };
-        let (count, bare) = if paged.is_some() {
-            (0, None)
-        } else {
-            match self.object_store.head(&path).await {
-                Ok(meta) => {
-                    let Some(rows) = manifest_row_count_for_bytes(meta.size) else {
-                        return Err(io::Error::other("invalid manifest length").into());
-                    };
-                    let header = self
-                        .object_store
-                        .get_range(&path, 0..MANIFEST_HEADER_BYTES as u64)
-                        .await
-                        .map_err(io::Error::other)?;
-                    let count =
-                        u64::from_le_bytes(header.as_ref().try_into().map_err(io::Error::other)?);
-                    if count != rows {
-                        return Err(io::Error::other("invalid manifest count").into());
-                    }
-                    (count, None)
+                let paged = super::pages::Data::new(self, root).await?;
+                (Some(paged), 0, Bytes::new(), None)
+            }
+            LooseDescriptor::Flat {
+                length,
+                prefix: mut rows,
+            } => {
+                let Some(count) = manifest_row_count_for_bytes(length) else {
+                    return Err(io::Error::other("invalid manifest length").into());
+                };
+                // Both a valid length and the probe limit end on row boundaries.
+                // Consume the header in place, leaving only whole rows.
+                if rows.get_u64_le() != count {
+                    return Err(io::Error::other("invalid manifest count").into());
                 }
-                Err(object_store::Error::NotFound { .. }) => {
-                    if !self.chunk_present(super::single_chunk_id(*digest)).await? {
-                        return Ok(None);
-                    }
-                    (
-                        0,
-                        Some(ChunkMeta {
-                            digest: super::single_chunk_id(*digest),
-                            size,
-                        }),
-                    )
+                (None, count, rows, None)
+            }
+            LooseDescriptor::Missing => {
+                if !self.chunk_present(super::single_chunk_id(*digest)).await? {
+                    return Ok(None);
                 }
-                Err(error) => return Err(io::Error::other(error).into()),
+                let bare = ChunkMeta {
+                    digest: super::single_chunk_id(*digest),
+                    size,
+                };
+                (None, 0, Bytes::new(), Some(bare))
             }
         };
         let tree = BaoTree::new(size, crate::verified::BLOCK_SIZE);
@@ -322,7 +325,7 @@ impl ChunkedBlobStore {
             path,
             count,
             next_row: 0,
-            rows: Bytes::new(),
+            rows,
             bare,
             start: 0,
             current: Bytes::new(),

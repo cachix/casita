@@ -618,20 +618,67 @@ pub(super) async fn loose_descriptor(
     path: &Path,
     kind: PageKind,
 ) -> io::Result<Option<Root>> {
-    let bytes = match store
-        .object_store
-        .get_range(path, 0..(DESCRIPTOR_BYTES + 1) as u64)
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+    Ok(
+        match probe_loose_descriptor(store, path, kind, DESCRIPTOR_BYTES + 1).await? {
+            LooseDescriptor::Paged(root) => Some(root),
+            LooseDescriptor::Missing | LooseDescriptor::Flat { .. } => None,
+        },
+    )
+}
+
+/// Length of a flat chunk manifest at the flat/page boundary: a header and
+/// [`FANOUT`] rows. A probe this long reads any manifest the writer keeps flat
+/// whole, and is still bounded.
+pub(super) const FLAT_MANIFEST_BYTES: usize =
+    crate::wire::MANIFEST_HEADER_BYTES + crate::wire::MANIFEST_ROW_BYTES * FANOUT;
+
+/// One bounded observation of loose metadata. Only an actual NotFound permits
+/// a bare-chunk fallback; flat metadata is still unvalidated.
+pub(super) enum LooseDescriptor {
+    Missing,
+    /// Not a page descriptor: the object's length and its first bytes, up to
+    /// `max_bytes`, from the same response.
+    Flat {
+        length: u64,
+        prefix: Bytes,
+    },
+    Paged(Root),
+}
+
+/// Read at most `max_bytes` leading bytes of `path` in one request. The response
+/// also carries the object's length, so flat metadata needs no separate HEAD.
+pub(super) async fn probe_loose_descriptor(
+    store: &ChunkedBlobStore,
+    path: &Path,
+    kind: PageKind,
+    max_bytes: usize,
+) -> io::Result<LooseDescriptor> {
+    debug_assert!(max_bytes > DESCRIPTOR_BYTES);
+    let options = object_store::GetOptions::new().with_range(Some(0..max_bytes as u64));
+    let result = match store.object_store.get_opts(path, options).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(LooseDescriptor::Missing),
         Err(e) => return Err(io::Error::other(e)),
     };
-    let root = Root::decode(&bytes)?;
+    let length = result.meta.size;
+    // An inconsistent range response is a backend failure. It does not
+    // establish that the stored descriptor or manifest is corrupt.
+    let expected = 0..length.min(max_bytes as u64);
+    if result.range != expected {
+        return Err(io::Error::other("unexpected metadata probe range"));
+    }
+    let prefix = result.bytes().await.map_err(io::Error::other)?;
+    if prefix.len() as u64 != expected.end {
+        return Err(io::Error::other("unexpected metadata probe length"));
+    }
+    let root = Root::decode(&prefix)?;
     if root.is_some_and(|root| root.kind != kind) {
         return Err(invalid());
     }
-    Ok(root)
+    Ok(match root {
+        Some(root) => LooseDescriptor::Paged(root),
+        None => LooseDescriptor::Flat { length, prefix },
+    })
 }
 
 /// Random-access plaintext through the indexed chunk tree, retaining one chunk.
