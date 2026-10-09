@@ -1321,6 +1321,23 @@ pub(super) struct CollectionPlan {
     pub(super) preview: CollectionPreview,
 }
 
+/// An absent record still needs a slot. Otherwise a zip can silently skip
+/// the object limit, validation and link expansion for the remaining keys.
+async fn mark_records(
+    snapshot: &dyn MetadataSnapshot,
+    keys: &[ObjectKey],
+) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
+    let records = snapshot.object_batch(keys).await?;
+    if records.len() != keys.len() {
+        return Err(MetadataError::Backend(format!(
+            "collection marking requested {} records but received {} results",
+            keys.len(),
+            records.len()
+        )));
+    }
+    Ok(records)
+}
+
 /// Mark everything reachable from every named root.
 ///
 /// The marked set spills like any other traversal, so collection on a
@@ -1353,26 +1370,43 @@ pub(super) async fn mark_named_roots(
         if frontier.is_empty() {
             break;
         }
-        let keys: Vec<_> = frontier.iter().map(|(_, key)| key.clone()).collect();
-        let found = snapshot.object_batch(&keys).await?;
+        // Mark before fetching so repeated edges are read once. Validate
+        // earlier records before the next insertion can spend spill budget
+        // shared with the queue. Keep the original FIFO frontier intact.
+        let mut steps = frontier.into_iter();
+        while !steps.as_slice().is_empty() {
+            let mut visited = marked.len();
+            let mut pending = Vec::new();
+            for (from, key) in steps.by_ref() {
+                if marked.insert(key.clone()).await? {
+                    pending.push((from, key));
+                    if marked.len() > max_objects || marked.next_insert_will_spill() {
+                        break;
+                    }
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            let keys: Vec<_> = pending.iter().map(|(_, key)| key.clone()).collect();
+            let found = mark_records(snapshot, &keys).await?;
 
-        for ((from, key), record) in frontier.into_iter().zip(found) {
-            if !marked.insert(key.clone()).await? {
-                continue;
-            }
-            if marked.len() > max_objects {
-                return Err(RepositoryError::LimitExceeded(format!(
-                    "collection mark exceeded {max_objects} objects"
-                )));
-            }
-            let record = record.ok_or_else(|| {
-                MetadataError::Corruption(match from {
-                    Some(from) => format!("rooted object {from} links to missing {key}"),
-                    None => format!("named root targets missing object {key}"),
-                })
-            })?;
-            for target in record.links() {
-                queue.push((Some(key.clone()), target.clone())).await?;
+            for ((from, key), record) in pending.into_iter().zip(found) {
+                visited += 1;
+                if visited > max_objects {
+                    return Err(RepositoryError::LimitExceeded(format!(
+                        "collection mark exceeded {max_objects} objects"
+                    )));
+                }
+                let record = record.ok_or_else(|| {
+                    MetadataError::Corruption(match from {
+                        Some(from) => format!("rooted object {from} links to missing {key}"),
+                        None => format!("named root targets missing object {key}"),
+                    })
+                })?;
+                for target in record.links() {
+                    queue.push((Some(key.clone()), target.clone())).await?;
+                }
             }
         }
     }

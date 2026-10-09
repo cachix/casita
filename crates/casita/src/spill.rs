@@ -386,6 +386,11 @@ impl<K: SpillKey> SpillSet<K> {
         self.len
     }
 
+    /// Whether one more distinct key would flush the write buffer.
+    pub(crate) fn next_insert_will_spill(&self) -> bool {
+        self.memory.len() + 1 >= self.area.limits.max_memory_objects
+    }
+
     /// Whether the set has moved to local storage.
     #[cfg(test)]
     pub(crate) fn spilled(&self) -> bool {
