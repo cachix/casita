@@ -62,6 +62,7 @@ class RevisionArgumentTests(unittest.TestCase):
                 "metadata-collection", "output-import", "filesystem-outputs", "filesystem-reuse",
                 "mutation-catalog", "catalog-wal", "cleanup-batches", "catalog-marking", "held-catalog-gc",
                 "collection-mark",
+                "collection-inventory",
                 "memory-snapshots",
                 "memory-publication",
                 "memory-index-lifecycle",
@@ -187,6 +188,34 @@ class RevisionArgumentTests(unittest.TestCase):
 
 
 class RevisionRunnerTests(unittest.TestCase):
+    def test_inventory_probe_restores_both_old_and_missing_fixtures_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            repository = root / "crates/casita/src/repository"
+            repository.mkdir(parents=True)
+            module = repository / "mod.rs"
+            probe = repository / "collection_inventory_tests.rs"
+            for original in (None, b"older fixture"):
+                source = b"mod collection;\n"
+                if original is not None:
+                    source += b"#[cfg(test)]\nmod collection_inventory_tests;\n"
+                    probe.write_bytes(original)
+                module.write_bytes(source)
+                with (
+                    mock.patch.object(revisions, "git_output", return_value="c" * 40) as lookup,
+                    mock.patch.object(revisions.subprocess, "check_output", return_value="rustc version"),
+                    self.assertRaisesRegex(RuntimeError, "build failed"),
+                    revisions.inventory_probe(root, spec("baseline", "a")) as metadata,
+                ):
+                    lookup.assert_called_once_with(["rev-parse", "a" * 40 + ":crates/casita"])
+                    self.assertEqual(metadata["original_crate_tree"], "c" * 40)
+                    self.assertEqual(metadata["probe_sha256"], revisions.file_sha256(probe))
+                    self.assertTrue(metadata["fixture_changed"])
+                    self.assertEqual(module.read_bytes().count(b"mod collection_inventory_tests;"), 1)
+                    raise RuntimeError("build failed")
+                self.assertEqual(module.read_bytes(), source)
+                self.assertEqual(probe.read_bytes() if probe.exists() else None, original)
+
     def test_shared_target_build_copies_an_immutable_revision_binary(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
