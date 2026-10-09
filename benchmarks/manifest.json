@@ -1320,7 +1320,7 @@
     {
       "id": "collection-mark",
       "suite_id": "collection-and-fsck",
-      "title": "Collection marks over shared graphs, deep chains and lookup batches across spill limits",
+      "title": "Collection marks over shared graphs, deep chains, mixed snapshot dependencies and lookup batches across spill limits",
       "kind": "module",
       "target": "benchmarks.suites.collection_mark",
       "profiles": [

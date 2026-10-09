@@ -13,11 +13,21 @@ from benchmarks.suites import collection_mark as mark
 class CollectionMarkTests(unittest.TestCase):
     def case(self, parents=256, shape="shared", memory_limit=256, iterations=1, strategy="current", mode="named"):
         objects = 2 * parents if shape == "distinct" else parents + 1
-        reads = 2 * parents if shape == "shared" and (mode == "pins" or strategy == "legacy") else objects
+        cutoff = {"snapshot-full": parents, "snapshot-partial": max(1, parents // 2), "snapshot-sparse": 1}.get(mode, 0)
+        scanned = parents if mode == "snapshot-forward" else ((2 * cutoff if shape == "distinct" else cutoff + 1) if cutoff else 0)
+        reads = objects - scanned
+        if shape == "shared" and (mode == "pins" or (mode == "named" and strategy == "legacy")):
+            reads = parents * 2
+        elif mode == "snapshot-mixed":
+            deferred = min(512, parents - 1)
+            scanned = objects - deferred
+            reads = parents if strategy == "legacy" or (strategy == "adaptive" and parents >= 513) else deferred
+        elif strategy != "current" and mode == "snapshot-forward" and shape == "shared":
+            reads = min(256, parents)
         return dict(parents=parents, shape=shape, memory_limit=memory_limit, iterations=iterations,
                     objects=objects, edges=parents, strategy=strategy, mode=mode, correctness=mark.CORRECTNESS,
                     samples=[dict(iteration=i, warm=i > 0, mode=mode, nanos=(i + 1) * 1000,
-                                  record_reads=reads, batch_calls=(reads + 255) // 256, spill_files=0, spill_peak_bytes=0)
+                                  record_reads=reads, batch_calls=(reads + 255) // 256, scanned_records=scanned, spill_files=0, spill_peak_bytes=0)
                              for i in range(iterations + 1)])
 
     def output(self, case):
@@ -37,7 +47,8 @@ class CollectionMarkTests(unittest.TestCase):
                 mark.parse_sample(output, 256, "shared", 256, 1)
 
     def test_parser_rejects_invalid_metrics_and_missing_record_reads(self):
-        for key, value in [("nanos", -1), ("nanos", True), ("record_reads", 256),
+        for key, value in [("scanned_records", 1), ("nanos", -1), ("nanos", True), ("record_reads", 256),
+                           ("record_reads", 258),
                            ("batch_calls", 1), ("batch_calls", 258), ("batch_calls", True),
                            ("spill_files", 1.5), ("spill_peak_bytes", None), ("warm", 1),
                            ("iteration", True), ("mode", "unknown")]:
@@ -79,19 +90,23 @@ class CollectionMarkTests(unittest.TestCase):
             output = self.run_fixture(pathlib.Path(temporary))
             result = json.loads(output.read_text())
             self.assertTrue(result["complete"])
-            self.assertEqual(len(result["processes"]), 102)
+            self.assertEqual(len(result["processes"]), 614)
             observations = dashboard.normalize_result(output)["observations"]
             actual = {(o["scale"]["entries"], o["scale"]["shape"], o["scale"]["spill_memory_objects"],
                        o["operation"], o["cache_policy"], o["implementation"]) for o in observations}
             expected = {(n, shape, limit, f"mark-{mode}-{phase}", phase, f"casita-{strategy}")
                         for n, shape, limit, mode, phase, strategy in itertools.product(
-                            (127, 128, 255, 256), ("shared", "distinct", "chain"), (256, 250000),
-                            ("named", "pins"), ("first", "warm"), ("legacy", "current"))}
+                            (127, 128, 255, 256, 257, 511, 512, 513), ("shared", "distinct", "chain"), (256, 250000),
+                            ("named", "pins", "snapshot-full", "snapshot-partial", "snapshot-sparse", "snapshot-forward"), ("first", "warm"), ("legacy", "current"))}
+            expected.update((n, "distinct", limit, f"mark-snapshot-mixed-{phase}", phase, f"casita-{strategy}")
+                            for n, limit, phase, strategy in itertools.product(
+                                (127, 128, 255, 256, 257, 511, 512, 513), (256, 250000),
+                                ("first", "warm"), ("legacy", "current")))
             expected.update((256, "distinct", limit, f"mark-named-{phase}", phase, f"casita-{strategy}")
                             for limit, phase, strategy in itertools.product(
                                 (8, 255, 257), ("first", "warm"), ("legacy", "current")))
             self.assertEqual(actual, expected)
-            self.assertEqual(len(observations), 204)
+            self.assertEqual(len(observations), 1228)
             for observation in observations:
                 self.assertEqual(observation["metrics"]["wall_seconds"],
                                  1e-6 if observation["cache_policy"] == "first" else 2e-6)
@@ -105,7 +120,7 @@ class CollectionMarkTests(unittest.TestCase):
             output = self.run_fixture(pathlib.Path(temporary), extra_args=(
                 "--parents", "257", "--memory-limits", "250000", "--repetitions", "2"))
             processes = json.loads(output.read_text())["processes"]
-            self.assertEqual(len(processes), 24)
+            self.assertEqual(len(processes), 76)
             for first, second in zip(processes[::2], processes[1::2]):
                 for dimension in ("parents", "shape", "memory_limit", "mode", "repetition"):
                     self.assertEqual(first[dimension], second[dimension])
@@ -134,6 +149,57 @@ class CollectionMarkTests(unittest.TestCase):
             self.assertEqual((sample["shape"], sample["variant"], sample["objects"]),
                              ("chain", "current", 258))
             self.assertEqual(sample["operation"], "mark-named-first")
+
+    def test_snapshot_scan_counts_and_missing_coverage_are_checked(self):
+        for mode, scanned in (("snapshot-full", 257), ("snapshot-partial", 129), ("snapshot-sparse", 2), ("snapshot-forward", 256)):
+            case = self.case(mode=mode)
+            self.assertEqual(case["samples"][0]["scanned_records"], scanned)
+            self.assertEqual(mark.parse_sample(self.output(case), 256, "shared", 256, 1, "current", mode), case)
+            for key in ("record_reads", "scanned_records"):
+                invalid = copy.deepcopy(case)
+                invalid["samples"][0][key] = max(0, invalid["samples"][0][key] - 1)
+                if invalid != case:
+                    with self.assertRaises(mark.common.BenchmarkError):
+                        mark.parse_sample(self.output(invalid), 256, "shared", 256, 1, "current", mode)
+
+    def test_mixed_snapshot_fallback_and_comparison_baselines(self):
+        for strategy in ("legacy", "adaptive", "prefix", "recheck", "current"):
+            for parents in (511, 512, 513, 8192):
+                case = self.case(parents, "distinct", strategy=strategy, mode="snapshot-mixed")
+                args = (parents, "distinct", 256, 1, strategy, "snapshot-mixed")
+                self.assertEqual(mark.parse_sample(self.output(case), *args), case)
+                case["samples"][1]["record_reads"] += 1
+                with self.assertRaises(mark.common.BenchmarkError):
+                    mark.parse_sample(self.output(case), *args)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = self.run_fixture(pathlib.Path(temporary), extra_args=(
+                "--parents", "513", "--memory-limits", "256", "--mode", "snapshot-mixed",
+                "--baseline", "adaptive", "--repetitions", "2"))
+            result = json.loads(output.read_text())
+            self.assertEqual([p["strategy"] for p in result["processes"]],
+                             ["adaptive", "current", "current", "adaptive"])
+            self.assertEqual([s["metrics"]["record_reads"] for s in result["samples"][::2]],
+                             [513, 512, 512, 513])
+
+    def test_standard_spill_offsets_and_explicit_parent_override(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            args = ("--profile", "standard", "--shape", "distinct", "--mode", "snapshot-forward",
+                    "--memory-limits", "256", "--strategy", "current")
+            output = self.run_fixture(pathlib.Path(temporary), extra_args=args)
+            counts = sorted(p["parents"] for p in json.loads(output.read_text())["processes"])
+            self.assertEqual(counts[-4:], [8064, 8191, 8192, 8193])
+            output = self.run_fixture(pathlib.Path(temporary), extra_args=(*args, "--parents", "512"))
+            self.assertEqual([p["parents"] for p in json.loads(output.read_text())["processes"]], [512])
+
+    def test_snapshot_forward_checks_shared_leaf_reads(self):
+        for strategy, reads in (("recheck", 256), ("current", 1)):
+            case = self.case(mode="snapshot-forward", strategy=strategy)
+            args = (256, "shared", 256, 1, strategy, "snapshot-forward")
+            self.assertEqual(case["samples"][0]["record_reads"], reads)
+            self.assertEqual(mark.parse_sample(self.output(case), *args), case)
+            case["samples"][0]["record_reads"] += 1
+            with self.assertRaises(mark.common.BenchmarkError):
+                mark.parse_sample(self.output(case), *args)
 
     def test_registered_probe_build_and_all_smoke(self):
         entry = next(e for e in cli.entrypoints() if e["id"] == "collection-mark")

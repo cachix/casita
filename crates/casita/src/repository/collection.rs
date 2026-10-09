@@ -1424,17 +1424,18 @@ pub(super) async fn mark_pin_scopes(
     area: &SpillArea,
 ) -> Result<(), RepositoryError> {
     use crate::metadata::{PinResource, PinScope};
+    use crate::spill::MembershipCheck;
 
     let mut queue = TraversalQueue::new(area.clone());
-    if let Some(generation) = pins
+    let generation = pins
         .pins
         .values()
         .filter_map(|pin| match pin.scope {
             PinScope::Snapshot { generation } => Some(generation),
             _ => None,
         })
-        .max()
-    {
+        .max();
+    if let Some(generation) = generation {
         let mut records = snapshot.objects_created_through(generation);
         while let Some(record) = records.next().await {
             let record = record?;
@@ -1465,6 +1466,13 @@ pub(super) async fn mark_pin_scopes(
             }
         }
     }
+    // The scan expanded every record through its generation. Skip those
+    // records on every frontier, even after long runs of unpublished inputs.
+    let membership = if generation.is_some() {
+        MembershipCheck::BeforeLookup
+    } else {
+        MembershipCheck::OnInsert
+    };
     loop {
         let mut keys = Vec::new();
         while keys.len() < CLOSURE_FRONTIER {
@@ -1476,13 +1484,16 @@ pub(super) async fn mark_pin_scopes(
         if keys.is_empty() {
             return Ok(());
         }
-        let records = snapshot.object_batch(&keys).await?;
-        for (key, record) in keys.into_iter().zip(records) {
-            let Some(record) = record else { continue };
-            if !marked.insert(key).await? {
+        let mut pending = marked.pending_insertions(keys, membership).await?;
+        if pending.keys().is_empty() {
+            continue;
+        }
+        let records = mark_records(snapshot, pending.keys()).await?;
+        for record in records {
+            let Some((record, count)) = pending.insert_next(record).await? else {
                 continue;
-            }
-            if marked.len() > max_objects {
+            };
+            if count > max_objects {
                 return Err(RepositoryError::LimitExceeded(format!(
                     "collection mark exceeded {max_objects} objects"
                 )));

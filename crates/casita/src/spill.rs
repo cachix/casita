@@ -370,6 +370,44 @@ pub(crate) struct SpillSet<K: SpillKey> {
     len: usize,
 }
 
+/// When to check set membership for a batch of pending insertions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MembershipCheck {
+    /// Skip lookups for keys already in the set.
+    BeforeLookup,
+    /// Check each key only if its lookup succeeds.
+    OnInsert,
+}
+
+/// Pending lookups in caller order. The exclusive borrow keeps membership
+/// checks valid until the corresponding results have been consumed.
+pub(crate) struct PendingInsertions<'a, K: SpillKey> {
+    set: &'a mut SpillSet<K>,
+    keys: std::vec::IntoIter<K>,
+    membership: MembershipCheck,
+}
+
+impl<K: SpillKey> PendingInsertions<'_, K> {
+    pub(crate) fn keys(&self) -> &[K] {
+        self.keys.as_slice()
+    }
+
+    /// Consume one lookup result. Missing values leave the set unchanged.
+    /// Return the value and new cardinality only on the first insertion.
+    pub(crate) async fn insert_next<T>(
+        &mut self,
+        value: Option<T>,
+    ) -> Result<Option<(T, usize)>, Error> {
+        let key = self.keys.next().expect("one lookup result per key");
+        let Some(value) = value else { return Ok(None) };
+        let inserted = match self.membership {
+            MembershipCheck::BeforeLookup => self.set.insert_buffered(key).await?,
+            MembershipCheck::OnInsert => self.set.insert(key).await?,
+        };
+        Ok(inserted.then_some((value, self.set.len())))
+    }
+}
+
 impl<K: SpillKey> SpillSet<K> {
     pub(crate) fn new(area: SpillArea, kind: &'static str) -> Self {
         Self {
@@ -402,7 +440,50 @@ impl<K: SpillKey> SpillSet<K> {
         if self.contains(&key).await? {
             return Ok(false);
         }
-        self.memory.insert(key);
+        self.insert_buffered(key).await
+    }
+
+    /// Prepare a bounded batch of lookups whose successful results will be
+    /// inserted. Checking before lookup is useful for frequently revisited keys.
+    pub(crate) async fn pending_insertions(
+        &mut self,
+        mut keys: Vec<K>,
+        membership: MembershipCheck,
+    ) -> Result<PendingInsertions<'_, K>, Error> {
+        // A cancelled insertion can leave a full buffer pending a flush.
+        // Finish that write before reserving room for the next batch.
+        if self.memory.len() >= self.area.limits.max_memory_objects.max(1) {
+            self.spill().await?;
+        }
+        if membership == MembershipCheck::BeforeLookup {
+            keys.dedup();
+            let mut present = self.contains_batch(&keys).await?.into_iter();
+            keys.retain(|_| !present.next().expect("one membership flag per key"));
+
+            // The buffer catches repeats until it flushes. If this batch
+            // could cross a flush, keep only first occurrences up front so
+            // no later insertion has to query storage again.
+            let room = self
+                .area
+                .limits
+                .max_memory_objects
+                .saturating_sub(self.memory.len());
+            if keys.len() > room {
+                let mut seen = BTreeSet::new();
+                keys.retain(|key| seen.insert(key.clone()));
+            }
+        }
+        Ok(PendingInsertions {
+            set: self,
+            keys: keys.into_iter(),
+            membership,
+        })
+    }
+
+    async fn insert_buffered(&mut self, key: K) -> Result<bool, Error> {
+        if !self.memory.insert(key) {
+            return Ok(false);
+        }
         self.len += 1;
         if self.memory.len() >= self.area.limits.max_memory_objects {
             self.spill().await?;
@@ -1196,6 +1277,70 @@ mod tests {
             assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
             assert!(files(&temp).is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_misses_remain_unique_across_a_mid_batch_flush() {
+        for limit in [1, 2, 3, 5, 8, 16] {
+            for membership in [MembershipCheck::OnInsert, MembershipCheck::BeforeLookup] {
+                let temp = tempfile::tempdir().unwrap();
+                let mut set = SpillSet::new(area(&temp, limit), "misses");
+                let mut expected = BTreeSet::new();
+                for batch in [[0, 1, 2, 3, 4, 5], [1, 6, 6, 7, 8, 6], [8, 9, 7, 6, 9, 9]] {
+                    let keys = batch.map(key).to_vec();
+                    let mut pending = set
+                        .pending_insertions(keys.clone(), membership)
+                        .await
+                        .unwrap();
+                    let mut accepted = Vec::new();
+                    let lookups = pending.keys().to_vec();
+                    for k in lookups {
+                        let value = (k != key(7)).then_some(k);
+                        if let Some(item) = pending.insert_next(value).await.unwrap() {
+                            accepted.push(item);
+                        }
+                    }
+                    let mut first = Vec::new();
+                    for k in keys {
+                        if k != key(7) && expected.insert(k.clone()) {
+                            first.push((k, expected.len()));
+                        }
+                    }
+                    assert_eq!(accepted, first);
+                    assert_eq!(set.len(), expected.len());
+                }
+                let actual: Vec<_> = set.into_stream().try_collect().await.unwrap();
+                assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_pending_insertions_retry_the_flush_without_marking_unread_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut set = SpillSet::new(area(&temp, 2), "pending");
+        set.insert_batch(&[key(1), key(2), key(3)]).await.unwrap();
+        let connection = set.storage.as_ref().unwrap().connection.clone();
+        {
+            let mut batch = set
+                .pending_insertions(vec![key(4), key(5)], MembershipCheck::BeforeLookup)
+                .await
+                .unwrap();
+            let _guard = connection.lock_owned().await;
+            let mut insert = Box::pin(batch.insert_next(Some(())));
+            assert!(futures::poll!(&mut insert).is_pending());
+        }
+        assert_eq!(set.memory.len(), 2);
+        let mut retry = set
+            .pending_insertions(vec![key(4), key(5)], MembershipCheck::BeforeLookup)
+            .await
+            .unwrap();
+        assert_eq!(retry.keys(), &[key(5)]);
+        assert_eq!(retry.insert_next(Some(())).await.unwrap(), Some(((), 5)));
+        assert_eq!(set.memory.len(), 1);
+        let actual: Vec<_> = set.into_stream().try_collect().await.unwrap();
+        assert_eq!(actual, (1..=5).map(key).collect::<Vec<_>>());
+        assert!(files(&temp).is_empty());
     }
 
     #[tokio::test]
