@@ -2344,6 +2344,18 @@ comparisons. Standard counts cross the 16-object admission window. Byte budgets
 64 MiB budget. Concurrency 1 is the serial control. A byte budget governs decoded
 staging bodies, not Gix caches, decoding workspace, payload-store memory or RSS.
 
+The `git-closure-source-window-*` and `git-view-source-window-*` cases straddle
+the current 32 MiB and previous 128 MiB thresholds for reopening a Git source.
+Closures use 1 MiB blobs and views use 64 KiB blobs. The `oversized-32` and
+`oversized-128` cases each import two blobs of 33 MiB or 129 MiB respectively.
+`benchmark all --profile smoke` selects the outer counts and concurrency 16.
+Direct runs keep the manifest counts and concurrency unless overridden.
+
+`git-ingest-concurrency --file-bytes N` sets a uniform blob size. Git independently
+inventories reachable and newly added bytes per revision. Dashboards and
+`benchmark revisions` group samples by operation, file count, blob size, layout,
+concurrency and byte budget.
+
 ```sh
 benchmark run git-ingest-concurrency --profile standard --repetitions 3 \
   --output /tmp/git-ingest.json --report /tmp/git-ingest.md
@@ -2973,19 +2985,19 @@ not exclusive access: competing workloads can still add noise. Paired summaries
 include each workload's median and range of paired wall-time reductions; fewer
 than five pairs are explicitly marked as insufficient samples.
 
-The default source-byte windows include 1023/1024/1025 and 2047/2048/2049
+The default byte budgets include 1023/1024/1025 and 2047/2048/2049
 bytes: the former straddle single-body admission and the latter straddle
 two-body read-ahead for 1 KiB blobs. Paired reports preserve every sample,
 including noisy or negative results.
 
 Dashboards and `benchmark revisions` report one observation per operation,
 variant and complete workload: backend, layout, file count and size, content,
-concurrency and source window. Only repetitions of one configuration share an
+concurrency and byte budget. Only repetitions of one configuration share an
 observation.
 
 `git-closure-import-small-files` registers the workload where storing a
 witness per blob was a large share of import cost: 16384 64-byte files from
-a packed source into a local repository, with a 64 MiB source window and 16
+a packed source into a local repository, with a 64 MiB byte budget and 16
 objects staged concurrently. It uses the same probe and correctness gates,
 and is included in `benchmark all`. Deriving Git blob completeness was
 measured on it against the last `stored-blobs` revision:
