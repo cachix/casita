@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+// Modified by Casita to bound decoded Parquet page allocations.
 
 //! Contains codec interface and supported codec implementations.
 //!
@@ -50,9 +51,8 @@ pub trait Codec: Send {
 
     /// Decompresses data stored in slice `input_buf` and appends output to `output_buf`.
     ///
-    /// If the uncompress_size is provided it will allocate the exact amount of memory.
-    /// Otherwise, it will estimate the uncompressed size, allocating an amount of memory
-    /// greater or equal to the real uncompress_size.
+    /// If `uncompress_size` is provided, codecs may use it to bound the output.
+    /// Callers must still check that the decoded size matches their expected size.
     ///
     /// Returns the total number of bytes written.
     fn decompress(
@@ -61,6 +61,60 @@ pub trait Codec: Send {
         output_buf: &mut Vec<u8>,
         uncompress_size: Option<usize>,
     ) -> Result<usize>;
+}
+
+#[cfg(any(
+    feature = "brotli",
+    feature = "flate2",
+    feature = "zstd",
+    feature = "lz4",
+    test
+))]
+fn decompress_stream<R: std::io::Read>(
+    mut reader: R,
+    output_buf: &mut Vec<u8>,
+    uncompress_size: Option<usize>,
+) -> Result<usize> {
+    let start = output_buf.len();
+    let result = (|| {
+        let mut chunk = [0u8; 8192];
+        loop {
+            let read = reader.read(&mut chunk)?;
+            if read == 0 {
+                break;
+            }
+            let decoded = output_buf.len() - start;
+            let next = decoded.checked_add(read).ok_or_else(|| {
+                ParquetError::General("Decoded page length overflows usize".into())
+            })?;
+            if uncompress_size.is_some_and(|expected| next > expected) {
+                return Err(ParquetError::General(
+                    "Decoded page exceeds declared size".into(),
+                ));
+            }
+            if output_buf.capacity() - output_buf.len() < read {
+                let additional = uncompress_size
+                    .map(|expected| {
+                        let remaining = expected - decoded;
+                        if remaining <= decoded.saturating_add(read) {
+                            remaining
+                        } else {
+                            remaining.min(decoded.max(read))
+                        }
+                    })
+                    .unwrap_or_else(|| decoded.max(read));
+                output_buf.try_reserve_exact(additional).map_err(|e| {
+                    ParquetError::General(format!("Cannot reserve decoded page output: {e}"))
+                })?;
+            }
+            output_buf.extend_from_slice(&chunk[..read]);
+        }
+        Ok(output_buf.len() - start)
+    })();
+    if result.is_err() {
+        output_buf.truncate(start);
+    }
+    result
 }
 
 /// Struct to hold `Codec` creation options.
@@ -214,7 +268,7 @@ mod snappy_codec {
     use snap::raw::{Decoder, Encoder, decompress_len, max_compress_len};
 
     use crate::compression::Codec;
-    use crate::errors::Result;
+    use crate::errors::{ParquetError, Result};
 
     /// Codec for Snappy compression format.
     pub struct SnappyCodec {
@@ -232,6 +286,84 @@ mod snappy_codec {
         }
     }
 
+    // Walk the raw Snappy tokens before trusting either size in the page.
+    // A matching stream header can still advertise a huge output with only
+    // padding after it; the decoder must not reserve that output first.
+    fn check_encoded_size(input: &[u8], expected: usize) -> Result<()> {
+        let invalid =
+            || ParquetError::General("Invalid Snappy page encoding or output size".into());
+        let mut pos = 0;
+        loop {
+            let byte = *input.get(pos).ok_or_else(invalid)?;
+            pos += 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            if pos >= 5 {
+                return Err(invalid());
+            }
+        }
+        let mut produced = 0usize;
+        while pos < input.len() {
+            let tag = input[pos];
+            pos += 1;
+            let kind = tag & 3;
+            let length = match kind {
+                0 => {
+                    let mut length = (tag >> 2) as usize;
+                    if length >= 60 {
+                        let bytes = length - 59;
+                        let end = pos.checked_add(bytes).ok_or_else(invalid)?;
+                        let encoded = input.get(pos..end).ok_or_else(invalid)?;
+                        length = encoded
+                            .iter()
+                            .enumerate()
+                            .fold(0usize, |n, (i, b)| n | ((*b as usize) << (i * 8)));
+                        pos = end;
+                    }
+                    length = length.checked_add(1).ok_or_else(invalid)?;
+                    pos = pos.checked_add(length).ok_or_else(invalid)?;
+                    if pos > input.len() {
+                        return Err(invalid());
+                    }
+                    length
+                }
+                1 => {
+                    let offset = (((tag as usize) & 0xe0) << 3)
+                        | *input.get(pos).ok_or_else(invalid)? as usize;
+                    pos += 1;
+                    if offset == 0 || offset > produced {
+                        return Err(invalid());
+                    }
+                    4 + ((tag as usize >> 2) & 7)
+                }
+                2 | 3 => {
+                    let bytes = if kind == 2 { 2 } else { 4 };
+                    let end = pos.checked_add(bytes).ok_or_else(invalid)?;
+                    let encoded = input.get(pos..end).ok_or_else(invalid)?;
+                    let offset = encoded
+                        .iter()
+                        .enumerate()
+                        .fold(0usize, |n, (i, b)| n | ((*b as usize) << (i * 8)));
+                    pos = end;
+                    if offset == 0 || offset > produced {
+                        return Err(invalid());
+                    }
+                    1 + (tag as usize >> 2)
+                }
+                _ => unreachable!(),
+            };
+            produced = produced.checked_add(length).ok_or_else(invalid)?;
+            if produced > expected {
+                return Err(invalid());
+            }
+        }
+        if produced != expected {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     impl Codec for SnappyCodec {
         fn decompress(
             &mut self,
@@ -239,12 +371,29 @@ mod snappy_codec {
             output_buf: &mut Vec<u8>,
             uncompress_size: Option<usize>,
         ) -> Result<usize> {
-            let len = match uncompress_size {
-                Some(size) => size,
-                None => decompress_len(input_buf)?,
-            };
+            let len = decompress_len(input_buf)?;
+            if uncompress_size.is_some_and(|expected| expected != len) {
+                return Err(ParquetError::General(
+                    "Snappy page size does not match compressed data".into(),
+                ));
+            }
+            // The largest Snappy copy emits 64 bytes from a three-byte tag.
+            // Literals and other copies expand less, so a valid stream cannot
+            // produce more than 22 bytes per compressed input byte.
+            if len > input_buf.len().saturating_mul(22) {
+                return Err(ParquetError::General(
+                    "Snappy page size exceeds the encoded input bound".into(),
+                ));
+            }
+            check_encoded_size(input_buf, len)?;
             let offset = output_buf.len();
-            output_buf.resize(offset + len, 0);
+            let end = offset.checked_add(len).ok_or_else(|| {
+                ParquetError::General("Snappy page size overflows output length".into())
+            })?;
+            output_buf.try_reserve_exact(len).map_err(|e| {
+                ParquetError::General(format!("Cannot reserve Snappy page output: {e}"))
+            })?;
+            output_buf.resize(end, 0);
             self.decoder
                 .decompress(input_buf, &mut output_buf[offset..])
                 .map_err(|e| e.into())
@@ -268,7 +417,7 @@ pub use snappy_codec::*;
 #[cfg(any(feature = "flate2", test))]
 mod gzip_codec {
 
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     use flate2::{Compression, read, write};
 
@@ -294,10 +443,10 @@ mod gzip_codec {
             &mut self,
             input_buf: &[u8],
             output_buf: &mut Vec<u8>,
-            _uncompress_size: Option<usize>,
+            uncompress_size: Option<usize>,
         ) -> Result<usize> {
-            let mut decoder = read::MultiGzDecoder::new(input_buf);
-            decoder.read_to_end(output_buf).map_err(|e| e.into())
+            let decoder = read::MultiGzDecoder::new(input_buf);
+            super::decompress_stream(decoder, output_buf, uncompress_size)
         }
 
         fn compress(&mut self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
@@ -373,7 +522,7 @@ impl GzipLevel {
 #[cfg(any(feature = "brotli", test))]
 mod brotli_codec {
 
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     use crate::compression::Codec;
     use crate::errors::Result;
@@ -402,10 +551,9 @@ mod brotli_codec {
             output_buf: &mut Vec<u8>,
             uncompress_size: Option<usize>,
         ) -> Result<usize> {
-            let buffer_size = uncompress_size.unwrap_or(BROTLI_DEFAULT_BUFFER_SIZE);
-            brotli::Decompressor::new(input_buf, buffer_size)
-                .read_to_end(output_buf)
-                .map_err(|e| e.into())
+            // The page's declared output size is not a safe decoder buffer size.
+            let decoder = brotli::Decompressor::new(input_buf, BROTLI_DEFAULT_BUFFER_SIZE);
+            super::decompress_stream(decoder, output_buf, uncompress_size)
         }
 
         fn compress(&mut self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
@@ -454,7 +602,7 @@ impl BrotliLevel {
 
 #[cfg(any(feature = "lz4", test))]
 mod lz4_codec {
-    use std::io::{Read, Write};
+    use std::io::Write;
 
     use crate::compression::Codec;
     use crate::errors::{ParquetError, Result};
@@ -476,20 +624,10 @@ mod lz4_codec {
             &mut self,
             input_buf: &[u8],
             output_buf: &mut Vec<u8>,
-            _uncompress_size: Option<usize>,
+            uncompress_size: Option<usize>,
         ) -> Result<usize> {
-            let mut decoder = lz4_flex::frame::FrameDecoder::new(input_buf);
-            let mut buffer: [u8; LZ4_BUFFER_SIZE] = [0; LZ4_BUFFER_SIZE];
-            let mut total_len = 0;
-            loop {
-                let len = decoder.read(&mut buffer)?;
-                if len == 0 {
-                    break;
-                }
-                total_len += len;
-                output_buf.write_all(&buffer[0..len])?;
-            }
-            Ok(total_len)
+            let decoder = lz4_flex::frame::FrameDecoder::new(input_buf);
+            super::decompress_stream(decoder, output_buf, uncompress_size)
         }
 
         fn compress(&mut self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
@@ -522,14 +660,11 @@ mod zstd_codec {
 
     /// Codec for Zstandard compression algorithm.
     ///
-    /// Uses `zstd::bulk` API with reusable compressor/decompressor contexts
-    /// to avoid the overhead of reinitializing contexts for each operation.
+    /// Uses a reusable bulk compressor for writes and bounded bulk
+    /// decompression for reads.
     pub struct ZSTDCodec {
         level: ZstdLevel,
-        // Created on first use, because writers only compress and readers only
-        // decompress.
         compressor: Option<zstd::bulk::Compressor<'static>>,
-        decompressor: Option<zstd::bulk::Decompressor<'static>>,
     }
 
     impl ZSTDCodec {
@@ -538,7 +673,6 @@ mod zstd_codec {
             Self {
                 level,
                 compressor: None,
-                decompressor: None,
             }
         }
     }
@@ -550,27 +684,131 @@ mod zstd_codec {
             output_buf: &mut Vec<u8>,
             uncompress_size: Option<usize>,
         ) -> Result<usize> {
-            let offset = output_buf.len();
-            let len = uncompress_size
-                .or_else(|| {
-                    // Get the decompressed size from the zstd frame header
-                    zstd::zstd_safe::get_frame_content_size(input_buf)
+            // Keep the existing streaming behavior when no page size is known.
+            let Some(expected_size) = uncompress_size else {
+                let decoder = zstd::Decoder::new(input_buf)?;
+                return super::decompress_stream(decoder, output_buf, None);
+            };
+            let start = output_buf.len();
+            let result = (|| {
+                let mut decoder = zstd::zstd_safe::DCtx::try_create().ok_or_else(|| {
+                    crate::errors::ParquetError::General("Cannot create ZSTD decoder".into())
+                })?;
+                let too_small =
+                    (zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall
+                        as usize)
+                        .wrapping_neg();
+                let mut input = input_buf;
+                let mut first_frame = true;
+                while !input.is_empty() {
+                    let frame_len =
+                        zstd::zstd_safe::find_frame_compressed_size(input).map_err(|code| {
+                            crate::errors::ParquetError::General(format!(
+                                "Invalid ZSTD frame: {}",
+                                zstd::zstd_safe::get_error_name(code)
+                            ))
+                        })?;
+                    if frame_len == 0 || frame_len > input.len() {
+                        return Err(crate::errors::ParquetError::General(
+                            "Invalid ZSTD frame length".into(),
+                        ));
+                    }
+                    let frame = &input[..frame_len];
+                    let produced = output_buf.len() - start;
+                    let remaining = expected_size.checked_sub(produced).ok_or_else(|| {
+                        crate::errors::ParquetError::General(
+                            "Decoded page exceeds declared size".into(),
+                        )
+                    })?;
+                    // A frame size is untrusted, so use it only up to a small
+                    // initial cap. Unknown-size frames begin from encoded bytes.
+                    let known_size = zstd::zstd_safe::get_frame_content_size(frame)
                         .ok()
                         .flatten()
-                        .map(|size| size as usize)
-                })
-                .unwrap_or_else(|| input_buf.len().saturating_mul(4));
-            output_buf.reserve(len);
-
-            let mut cursor = Cursor::new(output_buf);
-            cursor.set_position(offset as u64);
-            let len = self
-                .decompressor
-                .get_or_insert_with(|| {
-                    zstd::bulk::Decompressor::new().expect("can create zstd decompressor")
-                })
-                .decompress_to_buffer(input_buf, &mut cursor)?;
-            Ok(len)
+                        .and_then(|size| usize::try_from(size).ok());
+                    if known_size.is_some_and(|size| size > remaining) {
+                        return Err(crate::errors::ParquetError::General(
+                            "Decoded page exceeds declared size".into(),
+                        ));
+                    }
+                    let mut capacity = known_size
+                        .map(|size| size.min(1024 * 1024))
+                        .unwrap_or_else(|| frame.len().saturating_mul(8).clamp(256, 64 * 1024))
+                        .min(remaining);
+                    loop {
+                        let mut frame_output = Vec::new();
+                        let prefix_len = if first_frame { output_buf.len() } else { 0 };
+                        let reserve = prefix_len.checked_add(capacity).ok_or_else(|| {
+                            crate::errors::ParquetError::General(
+                                "Decoded page length overflows usize".into(),
+                            )
+                        })?;
+                        frame_output.try_reserve_exact(reserve).map_err(|e| {
+                            crate::errors::ParquetError::General(format!(
+                                "Cannot reserve decoded page output: {e}"
+                            ))
+                        })?;
+                        match decoder.decompress(&mut frame_output, frame) {
+                            Ok(written) => {
+                                if written > remaining {
+                                    return Err(crate::errors::ParquetError::General(
+                                        "Decoded page exceeds declared size".into(),
+                                    ));
+                                }
+                                if first_frame {
+                                    if prefix_len > 0 {
+                                        let total =
+                                            written.checked_add(prefix_len).ok_or_else(|| {
+                                                crate::errors::ParquetError::General(
+                                                    "Decoded page length overflows usize".into(),
+                                                )
+                                            })?;
+                                        frame_output.resize(total, 0);
+                                        frame_output.copy_within(0..written, prefix_len);
+                                        frame_output[..prefix_len].copy_from_slice(output_buf);
+                                    }
+                                    *output_buf = frame_output;
+                                } else {
+                                    output_buf.try_reserve(written).map_err(|e| {
+                                        crate::errors::ParquetError::General(format!(
+                                            "Cannot reserve decoded page output: {e}"
+                                        ))
+                                    })?;
+                                    output_buf.extend_from_slice(&frame_output);
+                                }
+                                break;
+                            }
+                            Err(code) if code == too_small => {
+                                if capacity == remaining {
+                                    return Err(crate::errors::ParquetError::General(
+                                        "Decoded page exceeds declared size".into(),
+                                    ));
+                                }
+                                let next = capacity.saturating_mul(2).max(1).min(remaining);
+                                if next == capacity {
+                                    return Err(crate::errors::ParquetError::General(
+                                        "Decoded page output is too large".into(),
+                                    ));
+                                }
+                                capacity = next;
+                            }
+                            Err(code) => {
+                                return Err(crate::errors::ParquetError::General(format!(
+                                    "ZSTD decompression failed: {}",
+                                    zstd::zstd_safe::get_error_name(code)
+                                )));
+                            }
+                        }
+                    }
+                    input = &input[frame_len..];
+                    first_frame = false;
+                }
+                Ok(output_buf.len() - start)
+            })();
+            if result.is_err() {
+                output_buf.truncate(start);
+            }
+            result
         }
 
         fn compress(&mut self, input_buf: &[u8], output_buf: &mut Vec<u8>) -> Result<()> {
@@ -626,6 +864,67 @@ impl Default for ZstdLevel {
 }
 
 #[cfg(any(feature = "lz4", test))]
+fn check_lz4_block_size(input: &[u8], expected: usize) -> crate::errors::Result<()> {
+    use crate::errors::ParquetError;
+
+    let invalid = || ParquetError::General("Invalid LZ4 block or output size".into());
+    let mut pos = 0usize;
+    let mut produced = 0usize;
+    while pos < input.len() {
+        let token = input[pos];
+        pos += 1;
+        let mut literal_len = (token >> 4) as usize;
+        if literal_len == 15 {
+            loop {
+                let extra = *input.get(pos).ok_or_else(invalid)? as usize;
+                pos += 1;
+                literal_len = literal_len.checked_add(extra).ok_or_else(invalid)?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        pos = pos.checked_add(literal_len).ok_or_else(invalid)?;
+        if pos > input.len() {
+            return Err(invalid());
+        }
+        produced = produced.checked_add(literal_len).ok_or_else(invalid)?;
+        if produced > expected {
+            return Err(invalid());
+        }
+        if pos == input.len() {
+            break;
+        }
+        let offset_end = pos.checked_add(2).ok_or_else(invalid)?;
+        let offset_bytes = input.get(pos..offset_end).ok_or_else(invalid)?;
+        let offset = u16::from_le_bytes([offset_bytes[0], offset_bytes[1]]) as usize;
+        pos = offset_end;
+        if offset == 0 || offset > produced {
+            return Err(invalid());
+        }
+        let mut match_len = (token & 15) as usize + 4;
+        if token & 15 == 15 {
+            loop {
+                let extra = *input.get(pos).ok_or_else(invalid)? as usize;
+                pos += 1;
+                match_len = match_len.checked_add(extra).ok_or_else(invalid)?;
+                if extra != 255 {
+                    break;
+                }
+            }
+        }
+        produced = produced.checked_add(match_len).ok_or_else(invalid)?;
+        if produced > expected {
+            return Err(invalid());
+        }
+    }
+    if produced != expected {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "lz4", test))]
 mod lz4_raw_codec {
     use crate::compression::Codec;
     use crate::errors::ParquetError;
@@ -654,7 +953,20 @@ mod lz4_raw_codec {
                     "LZ4RawCodec unsupported without uncompress_size".into(),
                 ));
             };
-            output_buf.resize(offset + required_len, 0);
+            // LZ4 block matches add at most 255 bytes per encoded length byte.
+            if required_len > input_buf.len().saturating_mul(256) {
+                return Err(ParquetError::General(
+                    "LZ4 page size exceeds the encoded input bound".into(),
+                ));
+            }
+            super::check_lz4_block_size(input_buf, required_len)?;
+            let end = offset.checked_add(required_len).ok_or_else(|| {
+                ParquetError::General("LZ4 page size overflows output length".into())
+            })?;
+            output_buf.try_reserve_exact(required_len).map_err(|e| {
+                ParquetError::General(format!("Cannot reserve LZ4 page output: {e}"))
+            })?;
+            output_buf.resize(end, 0);
             match lz4_flex::block::decompress_into(input_buf, &mut output_buf[offset..]) {
                 Ok(n) => {
                     if n != required_len {
@@ -777,6 +1089,31 @@ mod lz4_hadoop_codec {
         }
     }
 
+    fn check_hadoop_size(input: &[u8], expected: usize) -> Result<()> {
+        let invalid = || ParquetError::General("Invalid LZ4 Hadoop page or output size".into());
+        let mut pos = 0usize;
+        let mut produced = 0usize;
+        while pos < input.len() {
+            let header_end = pos.checked_add(PREFIX_LEN).ok_or_else(invalid)?;
+            let header = input.get(pos..header_end).ok_or_else(invalid)?;
+            let decoded = u32::from_be_bytes(header[0..4].try_into().unwrap()) as usize;
+            let encoded = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
+            pos = header_end;
+            let block_end = pos.checked_add(encoded).ok_or_else(invalid)?;
+            let block = input.get(pos..block_end).ok_or_else(invalid)?;
+            super::check_lz4_block_size(block, decoded)?;
+            produced = produced.checked_add(decoded).ok_or_else(invalid)?;
+            if produced > expected {
+                return Err(invalid());
+            }
+            pos = block_end;
+        }
+        if produced != expected {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     impl Codec for LZ4HadoopCodec {
         fn decompress(
             &mut self,
@@ -790,7 +1127,35 @@ mod lz4_hadoop_codec {
                     "LZ4HadoopCodec unsupported without uncompress_size".into(),
                 ));
             };
-            output_buf.resize(output_len + required_len, 0);
+            if required_len > input_buf.len().saturating_mul(256) {
+                return Err(ParquetError::General(
+                    "LZ4 page size exceeds the encoded input bound".into(),
+                ));
+            }
+            if let Err(e) = check_hadoop_size(input_buf, required_len) {
+                if !self.backward_compatible_lz4 {
+                    return Err(e);
+                }
+                return match LZ4Codec::new().decompress(input_buf, output_buf, uncompress_size) {
+                    Ok(n) => Ok(n),
+                    Err(_) => {
+                        output_buf.truncate(output_len);
+                        let result =
+                            LZ4RawCodec::new().decompress(input_buf, output_buf, uncompress_size);
+                        if result.is_err() {
+                            output_buf.truncate(output_len);
+                        }
+                        result
+                    }
+                };
+            }
+            let end = output_len.checked_add(required_len).ok_or_else(|| {
+                ParquetError::General("LZ4 page size overflows output length".into())
+            })?;
+            output_buf.try_reserve_exact(required_len).map_err(|e| {
+                ParquetError::General(format!("Cannot reserve LZ4 page output: {e}"))
+            })?;
+            output_buf.resize(end, 0);
             match try_decompress_hadoop(input_buf, &mut output_buf[output_len..]) {
                 Ok(n) => {
                     if n != required_len {
@@ -847,6 +1212,35 @@ mod tests {
     use super::*;
 
     use crate::util::test_common::rand_gen::random_bytes;
+
+    #[test]
+    fn codecs_respect_declared_output_size() {
+        let options = CodecOptions::default();
+        let input = [42; 4096];
+        for compression in [
+            CodecType::SNAPPY,
+            CodecType::GZIP(GzipLevel::default()),
+            CodecType::BROTLI(BrotliLevel::default()),
+            CodecType::ZSTD(ZstdLevel::default()),
+            CodecType::LZ4_RAW,
+        ] {
+            let mut codec = create_codec(compression, &options).unwrap().unwrap();
+            let mut encoded = Vec::new();
+            codec.compress(&input, &mut encoded).unwrap();
+            let mut output = vec![7, 8, 9];
+            assert!(codec.decompress(&encoded, &mut output, Some(1)).is_err());
+            assert!(output.len() <= 4);
+            output.truncate(3);
+            assert_eq!(
+                codec
+                    .decompress(&encoded, &mut output, Some(input.len()))
+                    .unwrap(),
+                input.len()
+            );
+            assert_eq!(&output[..3], &[7, 8, 9]);
+            assert_eq!(&output[3..], &input);
+        }
+    }
 
     fn test_roundtrip(c: CodecType, data: &[u8], uncompress_size: Option<usize>) {
         let codec_options = CodecOptionsBuilder::default()
