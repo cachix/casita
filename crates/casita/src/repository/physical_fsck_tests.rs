@@ -7,11 +7,13 @@ use object_store::{path::Path, *};
 use std::{
     fmt,
     sync::{
-        Mutex,
+        Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
+
+const FIXTURE_PACK_BYTES: u64 = 16 * 1024;
 
 #[test]
 fn physical_fsck_scan_future_keeps_verification_buffer_off_stack() {
@@ -35,6 +37,7 @@ struct Delayed {
     active: AtomicUsize,
     peak: AtomicUsize,
     completed: Mutex<Vec<Path>>,
+    slow_pack: OnceLock<Path>,
     delay_ms: u64,
 }
 impl fmt::Display for Delayed {
@@ -69,7 +72,9 @@ impl ObjectStore for Delayed {
         let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         let _guard = Active(&self.active);
         self.peak.fetch_max(active, Ordering::SeqCst);
-        if self.delay_ms > 0 {
+        if self.slow_pack.get() == Some(path) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        } else if self.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
         }
         let result = self.inner.get_opts(path, options).await;
@@ -109,6 +114,7 @@ impl ObjectStore for Delayed {
 async fn fixture(
     count: usize,
     delay_ms: u64,
+    pack_bytes: u64,
 ) -> (
     Repository<ChunkedBlobStore, MemoryMetadataStore>,
     Arc<Delayed>,
@@ -127,6 +133,7 @@ async fn fixture(
         active: AtomicUsize::new(0),
         peak: AtomicUsize::new(0),
         completed: Mutex::new(Vec::new()),
+        slow_pack: OnceLock::new(),
         delay_ms,
     });
     let payloads = ChunkedBlobStore::packed_with_options(
@@ -134,7 +141,7 @@ async fn fixture(
         Path::default(),
         crate::DEFAULT_AVG_CHUNK_SIZE,
         crate::PackOptions {
-            target_size: 16 * 1024,
+            target_size: pack_bytes,
             cache_capacity: 0,
         },
     )
@@ -157,7 +164,7 @@ async fn fixture(
 async fn physical_fsck_overlaps_delayed_reads_and_still_checks_every_payload() {
     // Below, at, and above the intended eight-read bound, plus a larger tree.
     for files in [6, 7, 8, 9, 166] {
-        let (repository, objects) = fixture(files, 1).await;
+        let (repository, objects) = fixture(files, 1, FIXTURE_PACK_BYTES).await;
         let report = repository.preview_fsck_repair(None).await.unwrap();
         assert!(report.is_healthy(), "{report:?}");
         assert_eq!(report.payloads_checked, files + 1);
@@ -178,9 +185,72 @@ async fn physical_fsck_overlaps_delayed_reads_and_still_checks_every_payload() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn physical_fsck_orders_findings_by_scan_order() {
+    // Fit within one read window and force separate packs. Delay the first
+    // damaged pack so the second one finishes first.
+    let (repository, objects) = fixture(6, 1, 1).await;
+    let snapshot = repository.metadata().snapshot().await.unwrap();
+    let mut records = snapshot.objects_unordered();
+    let mut payloads_by_pack = BTreeMap::<_, BTreeSet<_>>::new();
+    while let Some(record) = records.try_next().await.unwrap() {
+        let payload = record.payload();
+        if let Some(pack) = repository
+            .payloads()
+            .physical_scan_order(&payload)
+            .await
+            .unwrap()
+        {
+            payloads_by_pack.entry(pack).or_default().insert(payload);
+        }
+    }
+    let mut packs = payloads_by_pack.iter();
+    let (first, first_payloads) = packs.next().unwrap();
+    let (second, second_payloads) = packs.next().unwrap();
+    let pack_paths: Vec<_> = objects
+        .inner
+        .list(Some(&Path::from("packs")))
+        .map_ok(|object| object.location)
+        .try_collect()
+        .await
+        .unwrap();
+    let path_for = |pack: &crate::Digest| {
+        let name = pack.to_hex();
+        pack_paths
+            .iter()
+            .find(|path| path.filename() == Some(name.as_str()))
+            .unwrap()
+    };
+    let slow = path_for(first);
+    let fast = path_for(second);
+    objects.slow_pack.set(slow.clone()).unwrap();
+    for path in [slow, fast] {
+        objects.inner.delete(path).await.unwrap();
+    }
+    objects.completed.lock().unwrap().clear();
+
+    let report = repository.preview_fsck_repair(None).await.unwrap();
+    let completed = objects.completed.lock().unwrap();
+    let first_completion = completed.iter().position(|path| path == slow).unwrap();
+    let second_completion = completed.iter().position(|path| path == fast).unwrap();
+    assert!(second_completion < first_completion);
+
+    let expected: Vec<_> = first_payloads
+        .iter()
+        .chain(second_payloads)
+        .copied()
+        .collect();
+    let actual: Vec<_> = report
+        .findings
+        .iter()
+        .map(|finding| finding.payload)
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test(start_paused = true)]
 async fn physical_fsck_rejects_corrupt_and_missing_payloads_with_delayed_reads() {
     for missing in [false, true] {
-        let (repository, objects) = fixture(16, 1).await;
+        let (repository, objects) = fixture(16, 1, FIXTURE_PACK_BYTES).await;
         let mut packs = objects.inner.list(Some(&Path::from("packs")));
         let pack = packs.next().await.unwrap().unwrap().location;
         drop(packs);
@@ -216,7 +286,7 @@ async fn benchmark_physical_fsck_latency() {
         .parse()
         .unwrap();
     assert!((1..=10_000).contains(&files) && delay_ms <= 10);
-    let (repository, objects) = fixture(files, delay_ms).await;
+    let (repository, objects) = fixture(files, delay_ms, FIXTURE_PACK_BYTES).await;
     let started = std::time::Instant::now();
     let report = repository.preview_fsck_repair(None).await.unwrap();
     let nanos = started.elapsed().as_nanos();
