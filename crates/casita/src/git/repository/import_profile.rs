@@ -25,6 +25,8 @@ pub(crate) struct Profile {
     pub decoded_bytes: u64,
     pub peak_active: usize,
     pub peak_buffered_bytes: u64,
+    /// Times the source was reopened after decoding a full mapping window.
+    pub source_reopens: u64,
 }
 
 tokio::task_local! {
@@ -70,6 +72,10 @@ pub(crate) fn admitted(size: u64, active: usize, buffered: u64) {
         profile.peak_active = profile.peak_active.max(active);
         profile.peak_buffered_bytes = profile.peak_buffered_bytes.max(buffered);
     });
+}
+
+pub(crate) fn source_reopened() {
+    let _ = CURRENT.try_with(|profile| profile.lock().unwrap().source_reopens += 1);
 }
 
 fn peak_rss_bytes() -> Option<u64> {

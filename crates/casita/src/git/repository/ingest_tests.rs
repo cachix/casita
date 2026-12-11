@@ -326,6 +326,54 @@ async fn object_and_byte_limits_preserve_initial_incremental_and_unchanged_views
     }
 }
 
+/// A source of loose blobs with these sizes, committed in one tree.
+fn sized_source(sizes: &[usize]) -> Source {
+    let source = Source(tempfile::tempdir().unwrap());
+    source.git(&["init", "-q", "-b", "main", "--object-format=sha1"]);
+    for (index, size) in sizes.iter().enumerate() {
+        std::fs::write(
+            source.0.path().join(format!("{index:06}")),
+            vec![b'a' + index as u8; *size],
+        )
+        .unwrap();
+    }
+    source.git(&["add", "."]);
+    source.git(&["commit", "-q", "-m", "sized"]);
+    source
+}
+
+#[tokio::test]
+async fn the_source_reopens_after_each_full_mapping_window() {
+    let window = MAX_GIT_SOURCE_MAPPING_WINDOW_BYTES as usize;
+    let half = window / 2;
+    // Every case also decodes the commit and tree, a few hundred bytes, before
+    // its blobs, which are admitted in name order. The small blobs after an
+    // oversized one would each reopen the source if the window did not reset.
+    for (sizes, concurrency, reopens) in [
+        (vec![half - 1024, half - 1024], 16, 0),
+        (vec![half, half], 1, 1),
+        (vec![window + 1, 1024, 1024], 16, 1),
+    ] {
+        let source = sized_source(&sizes);
+        let budget = 64 * 1024 * 1024;
+        let (repository, _) = repository(concurrency, budget, 0);
+        let (result, profile) = import_profile::capture(
+            repository.import_native_git_view(source.0.path(), &options(concurrency, budget)),
+        )
+        .await;
+        let result = result.unwrap();
+        validate(&repository, &source, &result).await;
+        assert_eq!(profile.decoded_objects, sizes.len() as u64 + 2);
+        let blobs = sizes.iter().sum::<usize>() as u64;
+        assert!(profile.decoded_bytes > blobs && profile.decoded_bytes < blobs + 1024);
+        assert_eq!(
+            profile.source_reopens, reopens,
+            "{sizes:?} at concurrency {concurrency} decoded {} bytes",
+            profile.decoded_bytes
+        );
+    }
+}
+
 #[tokio::test]
 async fn failed_and_cancelled_imports_drop_work_and_preserve_the_previous_root() {
     let source = Source::new(17, false);
