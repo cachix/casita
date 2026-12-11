@@ -605,8 +605,11 @@ cache. The paging investigation's paired results remain in the report above.
 
 ### Full collection inventory
 
-The [membership batching comparison](reports/2026-10-09-collection-membership/README.md)
-records paired upstream and batched planning times, spill counts and stalls
+The [2026-12-11 inventory batching comparison](reports/2026-12-11-collection-inventory-batches/README.md)
+records paired planning times for upstream, batched membership checks alone, and
+batched membership checks with batched inventory inserts. The earlier
+[membership batching comparison](reports/2026-10-09-collection-membership/README.md)
+records batched membership checks alone against an older upstream, with stalls
 common to both builds.
 
 ```console
@@ -622,6 +625,7 @@ shared directory edges, the remaining chunk set, unchanged preview revision and
 spill cleanup. Live files use distinct 4,096-byte repeating patterns, except for
 one eight-byte file; all five orphans are 4,096 bytes. With 1,024-byte average
 chunks, this exercises both stored manifests and single-chunk manifest elision.
+Each file's chunks repeat one digest, so inventory batches see duplicate keys.
 The fixture checks these representations before timing. It does not measure a
 complete server ingestion or sweep latency.
 

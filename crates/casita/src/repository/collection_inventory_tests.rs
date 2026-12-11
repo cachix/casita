@@ -305,6 +305,20 @@ async fn pinned_payloads_keep_chunks_across_spill_and_page_boundaries() {
         .unwrap()
         .record()
         .payload();
+    // Unpublished payloads pinned only through their chunks: each manifest is
+    // stale, but every chunk stays live while the pin holds. More than one
+    // frontier of chunk pins crosses the pin inventory's batch boundary.
+    let mut chunk_pinned = Vec::new();
+    for index in 0..CLOSURE_FRONTIER + 4 {
+        chunk_pinned.push(
+            mutation
+                .stage_blob(&inventory_bytes(2000 + index, true))
+                .await
+                .unwrap()
+                .record()
+                .payload(),
+        );
+    }
     mutation
         .publish_rooted(staged, RootName::try_from("live").unwrap(), root)
         .await
@@ -332,13 +346,27 @@ async fn pinned_payloads_keep_chunks_across_spill_and_page_boundaries() {
         .try_collect()
         .await
         .unwrap();
+    let mut pinned_chunks = BTreeSet::new();
+    for payload in &chunk_pinned {
+        let chunks = repository
+            .payloads()
+            .chunks(payload)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(chunks.len() >= 2);
+        pinned_chunks.extend(chunks.into_iter().map(|chunk| chunk.digest));
+    }
+    assert!(pinned_chunks.len() > CLOSURE_FRONTIER);
+    assert!(pinned_chunks.is_disjoint(&orphan_chunks));
     // Absent pins precede no physical data and must be tolerated.
     let resources: BTreeSet<_> = pinned
         .iter()
         .map(|(_, payload, _)| PinResource::Blob(*payload))
         .chain((0..3u8).map(|index| PinResource::Blob(BlobId::new(Digest::hash(&[b'p', index])))))
+        .chain(pinned_chunks.iter().copied().map(PinResource::Chunk))
         .collect();
-    assert!(resources.len() > CLOSURE_FRONTIER);
+    assert!(resources.len() > 2 * CLOSURE_FRONTIER);
     let ledger = repository.metadata().pin_store().await.unwrap();
     let pin = DataPinLease::acquire(
         ledger,
@@ -350,9 +378,36 @@ async fn pinned_payloads_keep_chunks_across_spill_and_page_boundaries() {
     )
     .await
     .unwrap();
+    // Sweep re-checks pins before deleting, so only the plan's own preview
+    // shows whether every pinned chunk and payload was classified live.
+    let plan = repository
+        .collection_plan(
+            repository.coordination.clone().lock_owned().await,
+            repository.exclusive_fs().await.unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.preview.payload_blobs, 1 + chunk_pinned.len());
+    assert_eq!(plan.preview.chunks, orphan_chunks.len());
+    plan.logical.protection.collector.finish().await.unwrap();
+    drop(plan);
+    crate::flush_repository_leases().await.unwrap();
     let outcome = repository.collect().await.unwrap();
-    assert_eq!(outcome.removed.payload_blobs, 1);
+    assert_eq!(outcome.removed.payload_blobs, 1 + chunk_pinned.len());
+    assert_eq!(outcome.removed.chunks, orphan_chunks.len());
     assert!(!repository.payloads().has(&orphan).await.unwrap());
+    let manifests: BTreeSet<_> = repository
+        .payloads()
+        .list_blobs()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(
+        chunk_pinned
+            .iter()
+            .all(|payload| !manifests.contains(payload))
+    );
     for (_, payload, bytes) in &pinned {
         assert_eq!(
             &repository
@@ -376,6 +431,13 @@ async fn pinned_payloads_keep_chunks_across_spill_and_page_boundaries() {
     drop(pin);
     crate::flush_repository_leases().await.unwrap();
     repository.collect().await.unwrap();
+    let remaining: BTreeSet<_> = repository
+        .payloads()
+        .list_chunks()
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(remaining.is_disjoint(&pinned_chunks));
     for (published, payload, bytes) in pinned {
         if published {
             assert_eq!(
