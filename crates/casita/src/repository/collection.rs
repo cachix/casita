@@ -1112,18 +1112,21 @@ where
                 .expect("mark snapshot")
                 .object_batch(&keys)
                 .await?;
-            for (key, record) in keys.into_iter().zip(found) {
-                let record = record.ok_or_else(|| {
-                    MetadataError::Corruption(format!(
-                        "marked object {key} is absent from its snapshot"
-                    ))
-                })?;
-                live_payloads.insert(record.payload()).await?;
-            }
+            let payloads = keys
+                .into_iter()
+                .zip(found)
+                .map(|(key, record)| {
+                    record.map(|record| record.payload()).ok_or_else(|| {
+                        MetadataError::Corruption(format!(
+                            "marked object {key} is absent from its snapshot"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            live_payloads.insert_batch(&payloads).await?;
             after = Some(last);
         }
 
-        let mut live_chunks = SpillSet::new(area.clone(), "live-chunks");
         let live_payloads = live_payloads.freeze().await?;
 
         // Build the manifest inventory once. Besides classifying stale
@@ -1131,14 +1134,16 @@ where
         // one-chunk payloads without one guaranteed-miss object-store GET per
         // payload during the chunk mark pass.
         let mut physical_blobs = SpillSet::new(area.clone(), "physical-blobs");
-        let mut blobs = self.payloads.list_blobs();
-        while let Some(blob) = blobs.next().await {
-            physical_blobs.insert(blob?).await?;
+        let mut blobs = self.payloads.list_blobs().try_chunks(CLOSURE_FRONTIER);
+        while let Some(page) = blobs.next().await {
+            physical_blobs
+                .insert_batch(&page.map_err(|error| error.1)?)
+                .await?;
         }
         drop(blobs);
         let physical_blobs = physical_blobs.freeze().await?;
-        let physical_blobs = &physical_blobs;
 
+        let mut live_chunks = LiveChunks::new(area.clone());
         let mut after = None;
         loop {
             let payloads = live_payloads.page(after, CLOSURE_FRONTIER).await?;
@@ -1165,10 +1170,9 @@ where
             let reads = futures::stream::iter(reads).buffered(COLLECTION_PAYLOAD_READS);
             futures::pin_mut!(reads);
             while let Some(chunks) = reads.next().await {
-                let chunks = chunks?;
-                for chunk in chunks {
-                    live_chunks.insert(chunk.digest).await?;
-                }
+                live_chunks
+                    .mark(chunks?.into_iter().map(|chunk| chunk.digest))
+                    .await?;
             }
             after = Some(last);
         }
@@ -1177,19 +1181,29 @@ where
         // manifest may still be in flight; retain existing representations and
         // tolerate the absent ones until the write completes.
         let mut pinned_payloads = SpillSet::new(area.clone(), "pinned-payloads");
-        for pin in logical.pins.pins.values() {
-            for resource in &pin.resources {
-                match resource {
-                    crate::metadata::PinResource::Blob(blob) => {
-                        pinned_payloads.insert(*blob).await?;
+        let mut blobs = Vec::with_capacity(CLOSURE_FRONTIER);
+        let resources = logical
+            .pins
+            .pins
+            .values()
+            .flat_map(|pin| pin.resources.iter());
+        for resource in resources {
+            match resource {
+                crate::metadata::PinResource::Blob(blob) => {
+                    blobs.push(*blob);
+                    if blobs.len() == CLOSURE_FRONTIER {
+                        pinned_payloads.insert_batch(&blobs).await?;
+                        blobs.clear();
                     }
-                    crate::metadata::PinResource::Chunk(chunk) => {
-                        live_chunks.insert(*chunk).await?;
-                    }
-                    _ => {}
                 }
+                crate::metadata::PinResource::Chunk(chunk) => {
+                    live_chunks.mark([*chunk]).await?;
+                }
+                _ => {}
             }
         }
+        pinned_payloads.insert_batch(&blobs).await?;
+        drop(blobs);
         let pinned_payloads = pinned_payloads.freeze().await?;
         let mut after = None;
         loop {
@@ -1206,13 +1220,14 @@ where
             let manifests = physical_blobs.contains_batch(&unpublished).await?;
             for (payload, present) in unpublished.into_iter().zip(manifests) {
                 if let Some(chunks) = self.payloads.chunks_for_gc(&payload, present).await? {
-                    for chunk in chunks {
-                        live_chunks.insert(chunk.digest).await?;
-                    }
+                    live_chunks
+                        .mark(chunks.into_iter().map(|chunk| chunk.digest))
+                        .await?;
                 }
             }
             after = Some(last);
         }
+        let live_chunks = live_chunks.finish().await?;
 
         let mut stale_blobs = SpillSet::new(area.clone(), "stale-blobs");
         let mut after = None;
@@ -1228,28 +1243,33 @@ where
                 .filter_map(|(blob, live)| (!live).then_some(blob))
                 .collect();
             let pinned = pinned_payloads.contains_batch(&candidates).await?;
-            for (blob, pinned) in candidates.into_iter().zip(pinned) {
-                if !pinned {
-                    stale_blobs.insert(blob).await?;
-                }
-            }
+            let stale: Vec<_> = candidates
+                .into_iter()
+                .zip(pinned)
+                .filter_map(|(blob, pinned)| (!pinned).then_some(blob))
+                .collect();
+            stale_blobs.insert_batch(&stale).await?;
             after = Some(last);
         }
 
         drop(live_payloads);
+        drop(pinned_payloads);
+        drop(physical_blobs);
         let live_chunks = live_chunks.freeze().await?;
         let mut stale_chunks = SpillSet::new(area.clone(), "stale-chunks");
         let mut chunks = self.payloads.list_chunks().try_chunks(CLOSURE_FRONTIER);
         while let Some(page) = chunks.next().await {
             let page = page.map_err(|error| error.1)?;
             let live = live_chunks.contains_batch(&page).await?;
-            for (chunk, live) in page.into_iter().zip(live) {
-                if !live {
-                    stale_chunks.insert(chunk).await?;
-                }
-            }
+            let stale: Vec<_> = page
+                .into_iter()
+                .zip(live)
+                .filter_map(|(chunk, live)| (!live).then_some(chunk))
+                .collect();
+            stale_chunks.insert_batch(&stale).await?;
         }
         drop(chunks);
+        drop(live_chunks);
 
         let preview = CollectionPreview {
             logical_objects: logical.preview.logical_objects,
@@ -1279,6 +1299,78 @@ const SWEEP_PAGE: usize = 1024;
 
 /// Concurrent payload inventories during collection's chunk mark pass.
 const COLLECTION_PAYLOAD_READS: usize = 8;
+
+/// Share one bounded batch across manifests and individual chunk pins.
+struct LiveChunks {
+    marked: SpillSet<ChunkId>,
+    pending: Vec<ChunkId>,
+}
+
+impl LiveChunks {
+    fn new(area: SpillArea) -> Self {
+        Self {
+            marked: SpillSet::new(area, "live-chunks"),
+            pending: Vec::with_capacity(CLOSURE_FRONTIER),
+        }
+    }
+
+    async fn mark(
+        &mut self,
+        chunks: impl IntoIterator<Item = ChunkId>,
+    ) -> Result<(), crate::error::Error> {
+        // Even one paged manifest can contain many frontiers. Skip runs of
+        // identical chunks before they consume space in the batch.
+        for chunk in chunks {
+            if self.pending.last() == Some(&chunk) {
+                continue;
+            }
+            self.pending.push(chunk);
+            if self.pending.len() == CLOSURE_FRONTIER {
+                self.flush().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), crate::error::Error> {
+        // The in-memory set deduplicates on insertion. Once it has spilled,
+        // avoid probing storage more than once per digest in this batch.
+        if self.marked.spilled() {
+            self.pending.sort_unstable();
+            self.pending.dedup();
+        }
+        self.marked.insert_batch(&self.pending).await?;
+        self.pending.clear();
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<SpillSet<ChunkId>, crate::error::Error> {
+        self.flush().await?;
+        Ok(self.marked)
+    }
+}
+
+// Inspect the private buffer here so the inventory probe can also run on
+// revisions that predate LiveChunks.
+#[cfg(test)]
+#[tokio::test]
+async fn live_chunk_buffer_stays_bounded_across_manifests_and_pins() {
+    let area = SpillArea::new(None, SpillLimits::default());
+    let mut chunks = LiveChunks::new(area);
+    let capacity = chunks.pending.capacity();
+    let digest = |i: usize| ChunkId::new(crate::Digest::hash(&i.to_le_bytes()));
+    chunks.mark([digest(0)]).await.unwrap();
+    chunks
+        .mark((1..CLOSURE_FRONTIER).map(digest))
+        .await
+        .unwrap();
+    assert!(chunks.pending.is_empty());
+    let end = 16 * CLOSURE_FRONTIER + 1;
+    chunks.mark((0..end).map(digest)).await.unwrap();
+    assert_eq!(chunks.pending.capacity(), capacity);
+    assert_eq!(chunks.pending, [digest(end - 1)]);
+    assert_eq!(chunks.finish().await.unwrap().len(), end);
+}
 
 #[cfg(test)]
 fn abort_after_emergency_sweep_for_test() {
