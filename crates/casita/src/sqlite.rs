@@ -11,8 +11,8 @@
 //!
 //! Turso's experimental multi-process WAL is enabled when the database is
 //! built, on every supported platform. MVCC is intentionally not enabled:
-//! casita serializes writes on one connection in-process, while the WAL
-//! coordinates separate processes and keeps readers moving during a write.
+//! each handle serializes writes on one connection, while the WAL coordinates
+//! separate handles and processes and keeps readers moving during a write.
 //!
 //! Database transactions protect logical state; durable repository pins retain
 //! data used by mutations and stable reads during physical collection.
@@ -41,16 +41,8 @@ const IDLE_READ_CONNECTIONS: usize = 8;
 pub(crate) struct ReadConnection {
     connection: Option<Connection>,
     idle: Arc<Mutex<Vec<Connection>>>,
-    files: Arc<DatabaseFiles>,
-}
-
-impl ReadConnection {
-    /// Before each read of a retained snapshot: fail once this process found
-    /// the files it reads replaced, since what it would read is no longer
-    /// durable.
-    pub(crate) fn before_read(&self) -> Result<(), crate::metadata::MetadataError> {
-        self.files.before_read()
-    }
+    /// Release the engine and locks only after this connection and pool.
+    _files: Arc<DatabaseFiles>,
 }
 
 impl Deref for ReadConnection {
@@ -143,15 +135,18 @@ const REPOSITORY_USER_VERSION: i64 = 6;
 
 /// A Turso database shared by persistent repository-state components.
 ///
-/// One connection is reserved for writes and guarded by an async mutex so a
-/// process issues at most one write transaction at a time. Reads borrow a
-/// small pool of independent Turso connections and may proceed concurrently.
+/// Handles to one database share the engine within a process. Each handle
+/// serializes writes on its own connection and serves concurrent reads
+/// from a small pool of independent connections.
 pub struct TursoDb {
     path: PathBuf,
-    files: Arc<DatabaseFiles>,
-    database: Database,
     writer: Arc<tokio::sync::Mutex<Connection>>,
     idle_readers: Arc<Mutex<Vec<Connection>>>,
+    /// Last: the engine and its connections keep a descriptor of the database
+    /// file open, and must close before the locks are released. Where locks
+    /// are process-scoped, closing it later would release the locks of a
+    /// handle opened meanwhile.
+    files: Arc<DatabaseFiles>,
 }
 
 impl TursoDb {
@@ -169,6 +164,10 @@ impl TursoDb {
     /// here; query execution remains fully async.
     ///
     /// `path` must be valid UTF-8 because Turso's builder takes a `&str`.
+    /// Use one path for the database and its WAL. Directory symlinks that
+    /// resolve to the same location work. A different canonical directory
+    /// (such as a bind mount) or filename for a live database is rejected
+    /// within this process.
     ///
     /// This drives async setup to completion with a blocking executor, so an
     /// async caller should run it under [`spawn_blocking`](tokio::task::spawn_blocking)
@@ -187,47 +186,21 @@ impl TursoDb {
         // client interferes with opening or initializing them. Turso's
         // multi-process WAL opens the database without a lock of its own
         // (`OpenFlags::NoLock`); if it took one, every open here would fail.
-        let locked = DatabaseFiles::lock(&path)?;
-        let (database, writer) = futures::executor::block_on(async {
-            let builder = Builder::new_local(path_str);
-            // Windows coordinates the shared WAL through the IOCP backend:
-            // the default syscall backend does not implement the byte-range
-            // locking and shutdown checkpointing a second process needs.
-            // `tests/turso_multiprocess.rs` is the regression test.
-            #[cfg(windows)]
-            let builder = builder.with_io("experimental_win_iocp");
-            let database = builder.experimental_multiprocess_wal(true).build().await?;
-            let mut writer = database.connect()?;
-            // Acquire the WAL write lock before reading a revision. A deferred
-            // read-to-write upgrade can fail BUSY_SNAPSHOT under foreign writers.
-            writer.set_transaction_behavior(turso::transaction::TransactionBehavior::Immediate);
-            configure_connection(&writer)?;
-
-            // Opening an already-current repository is a read-only operation.
-            // Besides avoiding needless WAL traffic in the common case, this
-            // is what lets an existing repository open after its filesystem
-            // has reached ENOSPC so collection can reclaim space.
-            let found = query_i64(&writer, "PRAGMA user_version").await?;
-            if found != REPOSITORY_USER_VERSION {
-                initialize_schema(&writer, found, &path).await?;
-            }
-            // `synchronous` is connection-local and changes no persistent
-            // page, so configuring it does not consume filesystem space.
-            writer.execute_batch("PRAGMA synchronous = FULL;").await?;
-            Ok::<_, Error>((database, writer))
-        })?;
-        let files = Arc::new(locked.opened()?);
+        let (files, writer) = DatabaseFiles::open(
+            &path,
+            || build_database(path_str),
+            |database| futures::executor::block_on(open_writer(database, &path)),
+        )?;
 
         Ok(Arc::new(Self {
             path,
-            files,
-            database,
             writer: Arc::new(tokio::sync::Mutex::new(writer)),
             idle_readers: Arc::new(Mutex::new(Vec::new())),
+            files: Arc::new(files),
         }))
     }
 
-    /// Run one operation on the process's serialized write connection.
+    /// Run one operation on this handle's serialized write connection.
     ///
     /// The operation runs to completion on the blocking pool via
     /// [`spawn_blocking`](tokio::task::spawn_blocking). This keeps two
@@ -260,7 +233,7 @@ impl TursoDb {
         let mut guard = self.writer.clone().lock_owned().await;
         let this = self.clone();
         tokio::task::spawn_blocking(move || {
-            futures::executor::block_on(async move {
+            let written = futures::executor::block_on(async {
                 // Never write while a SQLite client could roll the write back,
                 // or to a WAL a new process would not read.
                 this.files.before_change()?;
@@ -272,9 +245,14 @@ impl TursoDb {
                 }
                 // Nor report a write that reached such a WAL meanwhile.
                 let value = result?;
-                this.files.after_commit()?;
+                this.files.verify()?;
                 Ok(value)
-            })
+            });
+            // The writer keeps the engine open, so it closes before the
+            // handle can release the locks; see the `files` field.
+            drop(guard);
+            drop(this);
+            written
         })
         .await?
     }
@@ -292,7 +270,7 @@ impl TursoDb {
 
     /// A new serialized write connection.
     async fn connect_writer(&self) -> Result<Connection, Error> {
-        let mut writer = self.database.connect()?;
+        let mut writer = self.files.database().connect()?;
         writer.set_transaction_behavior(turso::transaction::TransactionBehavior::Immediate);
         configure_connection(&writer)?;
         writer.execute_batch("PRAGMA synchronous = FULL;").await?;
@@ -343,7 +321,7 @@ impl TursoDb {
         let connection = match cached {
             Some(connection) => connection,
             None => {
-                let connection = self.database.connect()?;
+                let connection = self.files.database().connect()?;
                 configure_reader(&connection).await?;
                 connection
             }
@@ -353,7 +331,7 @@ impl TursoDb {
         let connection = ReadConnection {
             connection: Some(connection),
             idle: self.idle_readers.clone(),
-            files: self.files.clone(),
+            _files: self.files.clone(),
         };
         connection
             .execute_batch("BEGIN DEFERRED TRANSACTION;")
@@ -390,6 +368,41 @@ async fn query_i64(conn: &Connection, sql: &str) -> Result<i64, Error> {
         .await?
         .ok_or_else(|| format!("{sql} returned no row"))?
         .get(0)?)
+}
+
+fn build_database(path_str: &str) -> Result<Database, turso::Error> {
+    futures::executor::block_on(async {
+        let builder = Builder::new_local(path_str);
+        // Windows coordinates the shared WAL through the IOCP backend:
+        // the default syscall backend does not implement the byte-range
+        // locking and shutdown checkpointing a second process needs.
+        // `tests/turso_multiprocess.rs` is the regression test.
+        #[cfg(windows)]
+        let builder = builder.with_io("experimental_win_iocp");
+        builder.experimental_multiprocess_wal(true).build().await
+    })
+}
+
+/// Initialize or validate the schema for every handle, including reopens.
+async fn open_writer(database: &Database, path: &Path) -> Result<Connection, Error> {
+    let mut writer = database.connect()?;
+    // Acquire the WAL write lock before reading a revision. A deferred
+    // read-to-write upgrade can fail BUSY_SNAPSHOT under foreign writers.
+    writer.set_transaction_behavior(turso::transaction::TransactionBehavior::Immediate);
+    configure_connection(&writer)?;
+
+    // Opening an already-current repository is a read-only operation.
+    // Besides avoiding needless WAL traffic in the common case, this
+    // is what lets an existing repository open after its filesystem
+    // has reached ENOSPC so collection can reclaim space.
+    let found = query_i64(&writer, "PRAGMA user_version").await?;
+    if found != REPOSITORY_USER_VERSION {
+        initialize_schema(&writer, found, path).await?;
+    }
+    // `synchronous` is connection-local and changes no persistent
+    // page, so configuring it does not consume filesystem space.
+    writer.execute_batch("PRAGMA synchronous = FULL;").await?;
+    Ok(writer)
 }
 
 /// Create the repository schema in a database that has none, or reject it.

@@ -375,26 +375,25 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - Memory and SQLite now reject validation marks for missing objects with
   `MissingObject`, matching s3wal even when the commit sets no roots.
 
-- Opening a running repository's `casita.sqlite` with an ordinary SQLite
-  client, such as `sqlite3` or DB Browser for SQLite, can no longer roll the
-  repository back and leave it referencing deleted payloads. When such a client
-  closed, it folded only the frames it had read into the database file and
-  deleted the write-ahead log Casita was still writing. The next process to
-  open the repository then lost every later commit, while online collection
-  had already deleted payloads the restored state needed. Writing,
-  checkpointing, exclusive locking mode and leaving WAL mode did the same. On
-  Linux and macOS each process now holds SQLite's own locks against all of
-  these from before it opens the database until it closes it, including on a
-  full filesystem where SQLite's WAL index cannot be created, so such a client
-  fails with `database is locked` or `locking protocol`. A client already
-  holding the database exclusively makes opening and committing fail with the
-  retryable `MetadataError::ForeignSqliteLock` until it closes. On every
-  platform, a process checks that its database and log are still the files it
-  opened when it opens, commits and deletes payloads. Once it finds them
-  removed or replaced, it stops acknowledging commits, deleting payloads and
-  serving reads, including from snapshots it already held, failing each with
-  `MetadataError::DatabaseReplaced` (category `RestartRequired`, never
-  retryable) until it restarts.
+- On Unix, including Linux and macOS, Casita prevents SQLite tools from
+  rolling back published roots by checkpointing stale state and deleting
+  the live write-ahead log (WAL). An attached tool, even an idle reader,
+  now blocks opening the repository. Close it and retry. Up to 509
+  Casita processes can hold one database open concurrently. Handles in the
+  same process share one lock claim. A conflicting lock or an exhausted
+  claim range returns `MetadataError::ForeignSqliteLock` (`Busy`).
+- On all platforms, Casita checks the database and WAL identities on open,
+  around commits and before deleting payloads. Once it detects a missing or
+  replaced file, existing handles to this database in the current process
+  permanently reject queries, writes and payload deletions. Retained
+  snapshots reject fallible reads, including buffered rows. The cached
+  revision and payload catalog remain accessible.
+  If Casita reports `MetadataError::DatabaseReplaced`, restart every
+  process using the repository.
+- Opening a second filename for a database already open in the same process
+  now returns `MetadataError::InvalidMetadata` (`InvalidInput`, `Never`)
+  without disrupting existing handles. Directory symlinks, which keep the
+  database and WAL together, still work.
 - NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
   archive decoder occupied a blocking worker while waiting on the consumer,
   which needs that pool to store the archive; with one worker, a 32 MiB file

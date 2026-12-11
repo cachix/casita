@@ -54,14 +54,38 @@ Do not point SQLite tools such as `sqlite3` or DB Browser for SQLite at the
 `casita.sqlite` of a running repository. Such a tool does not see Casita's
 multi-process coordination, and when it closes it would fold what it read into
 the database file and delete the write-ahead log Casita is still writing,
-silently undoing later commits. On Linux and macOS Casita holds SQLite's own
-locks against this, so the tool fails with `database is locked` or `locking
-protocol`, and a tool that was already holding the database exclusively makes
-Casita report the repository busy until it closes. Windows has no such
-protection: commits made while the tool was open can be lost when it closes.
-Casita detects the deleted log the next time it commits or deletes a payload,
-and from then on refuses commits, deletions and reads with a
-`restart_required` error until every process using the repository restarts.
+silently undoing later commits. On Unix, including Linux and macOS, Casita
+holds SQLite's own locks, so the tool fails with `database is locked` or `locking
+protocol`. If a tool is already attached, even as an idle reader, Casita
+reports the repository busy until the tool closes. Each Casita process
+claims one byte in SQLite's shared lock range. Up to 509 processes can open
+the same database concurrently. Handles within one process share a claim.
+
+On macOS, running an independent SQLite client in the same process as
+Casita is unsupported. Locks belong to the process, so they cannot exclude
+that client. Closing any descriptor for the database releases the process's
+locks until Casita takes them again. Avoid opening the live files directly.
+
+Windows has no SQLite lock protection. Close all SQLite tools before
+starting Casita. Commits made while a tool was open can be lost when
+it closes.
+
+On all platforms, Casita checks the database and log when it opens the
+repository, commits or deletes a payload. If it detects that either file
+was removed or replaced, existing handles for this database in the current
+process permanently reject queries, writes and payload deletions. Retained
+snapshots reject fallible reads, including buffered rows and the cached
+generation. The cached revision and payload catalog remain accessible.
+On a `restart_required` error, restart every process using the repository.
+
+Use the same database path in every process. A hard link or symlink to
+`casita.sqlite` alone gives it a different path for its WAL. Casita rejects
+that second name in the same process with `invalid_input` and leaves the
+original handles usable. A symlink to the whole repository directory keeps
+the database and WAL together and is supported. A bind mount or renamed
+directory with a different canonical path also counts as a second name.
+Close all handles before moving a repository. If the original path disappears,
+the next file check on an existing handle reports `restart_required`.
 
 To inspect the state, copy `casita.sqlite` together with `casita.sqlite-wal`
 to another directory and open the copy. Take the copy with every Casita

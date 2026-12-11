@@ -62,7 +62,7 @@ async fn publish(
 /// latest commit superseded, as a busy server does.
 async fn mutate_until_reclaimed(repository: &LocalRepository) {
     for _ in 0..=METADATA_RECLAIM_INTERVAL {
-        let _ = repository.mutation_session().await;
+        drop(repository.mutation_session().await.unwrap());
     }
 }
 
@@ -84,7 +84,7 @@ fn inode(path: &Path) -> Option<u64> {
 /// What a newly started process sees as the root's payload.
 fn read_in_new_process(repository: &Path) -> Result<Vec<u8>, String> {
     let output = Command::new(std::env::current_exe().unwrap())
-        .args([READER_TEST, "--exact", "--nocapture"])
+        .args([READER_TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env(REPOSITORY_ENV, repository)
         .output()
         .unwrap();
@@ -126,7 +126,8 @@ fn child_reads_the_durable_root() {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await.unwrap();
         let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        println!("payload={hex}");
+        // Single-threaded libtest writes the test name without a newline.
+        println!("\npayload={hex}");
         drop(reader);
         drop(hold);
         close(repository).await;
@@ -224,7 +225,7 @@ fn child_sqlite_client() {
     let action = Action::parse(&std::env::var(CLIENT_ACTION_ENV).unwrap());
     let connection = action.run(&database);
     println!(
-        "client={}",
+        "\nclient={}",
         match &connection {
             Ok(_) => "ok".to_owned(),
             Err(error) => format!("error:{error}"),
@@ -245,7 +246,7 @@ fn child_sqlite_client() {
 fn client_command(database: &Path, action: Action) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args([CLIENT_TEST, "--exact", "--nocapture"])
+        .args([CLIENT_TEST, "--exact", "--nocapture", "--test-threads=1"])
         .env(CLIENT_DATABASE_ENV, database)
         .env(CLIENT_ACTION_ENV, action.name());
     command
@@ -269,7 +270,7 @@ fn run_client(database: &Path, action: Action) -> Result<(), String> {
 
 /// A client that stays open until released.
 struct HeldClient {
-    child: std::process::Child,
+    child: Option<std::process::Child>,
     release: PathBuf,
 }
 
@@ -281,23 +282,40 @@ impl HeldClient {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let mut client = Self {
+            child: Some(child),
+            release,
+        };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while !release.with_extension("ready").exists() {
+        while !client.release.with_extension("ready").exists() {
+            if let Some(status) = client.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!("the SQLite client exited before signalling readiness with {status}");
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "the SQLite client did not start"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        Self { child, release }
+        client
     }
 
     /// Let the client close, and return what its action reported.
-    fn close(self) -> Result<(), String> {
+    fn close(mut self) -> Result<(), String> {
         std::fs::write(&self.release, b"").unwrap();
-        let output = self.child.wait_with_output().unwrap();
+        let output = self.child.take().unwrap().wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
         client_outcome(&output.stdout)
+    }
+}
+
+impl Drop for HeldClient {
+    fn drop(&mut self) {
+        // A failed test can unwind even while waiting for readiness.
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -311,13 +329,13 @@ async fn client_cannot_damage_a_live_repository(action: Action) {
     let log = inode(&wal(directory.path()));
 
     let client = run_client(&database, action);
-    let second = publish(&repository, SECOND).await;
+    publish(&repository, SECOND).await.unwrap();
     mutate_until_reclaimed(&repository).await;
 
     assert_eq!(
         read_in_new_process(directory.path()),
         Ok(SECOND.to_vec()),
-        "after a SQLite client ({action:?}) ran: {client:?}, publishing: {second:?}"
+        "after a SQLite client ({action:?}) ran: {client:?}"
     );
     assert_eq!(
         inode(&wal(directory.path())),
@@ -371,57 +389,82 @@ async fn closed_repository() -> tempfile::TempDir {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_client_open_before_casita_cannot_remove_the_wal_when_it_closes() {
-    let directory = closed_repository().await;
-    let database = directory.path().join("casita.sqlite");
-    let client = HeldClient::start(&database, Action::Read);
+async fn a_preexisting_client_blocks_open_until_it_closes() {
+    for action in [Action::Read, Action::ReadOnly, Action::ExclusiveRead] {
+        let directory = closed_repository().await;
+        let path = directory.path();
+        let database = path.join("casita.sqlite");
+        let client = HeldClient::start(&database, action);
+        let log = inode(&wal(path));
+        let attempt = Repository::local(path).await;
+        let after_open = inode(&wal(path));
+        client.close().unwrap();
+        assert_foreign_lock(attempt, &database);
+        assert_eq!(
+            after_open, log,
+            "opening changed the WAL with {action:?} attached"
+        );
+        assert_eq!(read_in_new_process(path), Ok(FIRST.to_vec()));
 
-    let repository = Repository::local(directory.path()).await.unwrap();
-    let log = inode(&wal(directory.path()));
-    publish(&repository, SECOND).await.unwrap();
-    mutate_until_reclaimed(&repository).await;
-    assert_eq!(
-        client.close(),
-        Ok(()),
-        "the client read before casita opened"
-    );
-
-    assert_eq!(read_in_new_process(directory.path()), Ok(SECOND.to_vec()));
-    assert_eq!(
-        inode(&wal(directory.path())),
-        log,
-        "the client removed the WAL on close"
-    );
-    close(repository).await;
+        let repository = Repository::local(path).await.unwrap();
+        publish(&repository, SECOND).await.unwrap();
+        mutate_until_reclaimed(&repository).await;
+        close(repository).await;
+        assert_eq!(read_in_new_process(path), Ok(SECOND.to_vec()));
+    }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_exclusive_client_open_before_casita_keeps_it_from_opening() {
-    let directory = closed_repository().await;
-    let database = directory.path().join("casita.sqlite");
-    let client = HeldClient::start(&database, Action::ExclusiveRead);
-
-    // The client will checkpoint and remove the WAL when it closes, and casita
-    // cannot stop it: opening is busy until then.
-    let error = match Repository::local(directory.path()).await {
-        Ok(_) => panic!("opened while a SQLite client holds the database exclusively"),
+fn assert_foreign_lock(attempt: Result<LocalRepository, RepositoryError>, database: &Path) {
+    let error = match attempt {
+        Ok(_) => panic!("opened while a SQLite client was attached"),
         Err(error) => error,
     };
     assert!(
-        matches!(
-            &error,
-            RepositoryError::Metadata(MetadataError::ForeignSqliteLock { path }) if *path == database
-        ),
+        matches!(&error, RepositoryError::Metadata(MetadataError::ForeignSqliteLock { path }) if path == database),
         "{error:?}"
     );
     assert_eq!(error.category(), RepositoryErrorCategory::Busy);
     assert_eq!(error.retry_disposition(), RetryDisposition::Retry);
-    assert_eq!(client.close(), Ok(()));
+}
 
-    let repository = Repository::local(directory.path()).await.unwrap();
-    publish(&repository, SECOND).await.unwrap();
-    assert_eq!(read_in_new_process(directory.path()), Ok(SECOND.to_vec()));
-    close(repository).await;
+/// Reverse the shutdown order. Even process teardown must not give an older
+/// reader the chance to delete a WAL containing newer acknowledged commits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_outliving_the_publisher_cannot_roll_back_the_repository() {
+    const CHILD: &str = "CASITA_PREATTACHED_READER_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = PathBuf::from(path);
+        let attempt = Repository::local(&path).await;
+        if let Ok(repository) = &attempt {
+            publish(repository, SECOND).await.unwrap();
+            mutate_until_reclaimed(repository).await;
+        }
+        assert_foreign_lock(attempt, &path.join("casita.sqlite"));
+        println!("publisher=busy");
+        return;
+    }
+    let directory = closed_repository().await;
+    let path = directory.path();
+    let client = HeldClient::start(&path.join("casita.sqlite"), Action::Read);
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "a_reader_outliving_the_publisher_cannot_roll_back_the_repository",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(CHILD, path)
+        .output()
+        .unwrap();
+    client.close().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("publisher=busy"));
+    assert_eq!(read_in_new_process(path), Ok(FIRST.to_vec()));
+}
+
+fn replace_wal(directory: &Path) {
+    let copy = directory.join("wal-copy");
+    std::fs::copy(wal(directory), &copy).unwrap();
+    std::fs::rename(copy, wal(directory)).unwrap();
 }
 
 /// The locks cannot stop every removal: a copy put in the WAL's place, as a
@@ -437,36 +480,78 @@ async fn commits_deletions_and_reads_stop_once_the_wal_is_replaced() {
     let retained = repository.metadata().snapshot().await.unwrap();
     let published = retained.root(&root()).await.unwrap();
     assert!(published.is_some());
-    let copy = directory.path().join("wal-copy");
-    std::fs::copy(wal(directory.path()), &copy).unwrap();
-    std::fs::rename(&copy, wal(directory.path())).unwrap();
+    replace_wal(directory.path());
 
     let second = publish(&repository, SECOND).await;
-    mutate_until_reclaimed(&repository).await;
     let error = second.expect_err("a commit to a replaced WAL was acknowledged");
-    assert_restart_required(&error);
-    assert!(
-        matches!(
-            &*error,
-            RepositoryError::Metadata(MetadataError::DatabaseReplaced { path })
-                if *path == wal(directory.path())
-        ),
-        "{error:?}"
-    );
+    assert_replaced(&error, directory.path());
     match repository.metadata().snapshot().await {
         Ok(_) => panic!("read the state of a replaced WAL"),
-        Err(error) => assert_restart_required(&RepositoryError::Metadata(error)),
+        Err(error) => assert_replaced(&RepositoryError::Metadata(error), directory.path()),
     }
     // Nor through a snapshot taken before the replacement was found.
     match retained.root(&root()).await {
         Ok(_) => panic!("a retained snapshot read the state of a replaced WAL"),
-        Err(error) => assert_restart_required(&RepositoryError::Metadata(error)),
+        Err(error) => assert_replaced(&RepositoryError::Metadata(error), directory.path()),
     }
     assert_eq!(read_in_new_process(directory.path()), Ok(FIRST.to_vec()));
     close(repository).await;
 }
 
-fn assert_restart_required(error: &RepositoryError) {
+/// The first operation to notice the replacement can be another open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopening_cannot_adopt_a_replaced_wal_for_a_live_engine() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let first = Repository::local(path).await.unwrap();
+    publish(&first, FIRST).await.unwrap();
+    let retained = first.metadata().snapshot().await.unwrap();
+    replace_wal(path);
+
+    let error = match Repository::local(path).await {
+        Ok(_) => panic!("a new handle adopted the replacement WAL"),
+        Err(error) => error,
+    };
+    assert_replaced(&error, path);
+    assert_replaced(&retained.root(&root()).await.unwrap_err().into(), path);
+    assert_replaced(&publish(&first, SECOND).await.unwrap_err(), path);
+    drop(retained);
+    close(first).await;
+    assert_eq!(read_in_new_process(path), Ok(FIRST.to_vec()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_invalidates_sibling_snapshots_writes_and_reopens() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let first = Repository::local(path).await.unwrap();
+    publish(&first, FIRST).await.unwrap();
+    let sibling = Repository::local(path).await.unwrap();
+    let retained = sibling.metadata().snapshot().await.unwrap();
+    let original = path.join("original-wal");
+    std::fs::hard_link(wal(path), &original).unwrap();
+    replace_wal(path);
+    assert_replaced(&publish(&first, SECOND).await.unwrap_err(), path);
+    close(first).await;
+
+    // Even restoring the original inode cannot clear the recorded failure.
+    std::fs::rename(original, wal(path)).unwrap();
+    assert_replaced(&retained.root(&root()).await.unwrap_err().into(), path);
+    assert_replaced(&publish(&sibling, SECOND).await.unwrap_err(), path);
+    match Repository::local(path).await {
+        Ok(_) => panic!("reopened an invalidated engine"),
+        Err(error) => assert_replaced(&error, path),
+    }
+    drop(retained);
+    close(sibling).await;
+    assert_eq!(read_in_new_process(path), Ok(FIRST.to_vec()));
+}
+
+fn assert_replaced(error: &RepositoryError, directory: &Path) {
+    assert!(
+        matches!(error, RepositoryError::Metadata(MetadataError::DatabaseReplaced { path }) if *path == wal(directory)),
+        "{error:?}"
+    );
     assert_eq!(
         error.category(),
         RepositoryErrorCategory::RestartRequired,
@@ -502,12 +587,204 @@ async fn a_refused_loose_blob_deletion_reports_the_metadata_error() {
             .await
             .unwrap_err(),
     );
-    assert_restart_required(&error);
-    assert!(
-        matches!(&error, RepositoryError::Metadata(MetadataError::DatabaseReplaced { path: replaced })
-        if *replaced == wal(path)),
-        "{error:?}"
-    );
+    assert_replaced(&error, path);
     drop(mutation);
     close(repository).await;
+}
+
+#[tokio::test]
+async fn invalidated_snapshot_rejects_buffered_rows_and_generation() {
+    use futures::{StreamExt as _, TryStreamExt as _};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let repo = Repository::local(path).await.unwrap();
+    publish(&repo, FIRST).await.unwrap();
+    {
+        let mutation = repo.mutation_session().await.unwrap();
+        let staged = mutation.stage_blob(SECOND).await.unwrap();
+        let key = staged.record().key().clone();
+        let name = RootName::try_from("foreign-sqlite/other").unwrap();
+        mutation
+            .publish_rooted(vec![staged], name, key)
+            .await
+            .unwrap();
+    }
+    let snapshot = repo.metadata().snapshot().await.unwrap();
+    let generation = snapshot.generation().unwrap();
+    let prefix = RootName::try_from("foreign-sqlite").unwrap();
+    let mut streams = [
+        snapshot.objects().map_ok(drop).boxed(),
+        snapshot
+            .objects_created_through(generation)
+            .map_ok(drop)
+            .boxed(),
+        snapshot.roots().map_ok(drop).boxed(),
+        snapshot.roots_under(&prefix).map_ok(drop).boxed(),
+    ];
+    // Each page has two entries. Leave the second in the stream's buffer.
+    for stream in &mut streams {
+        stream.next().await.unwrap().unwrap();
+    }
+    replace_wal(path);
+    assert_replaced(&publish(&repo, SECOND).await.unwrap_err(), path);
+    for mut stream in streams {
+        assert_replaced(&stream.next().await.unwrap().unwrap_err().into(), path);
+        assert!(stream.next().await.is_none());
+    }
+    assert_replaced(&snapshot.generation().unwrap_err().into(), path);
+    drop(snapshot);
+    close(repo).await;
+}
+
+#[tokio::test]
+async fn invalidated_snapshot_rejects_empty_record_and_object_batches() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let repo = Repository::local(path).await.unwrap();
+    publish(&repo, FIRST).await.unwrap();
+    let snapshot = repo.metadata().snapshot().await.unwrap();
+    assert!(snapshot.get(&[]).await.unwrap().is_empty());
+    assert!(snapshot.object_batch(&[]).await.unwrap().is_empty());
+    replace_wal(path);
+    assert_replaced(&publish(&repo, SECOND).await.unwrap_err(), path);
+
+    let records = snapshot.get(&[]).await;
+    let objects = snapshot.object_batch(&[]).await;
+    drop(snapshot);
+    close(repo).await;
+    assert_replaced(&records.unwrap_err().into(), path);
+    assert_replaced(&objects.unwrap_err().into(), path);
+}
+
+// A second name for the database alone has different WAL and coordination
+// paths. Reject that open without invalidating the original repository.
+async fn reject_database_alias(link: impl FnOnce(&Path, &Path) -> std::io::Result<()>) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let other = tempfile::tempdir().unwrap();
+    let repo = Repository::local(path).await.unwrap();
+    publish(&repo, FIRST).await.unwrap();
+    let snapshot = repo.metadata().snapshot().await.unwrap();
+    let original = snapshot.root(&root()).await.unwrap().unwrap();
+    link(
+        &path.join("casita.sqlite"),
+        &other.path().join("casita.sqlite"),
+    )
+    .unwrap();
+
+    let error = match Repository::local(other.path()).await {
+        Ok(_) => panic!("opened a second name for a live database"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        error.category(),
+        RepositoryErrorCategory::InvalidInput,
+        "{error}"
+    );
+    assert_eq!(error.retry_disposition(), RetryDisposition::Never);
+    for suffix in ["-wal", "-shm", "-tshm"] {
+        assert!(!other.path().join(format!("casita.sqlite{suffix}")).exists());
+    }
+
+    let sibling = Repository::local(path).await.unwrap();
+    publish(&repo, SECOND).await.unwrap();
+    assert_eq!(snapshot.root(&root()).await.unwrap(), Some(original));
+    drop(snapshot);
+    close(sibling).await;
+    close(repo).await;
+    assert_eq!(read_in_new_process(path), Ok(SECOND.to_vec()));
+}
+
+#[tokio::test]
+async fn a_hard_link_cannot_invalidate_the_original_repository() {
+    reject_database_alias(|source, alias| std::fs::hard_link(source, alias)).await;
+}
+
+#[tokio::test]
+async fn a_file_symlink_cannot_invalidate_the_original_repository() {
+    reject_database_alias(|source, alias| std::os::unix::fs::symlink(source, alias)).await;
+}
+
+#[tokio::test]
+async fn a_directory_symlink_shares_the_database_and_wal() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("repository");
+    let alias = directory.path().join("alias");
+    let repo = Repository::local(&path).await.unwrap();
+    publish(&repo, FIRST).await.unwrap();
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    let sibling = Repository::local(&alias).await.unwrap();
+    publish(&sibling, SECOND).await.unwrap();
+    close(sibling).await;
+    close(repo).await;
+    assert_eq!(read_in_new_process(&path), Ok(SECOND.to_vec()));
+}
+
+enum Detect {
+    Write,
+    Reopen,
+}
+
+// Only change the database inode. The old engine still owns the WAL and
+// Turso's coordination path. A new handle must not acquire those sidecars.
+async fn database_inode_changed(detect: Detect) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let repo = Repository::local(path).await.unwrap();
+    publish(&repo, FIRST).await.unwrap();
+    let retained = repo.metadata().snapshot().await.unwrap();
+    let database = path.join("casita.sqlite");
+    let copy = path.join("copy");
+    std::fs::copy(&database, &copy).unwrap();
+    std::fs::rename(copy, &database).unwrap();
+    let index = path.join("casita.sqlite-shm");
+    std::fs::remove_file(&index).unwrap();
+
+    let error = match detect {
+        Detect::Write => *publish(&repo, SECOND).await.unwrap_err(),
+        Detect::Reopen => match Repository::local(path).await {
+            Ok(_) => panic!("new engine opened a live coordination path"),
+            Err(error) => error,
+        },
+    };
+    let touched = index.exists();
+    let read = retained.root(&root()).await;
+    drop(retained);
+    close(repo).await;
+    assert!(
+        matches!(&error, RepositoryError::Metadata(MetadataError::DatabaseReplaced { path }) if *path == database),
+        "{error:?}"
+    );
+    assert_eq!(error.category(), RepositoryErrorCategory::RestartRequired);
+    assert_eq!(error.retry_disposition(), RetryDisposition::Never);
+    assert!(matches!(read, Err(MetadataError::DatabaseReplaced {path}) if path == database));
+    assert!(
+        !touched,
+        "old engine recreated the replacement database's WAL index"
+    );
+    // After the last share closes, a fresh engine can adopt the new file.
+    let fresh = Repository::local(path).await.unwrap();
+    publish(&fresh, SECOND).await.unwrap();
+    close(fresh).await;
+    assert_eq!(read_in_new_process(path), Ok(SECOND.to_vec()));
+}
+
+#[tokio::test]
+async fn replaced_database_is_rejected_before_recreating_the_index() {
+    database_inode_changed(Detect::Write).await;
+}
+
+#[tokio::test]
+async fn replaced_database_is_rejected_before_reopening_the_engine() {
+    database_inode_changed(Detect::Reopen).await;
+}
+
+#[tokio::test]
+async fn dropping_a_held_client_releases_its_locks() {
+    let directory = closed_repository().await;
+    let path = directory.path();
+    let client = HeldClient::start(&path.join("casita.sqlite"), Action::Read);
+    drop(client);
+    close(Repository::local(path).await.unwrap()).await;
 }
