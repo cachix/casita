@@ -26,14 +26,15 @@ CLI.
 | `Corrupt` | `corrupt` | Committed state violates a repository invariant |
 | `CollectedDuringRead` | `collected_during_read` | An unheld best-effort read raced collection of unrooted data |
 | `Backend` | `backend` | I/O, storage, state-engine, or other operational infrastructure failed |
-| `RestartRequired` | `restart_required` | This process lost its hold on the repository's durable state, for example because its database files were replaced; nothing it does can be durable until it restarts |
+| `RestartRequired` | `restart_required` | This process lost access to the repository's durable state. Restart every process using the repository |
 
 The enum is non-exhaustive. Include a fallback arm when matching it.
 
 ## Retry guidance
 
-`RepositoryError::retry_disposition()` and `casita::experimental::Error::retry_disposition()`
-return a non-exhaustive `RetryDisposition`:
+`MetadataError::retry_disposition()`, `RepositoryError::retry_disposition()`
+and `casita::experimental::Error::retry_disposition()` return a non-exhaustive
+`RetryDisposition`.
 
 | Disposition | Caller interpretation |
 |---|---|
@@ -52,11 +53,22 @@ so an application can tell them apart from ordinary failures:
 
 | Condition | Category | Retry | What to do |
 |---|---|---|---|
-| `MetadataError::ForeignSqliteLock { path }` | `Busy` | `Retry` | A SQLite client such as `sqlite3` or a database browser holds a lock on the local database. Ask the user to close it; retries succeed once they do |
-| `MetadataError::DatabaseReplaced { path }` | `RestartRequired` | `Never` | The local database or write-ahead log was removed or replaced while the process had it open, found when it opened, committed or deleted a payload. Commits since are not durable, and every later operation of the process fails the same way, including reads of snapshots it already held. Restart every process using the repository |
+| `MetadataError::ForeignSqliteLock { path }` | `Busy` | `Retry` | Close any attached SQLite clients, including idle readers. If 509 Casita processes already hold the database open, wait for one to exit |
+| `MetadataError::DatabaseReplaced { path }` | `RestartRequired` | `Never` | The database or write-ahead log was removed or replaced while open. Later commits may be lost. Restart every process using the repository |
 
 `RepositoryError` reports both as `RepositoryError::Metadata` even when a
 payload operation, such as a deletion, met them.
+
+After `DatabaseReplaced`, existing handles for that database in the current
+process permanently reject queries, writes and payload deletions. Retained
+snapshots reject fallible reads, including `generation()` and buffered stream
+rows. The infallible `revision()` and `payload_catalog()` accessors still
+return their cached values.
+
+Opening the same live database through a second filename in one process
+returns `MetadataError::InvalidMetadata` (category `InvalidInput`, retry
+`Never`). Use the original path so the database and its write-ahead log
+stay together. Rejecting a file alias leaves the original handles usable.
 
 A retry disposition does not make a non-idempotent application operation safe
 to repeat blindly. Observe the operation's commit result, root expectation, or

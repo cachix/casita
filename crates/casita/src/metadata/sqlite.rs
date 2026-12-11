@@ -94,6 +94,8 @@ impl TursoMetadataStore {
     }
 
     /// Open the shared database and initialize its generic repository state.
+    /// As with [`TursoDb::open`], use the same filename for every handle
+    /// so it refers to the same write-ahead log.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, MetadataError> {
         Self::from_db(TursoDb::open(path).map_err(from_database_error)?).await
     }
@@ -147,6 +149,9 @@ struct TursoSnapshot {
     generation: u64,
     payload_catalog: Option<Vec<u8>>,
     connection: Arc<tokio::sync::Mutex<crate::sqlite::ReadConnection>>,
+    // Check invalidation without taking the connection mutex for each
+    // buffered row or for synchronous access to the cached generation.
+    files: Arc<crate::sqlite::DatabaseFiles>,
 }
 
 impl TursoSnapshot {
@@ -158,8 +163,7 @@ impl TursoSnapshot {
         T: Send + 'static,
     {
         let guard = self.connection.clone().lock_owned().await;
-        // A retained snapshot may outlive this process's hold on its files.
-        guard.before_read()?;
+        self.files.before_read()?;
         tokio::task::spawn_blocking(move || futures::executor::block_on(operation(&guard)))
             .await
             .map_err(|error| MetadataError::Backend(error.to_string()))?
@@ -221,6 +225,7 @@ impl MetadataSnapshot for TursoSnapshot {
     async fn get(&self, keys: &[MetadataKey]) -> Result<Vec<Option<bytes::Bytes>>, MetadataError> {
         super::records::validate_get(keys)?;
         if keys.is_empty() {
+            self.files.before_read()?;
             return Ok(Vec::new());
         }
         let keys = keys.to_vec();
@@ -274,6 +279,7 @@ impl MetadataSnapshot for TursoSnapshot {
     }
 
     fn generation(&self) -> Result<u64, MetadataError> {
+        self.files.before_read()?;
         Ok(self.generation)
     }
 
@@ -292,6 +298,7 @@ impl MetadataSnapshot for TursoSnapshot {
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
         if keys.is_empty() {
+            self.files.before_read()?;
             return Ok(Vec::new());
         }
         let keys = keys.to_vec();
@@ -497,6 +504,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 // one point query per row made large integrity scans and GC
                 // pay tens of thousands of redundant SQL executions.
                 for record in records {
+                    snapshot.files.before_read()?;
                     yield record;
                 }
             }
@@ -543,6 +551,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 }
                 after = next_after;
                 for record in records {
+                    snapshot.files.before_read()?;
                     yield record;
                 }
             }
@@ -592,6 +601,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 }
                 after = roots.last().map(|root| root.name().as_str().to_owned());
                 for root in roots {
+                    snapshot.files.before_read()?;
                     yield root;
                 }
             }
@@ -606,6 +616,7 @@ impl MetadataSnapshot for TursoSnapshot {
         let prefix = prefix.clone();
         Box::pin(async_stream::try_stream! {
             if let Some(target) = snapshot.root(&prefix).await? {
+                snapshot.files.before_read()?;
                 yield RootRecord::new(prefix.clone(), target);
             }
             // Every descendant begins with a slash. The ASCII '0' is the
@@ -643,6 +654,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 }
                 after = roots.last().map(|root| root.name().as_str().to_owned());
                 for root in roots {
+                    snapshot.files.before_read()?;
                     yield root;
                 }
             }
@@ -888,6 +900,7 @@ impl MetadataStore for TursoMetadataStore {
             generation: 0,
             payload_catalog: None,
             connection: Arc::new(tokio::sync::Mutex::new(connection)),
+            files: self.db.files().clone(),
         };
         let (revision, payload_catalog, generation) = snapshot
             .read(|connection| Box::pin(async move { read_snapshot_state(connection).await }))
@@ -2964,6 +2977,7 @@ mod tests {
             connection: Arc::new(tokio::sync::Mutex::new(
                 store.db.begin_read_snapshot().await.unwrap(),
             )),
+            files: store.db.files().clone(),
         };
         assert_eq!(
             snapshot.objects().try_collect::<Vec<_>>().await.unwrap(),

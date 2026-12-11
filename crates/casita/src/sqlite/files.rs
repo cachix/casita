@@ -12,7 +12,7 @@
 //! anything a deletion justified by them removed. A client that writes or
 //! checkpoints while casita is running damages the WAL the same way.
 //!
-//! A process with the database open therefore holds SQLite's own locks
+//! On Unix, a process with the database open holds SQLite's own locks
 //! against that, shared by all its handles of the database and taken before
 //! the engine first touches its files:
 //!
@@ -31,20 +31,27 @@
 //! deletion confirms that, and locks the current index if something else
 //! removed it.
 //!
-//! These are shared locks, so casita processes never contend with each other.
-//! A SQLite client still opens the database, and then fails with
-//! `SQLITE_BUSY` or `SQLITE_PROTOCOL` instead of reading it. A client that
-//! holds a conflicting lock first makes opening fail as busy until it closes.
+//! A SQLite reader already attached when we open has an index that does
+//! not track Turso's commits. It could checkpoint stale state and unlink the
+//! WAL after the last Casita process exits. Every attached SQLite connection
+//! holds a shared lock on the entire shared range, even between transactions.
+//! Each Casita process therefore also write-locks one distinct byte in that
+//! range before opening Turso. Keep it until the engine closes, even with a
+//! locked WAL index. This also works if a full disk prevents creating it.
+//! There are 509 such bytes. If none is available, opening fails as busy.
 //!
-//! Where the WAL index neither exists nor can be created, as on a full
-//! filesystem, there is nothing to lock. The process then also takes a write
-//! lock on one other byte of the shared range, so no client gets the shared
-//! lock it needs before it would create the index, until a write or deletion
-//! of the process can create and lock the index itself. Each process claims
-//! its own byte, so casita processes still do not contend.
+//! Linux takes open-file-description locks, which only their own descriptor
+//! releases. Other unix platforms have only process-scoped locks, which
+//! closing any descriptor of the file in the process releases. So the handles
+//! of one database in a process share one fence and one engine, and none
+//! opens a descriptor of the database file only to close it while another is
+//! open. The fence, the engine and every descriptor of the file close
+//! together with the last handle, under the lock that registers fences, so a
+//! handle opening the database again meanwhile does not have its new locks
+//! released by the old descriptors' close.
 //!
 //! Opening, writes and payload deletions also check that the database and WAL
-//! at their paths are the files this handle opened, so a commit that reached
+//! at their paths are the files the engine opened, so a commit that reached
 //! files a new process would not read is never acknowledged, and nothing is
 //! deleted on its strength. That covers what the locks cannot: a removal by
 //! some other means; Windows, where they are not taken; and on platforms with
@@ -54,22 +61,27 @@
 //! Both conditions are for the user to resolve, so they surface as typed
 //! state errors: [`MetadataError::ForeignSqliteLock`] clears once the client
 //! closes, and [`MetadataError::DatabaseReplaced`] is permanent. Once a
-//! handle has seen its files replaced, every write, deletion and read through
-//! it fails that way, including reads of snapshots taken before, since what
-//! they would read is no longer durable.
+//! handle detects replacement, every handle using that engine refuses further
+//! writes, deletions and queries. Retained snapshots also check for this
+//! condition before returning a generation or yielding a buffered row.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use turso::{Connection, Database};
+
+use crate::error::Error;
 use crate::metadata::MetadataError;
 
 /// Why a handle cannot vouch that what it commits or reads is durable.
 #[derive(Debug)]
 pub(crate) enum DurabilityError {
     /// A condition for the user to resolve:
-    /// [`MetadataError::ForeignSqliteLock`] or
-    /// [`MetadataError::DatabaseReplaced`].
+    /// [`MetadataError::ForeignSqliteLock`],
+    /// [`MetadataError::DatabaseReplaced`], or
+    /// [`MetadataError::InvalidMetadata`] for a second filename of a
+    /// database this process already has open.
     Condition(MetadataError),
     /// The check itself failed.
     Io(io::Error),
@@ -196,7 +208,7 @@ impl FileIdentity {
 }
 
 /// Where a database's files live.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Paths {
     database: PathBuf,
     log: PathBuf,
@@ -221,127 +233,130 @@ impl Paths {
     }
 }
 
-/// The database file and WAL a handle commits through, as it opened them,
-/// and the locks that keep SQLite clients from removing them. Every check a
-/// write, deletion or read needs is one call here.
+/// Pin the database or WAL before Turso opens it, creating missing files
+/// without truncating existing ones.
+fn open_live_file(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    options.open(path)
+}
+
+/// The engine and the WAL it actually opened. A later open must never
+/// substitute the identity of whatever file happens to be at the path.
+#[derive(Debug)]
+struct SharedEngine {
+    database: Database,
+    log: FileIdentity,
+}
+
+/// One handle's paths and its share of the engine and locks. Release the
+/// engine reference before the fence, which closes the last one under the
+/// registry lock.
 #[derive(Debug)]
 pub(crate) struct DatabaseFiles {
     paths: Paths,
-    opened: (FileIdentity, FileIdentity),
-    fence: Arc<Fence>,
-    /// The first file found removed or replaced. Set once, never cleared:
-    /// the handle cannot reach durable state again.
-    replaced: OnceLock<PathBuf>,
-}
-
-/// The locks on a database the engine is about to open, and its files as
-/// found before.
-#[derive(Debug)]
-pub(crate) struct LockedFiles {
-    paths: Paths,
-    /// The database file the locks are on.
-    database: FileIdentity,
-    /// The WAL, unless absent or about to be discarded by the engine.
-    log: Option<FileIdentity>,
-    fence: Arc<Fence>,
+    engine: Arc<SharedEngine>,
+    fence: Share,
 }
 
 impl DatabaseFiles {
-    /// Take the locks for `database` before the engine opens it, so no
-    /// SQLite client can interfere with opening or initializing it. Creates
-    /// the database file if it is missing, as the engine would.
-    pub(crate) fn lock(database: &Path) -> Result<LockedFiles, DurabilityError> {
-        let paths = Paths::of(database);
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(database)?;
-        let identity = FileIdentity::of_file(&file)?;
-        // The engine discards a WAL it finds next to an empty database file,
-        // which belonged to a removed database, and creates a new one.
-        let empty = file.metadata()?.len() == 0;
-        let fence = Fence::shared(&paths, file, identity)?;
-        let log = if empty {
-            None
-        } else {
-            FileIdentity::of(&paths.log)?
-        };
-        Ok(LockedFiles {
-            paths,
-            database: identity,
-            log,
-            fence,
-        })
+    /// Protect both files before building the engine and publish it only
+    /// after verifying that the first writer still uses the files at these paths.
+    pub(super) fn open(
+        path: &Path,
+        build: impl Fn() -> Result<Database, turso::Error>,
+        connect: impl FnOnce(&Database) -> Result<Connection, Error>,
+    ) -> Result<(Self, Connection), Error> {
+        let paths = Paths::of(path);
+        let fence = Fence::shared(&paths)?;
+        Self::attach(paths, fence, build, connect)
     }
 
-    /// Before a transaction or a payload deletion: hold the locks again and
-    /// confirm the files.
+    fn attach(
+        paths: Paths,
+        fence: Share,
+        build: impl Fn() -> Result<Database, turso::Error>,
+        connect: impl FnOnce(&Database) -> Result<Connection, Error>,
+    ) -> Result<(Self, Connection), Error> {
+        let mut slot = fence
+            .engine
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(engine) = slot.as_ref().cloned() {
+            drop(slot);
+            let files = Self {
+                paths,
+                engine,
+                fence,
+            };
+            // Setup may itself write. Check both before and after it.
+            files.before_change()?;
+            let writer = connect(files.database())?;
+            files.verify()?;
+            return Ok((files, writer));
+        }
+
+        // A failed first opener can invalidate this fence or close a Turso
+        // descriptor, releasing the process's locks. Start protection only
+        // after acquiring its engine slot, even if we had to wait for it.
+        fence.protect_database(&paths)?;
+        let mut log_file = open_live_file(&paths.log)?;
+        if fence.database.metadata()?.len() == 0 && log_file.metadata()?.len() > 0 {
+            // Only Turso can decide whether these frames are an orphan.
+            // Let it discard them before opening the first writer.
+            // Closing that temporary engine can release process-scoped locks.
+            drop(log_file);
+            drop(build()?);
+            fence.protect_database(&paths)?;
+            log_file = open_live_file(&paths.log)?;
+        }
+
+        // Pin even a newly created WAL across construction. Looking it up
+        // after connecting could adopt a copy while Turso writes the original.
+        let log = FileIdentity::of_file(&log_file)?;
+        let database = build()?;
+        fence.verify(&paths, log)?;
+        let writer = connect(&database)?;
+        fence.verify(&paths, log)?;
+        let engine = Arc::new(SharedEngine { database, log });
+        *slot = Some(engine.clone());
+        drop(slot);
+        Ok((
+            Self {
+                paths,
+                engine,
+                fence,
+            },
+            writer,
+        ))
+    }
+
+    pub(super) fn database(&self) -> &Database {
+        &self.engine.database
+    }
+
+    /// Check before touching the index at this path. Check again even on
+    /// lock failure so a concurrent replacement takes precedence over busy.
     pub(crate) fn before_change(&self) -> Result<(), DurabilityError> {
-        self.fence.hold(&self.paths)?;
-        self.after_commit()
-    }
-
-    /// After a transaction: fail unless the database and WAL at their paths
-    /// are the files this handle opened, since otherwise the commit reached
-    /// files no new process reads.
-    pub(crate) fn after_commit(&self) -> Result<(), DurabilityError> {
-        self.before_read()?;
-        let (database, log) = self.opened;
-        for (path, opened) in [(&self.paths.database, database), (&self.paths.log, log)] {
-            if FileIdentity::of(path)? != Some(opened) {
-                let path = self.replaced.get_or_init(|| {
-                    tracing::error!(
-                        path = %path.display(),
-                        "the database or write-ahead log this process commits to was \
-                         removed or replaced, typically by a SQLite client that \
-                         deleted the log; commits since are not durable, and this \
-                         process refuses every further operation until it restarts"
-                    );
-                    path.clone()
-                });
-                return Err(replaced(path).into());
-            }
+        self.verify()?;
+        #[cfg(unix)]
+        {
+            let held = self.fence.hold(&self.paths);
+            self.verify()?;
+            held?;
         }
         Ok(())
     }
 
-    /// Before a read, including each read of a retained snapshot: fail once
-    /// the files are known to be replaced, without touching the filesystem.
-    /// Opening, writes and deletions are what detect it.
-    pub(crate) fn before_read(&self) -> Result<(), MetadataError> {
-        match self.replaced.get() {
-            Some(path) => Err(replaced(path)),
-            None => Ok(()),
-        }
+    /// Check again after committing. A new process cannot read a commit
+    /// that reached a file no longer at its path.
+    pub(super) fn verify(&self) -> Result<(), DurabilityError> {
+        self.fence.verify(&self.paths, self.engine.log)
     }
-}
 
-impl LockedFiles {
-    /// Once the engine has opened the database, which creates the WAL:
-    /// confirm that the database is the file locked and the WAL the one
-    /// found before, and start checking them.
-    pub(crate) fn opened(self) -> Result<DatabaseFiles, DurabilityError> {
-        let Self {
-            paths,
-            database,
-            log,
-            fence,
-        } = self;
-        if FileIdentity::of(&paths.database)? != Some(database) {
-            return Err(replaced(&paths.database).into());
-        }
-        let log = match (FileIdentity::of(&paths.log)?, log) {
-            (Some(opened), found) if found.is_none_or(|found| found == opened) => opened,
-            _ => return Err(replaced(&paths.log).into()),
-        };
-        Ok(DatabaseFiles {
-            paths,
-            opened: (database, log),
-            fence,
-            replaced: OnceLock::new(),
-        })
+    /// Check even retained snapshots without filesystem access.
+    pub(crate) fn before_read(&self) -> Result<(), MetadataError> {
+        self.fence.check_replacement()
     }
 }
 
@@ -351,67 +366,197 @@ fn replaced(path: &Path) -> MetadataError {
     }
 }
 
-/// Shared locks on the database file and the WAL index, held for as long as
-/// any handle in this process has the database open.
-#[cfg(unix)]
+/// A handle's share of the fence on its database.
+///
+/// Where locks are process-scoped, closing any descriptor of the database
+/// file releases every lock this process holds on it. So the last share
+/// closes the fence, its descriptors and the engine under the registry lock:
+/// a handle opening the database again meanwhile would otherwise take the
+/// locks of a new fence, only for the old descriptors' close to release them.
+#[derive(Debug, Clone)]
+struct Share(Option<Arc<Fence>>);
+
+impl std::ops::Deref for Share {
+    type Target = Fence;
+
+    fn deref(&self) -> &Fence {
+        self.0.as_ref().expect("a live share")
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        let _registry = FENCES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(self.0.take());
+    }
+}
+
+/// State shared by every handle to one database file in this process.
+/// Windows shares the engine and identity checks, but takes no SQLite locks.
 #[derive(Debug)]
 struct Fence {
-    /// Open for writing, for the claim a missing WAL index needs.
+    /// Turso also owns the coordination path for the lifetime of the
+    /// engine. A new inode at the same path cannot start another engine.
+    location: PathBuf,
+    /// The database file, as opened.
+    identity: FileIdentity,
+    /// Open for writing so we can claim a byte of the shared range.
     database: std::fs::File,
-    log_index: std::sync::Mutex<LogIndex>,
+    /// Descriptors of the database file opened while the fence was already
+    /// held, kept until it closes, since closing one would release its
+    /// process-scoped locks.
+    spare: Mutex<Vec<std::fs::File>>,
+    #[cfg(unix)]
+    locks: Mutex<SqliteLocks>,
+    /// The engine every handle of this process opens the database with.
+    engine: Mutex<Option<Arc<SharedEngine>>>,
+    /// The first missing or replaced file permanently invalidates the engine.
+    replaced: OnceLock<PathBuf>,
 }
 
 #[cfg(unix)]
-#[derive(Debug)]
-enum LogIndex {
-    /// Not looked for yet.
-    Unopened,
-    /// Read-locked, so no SQLite client can attach to the WAL.
-    Locked(std::fs::File),
-    /// Neither exists nor could be created, for example on a full filesystem.
-    /// Until it can be, a write lock on the claimed byte of the shared range
-    /// keeps every SQLite client from reading the database, so none gets to
-    /// create the index and attach.
-    Missing { claimed: u64 },
+#[derive(Default, Debug)]
+struct SqliteLocks {
+    claimed: Option<u64>,
+    log_index: Option<std::fs::File>,
 }
 
-/// Every database file this process holds a fence on. Process-scoped locks
-/// are released when the process closes any descriptor of the file, so the
-/// handles of one database share a fence that closes only with the last.
-#[cfg(unix)]
-static FENCES: std::sync::Mutex<Vec<(FileIdentity, std::sync::Weak<Fence>)>> =
-    std::sync::Mutex::new(Vec::new());
+/// Keep both the original file identity and its location registered until
+/// the last handle closes. Never take the engine mutex under this lock.
+static FENCES: Mutex<Vec<Weak<Fence>>> = Mutex::new(Vec::new());
 
-#[cfg(unix)]
 impl Fence {
-    /// The fence on `database`, shared with this process's other handles of
-    /// it, with its locks held.
-    fn shared(
-        paths: &Paths,
-        database: std::fs::File,
-        identity: FileIdentity,
-    ) -> Result<Arc<Self>, DurabilityError> {
+    /// Look up the coordination path before creating a missing database.
+    /// The caller verifies the inode under the engine mutex before use.
+    fn shared(paths: &Paths) -> Result<Share, DurabilityError> {
         let mut fences = FENCES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        fences.retain(|(_, fence)| fence.strong_count() > 0);
-        let known = fences
+        fences.retain(|fence| fence.strong_count() > 0);
+        // Resolve directory aliases even when the database itself has gone.
+        let database = std::path::absolute(&paths.database)?;
+        let location = match (database.parent(), database.file_name()) {
+            (Some(parent), Some(name)) => parent.canonicalize()?.join(name),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing database filename",
+                )
+                .into());
+            }
+        };
+        let fence = match fences
             .iter()
-            .find(|(known, _)| *known == identity)
-            .and_then(|(_, fence)| fence.upgrade());
-        if let Some(fence) = known {
-            // Closing the descriptor just opened may release the locks.
-            drop(database);
-            fence.hold(paths)?;
-            return Ok(fence);
+            .filter_map(Weak::upgrade)
+            .find(|f| f.location == location)
+        {
+            Some(fence) => fence,
+            None => {
+                let found = FileIdentity::of(&paths.database)?;
+                Self::find_or_open(&mut fences, paths, location, found)?
+            }
+        };
+        Ok(Share(Some(fence)))
+    }
+
+    /// A database alias can name the same inode but a different WAL.
+    /// Reject it before checking its sidecars against the live engine.
+    fn reuse_at(self: Arc<Self>, location: &Path) -> Result<Arc<Self>, DurabilityError> {
+        if self.location != location {
+            return Err(MetadataError::InvalidMetadata(format!(
+                "cannot open {} through a second name. Use the database already open at {}",
+                location.display(),
+                self.location.display(),
+            ))
+            .into());
+        }
+        Ok(self)
+    }
+
+    /// Preserve process-scoped locks even when rejecting a file alias.
+    fn find_or_open(
+        fences: &mut Vec<Weak<Self>>,
+        paths: &Paths,
+        location: PathBuf,
+        found: Option<FileIdentity>,
+    ) -> Result<Arc<Self>, DurabilityError> {
+        let find = |identity| {
+            fences
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|f| f.identity == identity)
+        };
+        if let Some(fence) = found.and_then(find) {
+            return fence.reuse_at(&location);
+        }
+        let database = open_live_file(&paths.database)?;
+        let identity = FileIdentity::of_file(&database)?;
+        if let Some(fence) = find(identity) {
+            // The path now names a fenced file. Even if this open fails,
+            // closing the descriptor would release process-scoped locks.
+            fence
+                .spare
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(database);
+            return fence.reuse_at(&location);
         }
         let fence = Arc::new(Self {
+            location,
+            identity,
             database,
-            log_index: std::sync::Mutex::new(LogIndex::Unopened),
+            spare: Mutex::new(Vec::new()),
+            #[cfg(unix)]
+            locks: Mutex::default(),
+            engine: Mutex::new(None),
+            replaced: OnceLock::new(),
         });
-        fence.hold(paths)?;
-        fences.push((identity, Arc::downgrade(&fence)));
+        fences.push(Arc::downgrade(&fence));
         Ok(fence)
+    }
+
+    fn protect_database(&self, paths: &Paths) -> Result<(), DurabilityError> {
+        self.verify_database(paths)?;
+        #[cfg(unix)]
+        self.hold(paths)?;
+        Ok(())
+    }
+
+    fn check_replacement(&self) -> Result<(), MetadataError> {
+        match self.replaced.get() {
+            Some(path) => Err(replaced(path)),
+            None => Ok(()),
+        }
+    }
+
+    fn record_replacement(&self, changed: &Path) -> DurabilityError {
+        let path = self.replaced.get_or_init(|| {
+            tracing::error!(
+                path = %changed.display(),
+                "the database or write-ahead log was removed or replaced. \
+                 Commits since are not durable. Restart every process using this repository"
+            );
+            changed.to_owned()
+        });
+        replaced(path).into()
+    }
+
+    fn verify_database(&self, paths: &Paths) -> Result<(), DurabilityError> {
+        self.check_replacement()?;
+        if FileIdentity::of(&paths.database)? != Some(self.identity) {
+            return Err(self.record_replacement(&paths.database));
+        }
+        Ok(())
+    }
+
+    fn verify(&self, paths: &Paths, expected_log: FileIdentity) -> Result<(), DurabilityError> {
+        self.verify_database(paths)?;
+        if FileIdentity::of(&paths.log)? != Some(expected_log) {
+            return Err(self.record_replacement(&paths.log));
+        }
+        Ok(())
     }
 
     /// Take the locks, or take them again: process-scoped locks are released
@@ -421,15 +566,18 @@ impl Fence {
     /// its last close, under the exclusive lock this refuses, so from here on
     /// the index at its path is the one a client would attach to. Locking an
     /// index opened before could protect a file a client has just unlinked.
+    #[cfg(unix)]
     fn hold(&self, paths: &Paths) -> Result<(), DurabilityError> {
         if !set_lock(&self.database, libc::F_RDLCK, DATABASE_LOCKS)? {
             return Err(locked(&paths.database));
         }
-        let mut log_index = self
-            .log_index
+        let mut locks = self
+            .locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let LogIndex::Locked(file) = &*log_index {
+        let byte = claim(&self.database, locks.claimed)?.ok_or_else(|| locked(&paths.database))?;
+        locks.claimed = Some(byte);
+        if let Some(file) = &locks.log_index {
             if FileIdentity::of(&paths.log_index)? == Some(FileIdentity::of_file(file)?) {
                 if !set_lock(file, libc::F_RDLCK, LOG_INDEX_LOCKS)? {
                     return Err(locked(&paths.log_index));
@@ -442,50 +590,44 @@ impl Fence {
                 path = %paths.log_index.display(),
                 "the SQLite WAL index was removed or replaced; locking the current one"
             );
-            *log_index = LogIndex::Unopened;
+            locks.log_index = None;
         }
-        let claimed = match *log_index {
-            LogIndex::Missing { claimed } => Some(claimed),
-            _ => None,
-        };
-        if claimed.is_none()
-            && let Some(file) = open_log_index(paths, &self.database)?
-        {
+        if let Some(file) = open_log_index(paths, &self.database)? {
             if !set_lock(&file, libc::F_RDLCK, LOG_INDEX_LOCKS)? {
                 return Err(locked(&paths.log_index));
             }
-            *log_index = LogIndex::Locked(file);
-            return Ok(());
+            locks.log_index = Some(file);
         }
-        // Without an index, claim a byte, then look again: no client can
-        // create the index once the claim is held.
-        let claimed = claim(&self.database, claimed)?.ok_or_else(|| locked(&paths.database))?;
-        *log_index = LogIndex::Missing { claimed };
-        let Some(file) = open_log_index(paths, &self.database)? else {
-            return Ok(());
-        };
-        if !set_lock(&file, libc::F_RDLCK, LOG_INDEX_LOCKS)? {
-            return Err(locked(&paths.log_index));
-        }
-        set_lock(&self.database, libc::F_UNLCK, (claimed, 1))?;
-        *log_index = LogIndex::Locked(file);
         Ok(())
     }
 }
 
-/// Release the locks explicitly rather than by closing the descriptors: a
-/// child process this process is spawning shares their open file
-/// descriptions until it executes, and keeps open-file-description locks
-/// alive that long.
-#[cfg(unix)]
 impl Drop for Fence {
     fn drop(&mut self) {
+        // Close the cached database before unlocking, under the registry lock.
+        drop(
+            self.engine
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+        #[cfg(unix)]
+        self.unlock();
+    }
+}
+
+#[cfg(unix)]
+impl Fence {
+    /// A child process can inherit the open file description until exec.
+    /// Release locks explicitly so that child cannot extend their lifetime.
+    fn unlock(&mut self) {
         let whole_file = (0, 0);
         let _ = set_lock(&self.database, libc::F_UNLCK, whole_file);
-        if let LogIndex::Locked(file) = &*self
-            .log_index
+        if let Some(file) = &self
+            .locks
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .log_index
         {
             let _ = set_lock(file, libc::F_UNLCK, whole_file);
         }
@@ -500,33 +642,10 @@ fn locked(path: &Path) -> DurabilityError {
     .into()
 }
 
-#[cfg(all(test, unix))]
-thread_local! {
-    /// Runs once, between opening the WAL index and locking it: where a
-    /// client closing would do the most harm.
-    static AFTER_OPENING_LOG_INDEX: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::Cell::new(None) };
-}
-
 /// Open the WAL index, creating it if missing, or `None` if it neither exists
 /// nor can be created. Only with the database file locked.
 #[cfg(unix)]
 fn open_log_index(paths: &Paths, database: &std::fs::File) -> io::Result<Option<std::fs::File>> {
-    let file = open_or_create_log_index(paths, database)?;
-    #[cfg(test)]
-    if file.is_some()
-        && let Some(hook) = AFTER_OPENING_LOG_INDEX.take()
-    {
-        hook();
-    }
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn open_or_create_log_index(
-    paths: &Paths,
-    database: &std::fs::File,
-) -> io::Result<Option<std::fs::File>> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     // Like SQLite, give the WAL index the database file's permissions, so
@@ -564,7 +683,7 @@ fn open_or_create_log_index(
 }
 
 /// Write-lock one claimable byte of the database file, trying `previous`
-/// first, or return `None` when a client's shared lock covers them all.
+/// first. Return `None` if a reader or other processes hold them all.
 #[cfg(unix)]
 fn claim(database: &std::fs::File, previous: Option<u64>) -> io::Result<Option<u64>> {
     let (first, count) = CLAIMABLE;
@@ -617,27 +736,6 @@ fn byte_range(kind: libc::c_int, (start, length): (u64, u64)) -> io::Result<libc
     })
 }
 
-/// On Windows SQLite locks the same bytes with `LockFileEx`, which is not
-/// taken here: only the identity check guards a Windows repository.
-#[cfg(not(unix))]
-#[derive(Debug)]
-struct Fence;
-
-#[cfg(not(unix))]
-impl Fence {
-    fn shared(
-        _paths: &Paths,
-        _database: std::fs::File,
-        _identity: FileIdentity,
-    ) -> Result<Arc<Self>, DurabilityError> {
-        Ok(Arc::new(Self))
-    }
-
-    fn hold(&self, _paths: &Paths) -> Result<(), DurabilityError> {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::TursoDb;
@@ -667,17 +765,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replaced_write_ahead_log_ends_the_handle_for_good() {
+    async fn a_replaced_write_ahead_log_invalidates_the_shared_engine_for_good() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
         let log = directory.path().join("casita.sqlite-wal");
         let db = TursoDb::open(&path).unwrap();
+        let sibling = TursoDb::open(&path).unwrap();
         db.files().before_change().unwrap();
         // Reads find nothing wrong until a check sees the files.
         std::fs::remove_file(&log).unwrap();
         db.files().before_read().unwrap();
 
-        let error = condition(db.files().after_commit());
+        let error = condition(db.files().verify());
         assert!(matches!(&error, MetadataError::DatabaseReplaced { path } if *path == log));
         assert_eq!(error.retry_disposition(), RetryDisposition::Never);
         // A process opening now creates a different log, and nothing makes
@@ -685,9 +784,15 @@ mod tests {
         // until its last handle closes.
         #[cfg(unix)]
         std::fs::write(&log, b"").unwrap();
+        assert!(matches!(
+            engine_condition(TursoDb::open(&path)),
+            MetadataError::DatabaseReplaced { path } if path == log
+        ));
         for check in [
+            sibling.files().before_read().map_err(DurabilityError::from),
+            sibling.files().before_change(),
             db.files().before_change(),
-            db.files().after_commit(),
+            db.files().verify(),
             db.files().before_read().map_err(DurabilityError::from),
         ] {
             assert!(matches!(
@@ -707,6 +812,13 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    fn replace_with_copy(file: &Path) {
+        let copy = file.with_extension("copy");
+        std::fs::copy(file, &copy).unwrap();
+        std::fs::rename(copy, file).unwrap();
+    }
+
     /// The engine opens whatever is at the paths once the locks are held, so
     /// a file replaced in between fails the open rather than going unchecked.
     #[cfg(unix)]
@@ -716,24 +828,25 @@ mod tests {
         let path = directory.path().join("casita.sqlite");
         drop(TursoDb::open(&path).unwrap());
         let paths = Paths::of(&path);
-        fn replace(file: &Path) {
-            let copy = file.with_extension("copy");
-            std::fs::copy(file, &copy).unwrap();
-            std::fs::rename(&copy, file).unwrap();
-        }
         fn remove(file: &Path) {
             std::fs::remove_file(file).unwrap();
         }
 
-        drop(DatabaseFiles::lock(&path).unwrap().opened().unwrap());
+        let fence = Fence::shared(&paths).unwrap();
+        fence
+            .verify(&paths, FileIdentity::of(&paths.log).unwrap().unwrap())
+            .unwrap();
+        drop(fence);
         for (changed, change) in [
-            (&paths.database, replace as fn(&Path)),
-            (&paths.log, replace),
+            (&paths.database, replace_with_copy as fn(&Path)),
+            (&paths.log, replace_with_copy),
             (&paths.log, remove),
         ] {
-            let locked = DatabaseFiles::lock(&path).unwrap();
+            let fence = Fence::shared(&paths).unwrap();
+            let log = FileIdentity::of(&paths.log).unwrap().unwrap();
             change(changed);
-            let error = condition(locked.opened());
+            let error = condition(fence.verify(&paths, log));
+            drop(fence);
             assert!(
                 matches!(&error, MetadataError::DatabaseReplaced { path } if path == changed),
                 "{error}"
@@ -742,11 +855,56 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_open_rejects_a_replaced_wal_before_writer_setup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let log = Paths::of(&path).log;
+        let result = DatabaseFiles::open(
+            &path,
+            || {
+                let database = super::super::build_database(path.to_str().unwrap())?;
+                replace_with_copy(&log);
+                Ok(database)
+            },
+            |_| panic!("writer setup could modify the detached WAL"),
+        );
+        assert!(matches!(
+            engine_condition(result),
+            MetadataError::DatabaseReplaced { path } if path == log
+        ));
+    }
+
+    /// A newly created WAL can be replaced between Turso opening it and
+    /// the first writer returning. A valid copy must not pass verification.
+    #[cfg(unix)]
+    #[test]
+    fn first_open_rejects_a_copy_of_the_new_wal() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let paths = Paths::of(&path);
+        let result = DatabaseFiles::open(
+            &path,
+            || super::super::build_database(path.to_str().unwrap()),
+            |database| {
+                let writer =
+                    futures::executor::block_on(super::super::open_writer(database, &path))?;
+                replace_with_copy(&paths.log);
+                Ok(writer)
+            },
+        );
+        assert!(matches!(
+            engine_condition(result),
+            MetadataError::DatabaseReplaced { path } if path == paths.log
+        ));
+    }
+
     /// The engine replaces a WAL it finds next to an empty database file,
     /// left by a removed database. That is not a replacement to refuse.
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_log_of_a_removed_database_is_discarded_not_refused() {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
 
         let directory = tempfile::tempdir().unwrap();
@@ -760,12 +918,17 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&log, &frames).unwrap();
         // Keep the old inode allocated so a newly created WAL cannot reuse it.
+        #[cfg(unix)]
         let orphan = std::fs::File::open(&log).unwrap();
-        let orphan_inode = orphan.metadata().unwrap().ino();
 
         let db = TursoDb::open(&path).unwrap();
-        assert_eq!(orphan.metadata().unwrap().nlink(), 0);
-        assert_ne!(std::fs::metadata(&log).unwrap().ino(), orphan_inode);
+        #[cfg(unix)]
+        {
+            let old = orphan.metadata().unwrap();
+            assert_eq!(old.nlink(), 0);
+            assert_ne!(std::fs::metadata(&log).unwrap().ino(), old.ino());
+            assert_locked(&path);
+        }
         db.write(|_| Box::pin(async { Ok(()) })).await.unwrap();
     }
 
@@ -837,60 +1000,277 @@ mod tests {
         assert!(paths.log.exists());
     }
 
+    /// Handles of one database share its fence and engine, so opening and
+    /// closing one never closes a descriptor of the database file while
+    /// another is open: where locks are process-scoped, that would release
+    /// the locks of all of them until the next change. Another process sees
+    /// the locks held throughout.
     #[cfg(unix)]
     #[tokio::test]
     async fn handles_share_the_locks_and_keep_them_when_another_closes() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
         let first = TursoDb::open(&path).unwrap();
-        let second = TursoDb::open(&path).unwrap();
-        assert!(Arc::ptr_eq(&first.files().fence, &second.files().fence));
-        first.files().before_change().unwrap();
-        second.files().before_change().unwrap();
-        drop(second);
-        #[cfg(target_os = "linux")]
         assert_locked(&path);
-        // A descriptor closed elsewhere in this process does not release the
-        // first handle's locks for good: its next check holds them again.
+        let second = TursoDb::open(&path).unwrap();
+        assert!(Arc::ptr_eq(
+            first.files().fence.0.as_ref().unwrap(),
+            second.files().fence.0.as_ref().unwrap()
+        ));
+        assert_locked(&path);
+        second.read(|_| Box::pin(async { Ok(()) })).await.unwrap();
+        second.write(|_| Box::pin(async { Ok(()) })).await.unwrap();
+        drop(second);
+        assert_locked(&path);
+
+        // Probe between lookup and hold. Reasserting the locks first would
+        // hide a brief unlock caused by closing a redundant descriptor.
+        let fence = Fence::shared(&Paths::of(&path)).unwrap();
+        assert!(fence.spare.lock().unwrap().is_empty());
+        drop(fence);
+        assert_locked(&path);
+        let snapshot = first.begin_read_snapshot().await.unwrap();
+        drop(first);
+        // A retained snapshot keeps the database open, and so the locks.
+        assert_locked(&path);
+        drop(snapshot);
+        assert_unlocked(&path);
+    }
+
+    /// A second name for the same file can also appear between lookup
+    /// and open. Closing the extra descriptor would release process locks.
+    #[test]
+    fn rejecting_a_database_alias_keeps_the_original_locks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let alias = directory.path().join("alias.sqlite");
+        std::fs::write(&path, b"").unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        let db = TursoDb::open(&path).unwrap();
+        let fence = &db.files().fence;
+        assert!(matches!(
+            engine_condition(TursoDb::open(&alias)),
+            MetadataError::InvalidMetadata(_)
+        ));
+        assert!(fence.spare.lock().unwrap().is_empty());
+
+        // Simulate a lookup that missed the link just before open.
+        let result = Fence::find_or_open(
+            &mut FENCES.lock().unwrap(),
+            &Paths::of(&alias),
+            directory
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("alias.sqlite"),
+            None,
+        );
+        assert!(matches!(
+            condition(result),
+            MetadataError::InvalidMetadata(_)
+        ));
+        assert_eq!(fence.spare.lock().unwrap().len(), 1);
+        #[cfg(unix)]
+        assert_locked(&path);
+        db.files().verify().unwrap();
+    }
+
+    /// Simulate the path changing back between the registry lookup and open.
+    /// Closing the extra descriptor here would release process-scoped locks.
+    #[cfg(unix)]
+    #[test]
+    fn a_renamed_back_database_keeps_its_original_fence() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let moved = directory.path().join("moved");
+        let paths = Paths::of(&path);
+        let db = TursoDb::open(&path).unwrap();
+        {
+            let mut fences = FENCES.lock().unwrap();
+            std::fs::rename(&path, &moved).unwrap();
+            let found = FileIdentity::of(&path).unwrap();
+            std::fs::rename(&moved, &path).unwrap();
+            let fence = Fence::find_or_open(
+                &mut fences,
+                &paths,
+                db.files().fence.location.clone(),
+                found,
+            )
+            .unwrap();
+            assert!(Arc::ptr_eq(&fence, db.files().fence.0.as_ref().unwrap()));
+            assert_eq!(fence.spare.lock().unwrap().len(), 1);
+        }
+        assert_locked(&path);
+        drop(db);
+        assert_unlocked(&path);
+    }
+
+    /// A descriptor of the database file closed elsewhere in this process
+    /// releases process-scoped locks, but not for good: the next change
+    /// holds them again before it commits or deletes anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_next_change_holds_locks_another_descriptor_released() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let db = TursoDb::open(&path).unwrap();
         drop(std::fs::File::open(&path).unwrap());
         drop(std::fs::File::open(Paths::of(&path).log_index).unwrap());
-        first.files().before_change().unwrap();
         #[cfg(target_os = "linux")]
+        assert_locked(&path);
+        db.write(|_| Box::pin(async { Ok(()) })).await.unwrap();
         assert_locked(&path);
     }
 
-    /// A client attached before casita opens closes while the locks are being
-    /// taken, right after the WAL index is opened. Its close must not unlink
-    /// the index casita is about to lock: clients would attach to a new one.
+    /// A waiter has already looked up its share when the first opener
+    /// fails. Simulate the handoff at the engine mutex without a timing race.
+    #[cfg(unix)]
+    #[test]
+    fn waiting_opener_reclaims_locks_after_a_failed_first_connection() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let paths = Paths::of(&path);
+        let build = || super::super::build_database(path.to_str().unwrap());
+        let mut waiting = None;
+        let failure = DatabaseFiles::open(&path, build, |database| {
+            let _connection = database.connect()?;
+            waiting = Some(Fence::shared(&paths)?);
+            Err(Error::Io(io::Error::other("connection setup failed")))
+        });
+        assert!(matches!(failure, Err(Error::Io(_))));
+        // Closing the failed engine releases process locks on macOS. An
+        // independent probe must see them held before the next build starts.
+        let (files, writer) = DatabaseFiles::attach(
+            paths,
+            waiting.unwrap(),
+            || {
+                assert_locked(&path);
+                build()
+            },
+            |db| futures::executor::block_on(super::super::open_writer(db, &path)),
+        )
+        .unwrap();
+        drop(writer);
+        drop(files);
+        assert_unlocked(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_opener_never_builds_on_an_invalidated_fence() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let paths = Paths::of(&path);
+        let mut waiting = None;
+        let failure = DatabaseFiles::open(
+            &path,
+            || super::super::build_database(path.to_str().unwrap()),
+            |database| {
+                let writer =
+                    futures::executor::block_on(super::super::open_writer(database, &path))?;
+                waiting = Some(Fence::shared(&paths)?);
+                std::fs::remove_file(&paths.log)?;
+                Ok(writer)
+            },
+        );
+        let second = DatabaseFiles::attach(
+            paths.clone(),
+            waiting.unwrap(),
+            || panic!("built a new engine on a replaced WAL"),
+            |_| panic!("connected to a replaced WAL"),
+        );
+        for result in [failure, second] {
+            assert!(matches!(
+                engine_condition(result),
+                MetadataError::DatabaseReplaced { path } if path == paths.log
+            ));
+        }
+    }
+
+    /// A client holds the replacement index before the first detection.
+    /// Neither a change nor a sibling open may report this as retryable.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_client_closing_while_the_locks_are_taken_keeps_the_wal_index() {
+    fn a_replaced_wal_outranks_a_busy_index_on_first_detection() {
+        enum Detect {
+            Write,
+            Reopen,
+        }
+        for detect in [Detect::Write, Detect::Reopen] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("casita.sqlite");
+            let paths = Paths::of(&path);
+            let db = TursoDb::open(&path).unwrap();
+            std::fs::remove_file(&paths.log).unwrap();
+            std::fs::remove_file(&paths.log_index).unwrap();
+            std::fs::write(&paths.log_index, b"").unwrap();
+            let client = lock(&paths.log_index, libc::F_WRLCK, LOG_INDEX_LOCKS);
+            let error = match detect {
+                Detect::Write => condition(db.files().before_change()),
+                Detect::Reopen => engine_condition(TursoDb::open(&path)),
+            };
+            assert!(
+                matches!(&error, MetadataError::DatabaseReplaced { path } if *path == paths.log),
+                "{error:?}"
+            );
+            drop(client);
+            assert!(matches!(
+                db.files().before_read(),
+                Err(MetadataError::DatabaseReplaced { .. })
+            ));
+        }
+    }
+
+    /// Once a handle has found its files replaced, every change fails that
+    /// way, never as a lock a client holds: that would tell the caller to
+    /// retry what can only succeed after a restart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_found_replacement_outranks_a_lock_a_client_holds() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let paths = Paths::of(&path);
+        let db = TursoDb::open(&path).unwrap();
+        std::fs::remove_file(&paths.log).unwrap();
+        assert!(matches!(
+            condition(db.files().verify()),
+            MetadataError::DatabaseReplaced { .. }
+        ));
+        // A client attached to a new WAL index, mid-write, so taking the
+        // locks again would fail.
+        std::fs::remove_file(&paths.log_index).unwrap();
+        std::fs::write(&paths.log_index, b"").unwrap();
+        let client = lock(&paths.log_index, libc::F_WRLCK, LOG_INDEX_LOCKS);
+        assert!(matches!(
+            engine_condition(TursoDb::open(&path)),
+            MetadataError::DatabaseReplaced { path } if path == paths.log
+        ));
+        let error = condition(db.files().before_change());
+        assert!(
+            matches!(&error, MetadataError::DatabaseReplaced { path } if *path == paths.log),
+            "{error}"
+        );
+        let deletion = io::Error::from(DurabilityError::Condition(error));
+        assert_ne!(deletion.kind(), io::ErrorKind::WouldBlock);
+        drop(client);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_shared_reader_blocks_open_before_creating_the_wal_index() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
         let paths = Paths::of(&path);
         drop(TursoDb::open(&path).unwrap());
-        let client = rusqlite::Connection::open(&path).unwrap();
-        client
-            .query_row("SELECT count(*) FROM sqlite_schema", (), |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
-        let index = FileIdentity::of(&paths.log_index).unwrap().unwrap();
-        let log = FileIdentity::of(&paths.log).unwrap().unwrap();
-
-        AFTER_OPENING_LOG_INDEX.set(Some(Box::new(move || drop(client))));
+        std::fs::remove_file(&paths.log_index).unwrap();
+        let reader = lock(&path, libc::F_RDLCK, SHARED_RANGE);
+        assert_busy(&path, &path);
+        assert!(!paths.log_index.exists());
+        drop(reader);
         let db = TursoDb::open(&path).unwrap();
-        assert!(
-            AFTER_OPENING_LOG_INDEX.take().is_none(),
-            "the client did not close"
-        );
-        assert_eq!(FileIdentity::of(&paths.log_index).unwrap(), Some(index));
-        assert_eq!(FileIdentity::of(&paths.log).unwrap(), Some(log));
-        match &*db.files().fence.log_index.lock().unwrap() {
-            LogIndex::Locked(file) => assert_eq!(FileIdentity::of_file(file).unwrap(), index),
-            other => panic!("the WAL index is not locked: {other:?}"),
-        }
         assert_locked(&path);
+        drop(db);
+        assert_unlocked(&path);
     }
 
     /// The index at its path is what a client attaches to, so a removed one
@@ -908,13 +1288,12 @@ mod tests {
         assert_locked(&path);
     }
 
-    /// Without a WAL index to lock, a client must not get to create one, not
-    /// even once there is space for it, until the process has locked it.
+    /// A client stays excluded before and after we create the WAL index.
     /// The client runs in this process: its POSIX locks still conflict with
     /// the fence's open-file-description locks.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_wal_index_that_cannot_be_created_keeps_clients_out_until_it_is_locked() {
+    async fn the_claim_keeps_clients_out_before_and_after_creating_the_wal_index() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
         let paths = Paths::of(&path);
@@ -935,24 +1314,19 @@ mod tests {
 
         db.write(|_| Box::pin(async { Ok(()) })).await.unwrap();
         assert!(paths.log_index.exists());
-        assert!(shared(), "the claim outlived the WAL index");
-        // From here clients fail as with any repository, which
-        // `tests/foreign_sqlite_client.rs` covers; SQLite retries a locked
-        // WAL index for seconds before it gives up.
+        assert!(!shared(), "the claim was released when the index appeared");
+        assert_client_refused(&path);
         assert_locked(&path);
     }
 
-    /// Each process without a WAL index claims a byte no other holds; none
-    /// is left while a client holds a shared lock.
+    /// Each process claims a distinct byte. A SQLite reader locks them all.
     #[cfg(target_os = "linux")]
     #[test]
     fn claims_avoid_each_other_and_yield_to_clients() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
         let paths = Paths::of(&path);
-        let Some(_full) = Full::of(directory.path(), &paths) else {
-            return;
-        };
+        drop(TursoDb::open(&path).unwrap());
         let (first, count) = CLAIMABLE;
         let last = (first + count - 1, 1);
         let others = lock(&path, libc::F_WRLCK, (first, count - 1));
@@ -971,7 +1345,7 @@ mod tests {
     }
 
     /// What an exclusive lock writes.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     const EXCLUSIVE: (u64, u64) = (PENDING_BYTE, 2 + SHARED_RANGE.1);
 
     /// A repository without a WAL index on a filesystem where none can be
@@ -1030,17 +1404,91 @@ mod tests {
         assert!(write.is_err(), "a client wrote the database");
     }
 
-    /// No other lock owner could take what a SQLite client needs. Only
-    /// Linux checks: process-scoped lock queries do not report this
-    /// process's own locks.
-    #[cfg(target_os = "linux")]
+    /// Another process could take none of what a SQLite client needs.
+    #[cfg(unix)]
+    #[track_caller]
     fn assert_locked(path: &Path) {
-        assert!(!lock_possible(path, libc::F_WRLCK, EXCLUSIVE));
-        assert!(!lock_possible(
-            &Paths::of(path).log_index,
-            libc::F_WRLCK,
-            LOG_INDEX_LOCKS
-        ));
+        assert!(
+            !free_elsewhere(path, EXCLUSIVE),
+            "another process could lock the database exclusively"
+        );
+        assert!(
+            !free_elsewhere(path, CLAIMABLE),
+            "the database has no shared-range claim"
+        );
+        assert!(
+            !free_elsewhere(&Paths::of(path).log_index, LOG_INDEX_LOCKS),
+            "another process could write the WAL index"
+        );
+    }
+
+    /// This process holds no lock on the database or its WAL index.
+    #[cfg(unix)]
+    #[track_caller]
+    fn assert_unlocked(path: &Path) {
+        let whole_file = (0, 0);
+        assert!(free_elsewhere(path, whole_file), "the database is locked");
+        assert!(
+            free_elsewhere(&Paths::of(path).log_index, whole_file),
+            "the WAL index is locked"
+        );
+    }
+
+    /// Tells [`lock_probe`] what to look at.
+    #[cfg(unix)]
+    const PROBE: &str = "CASITA_TEST_LOCK_PROBE";
+
+    /// Whether another process could write-lock `range` of `path`. Asks a
+    /// child process, since a lock query never reports the asking process's
+    /// own process-scoped locks.
+    #[cfg(unix)]
+    fn free_elsewhere(path: &Path, (start, length): (u64, u64)) -> bool {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sqlite::files::tests::lock_probe",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, format!("{start}\n{length}\n{}", path.display()))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "the lock probe failed: {stdout}");
+        match (
+            stdout.contains("lock probe: free"),
+            stdout.contains("lock probe: held"),
+        ) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => panic!("the lock probe did not answer: {stdout}"),
+        }
+    }
+
+    /// Run by [`free_elsewhere`] in a child process; does nothing otherwise.
+    #[cfg(unix)]
+    #[test]
+    fn lock_probe() {
+        let Ok(request) = std::env::var(PROBE) else {
+            return;
+        };
+        let mut request = request.splitn(3, '\n');
+        let mut number = || request.next().unwrap().parse::<u64>().unwrap();
+        let range = (number(), number());
+        let path = request.next().unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        // Darwin defines the lock constants as c_short, Linux as c_int.
+        fn kind(value: impl Into<libc::c_int>) -> libc::c_int {
+            value.into()
+        }
+        let mut lock = byte_range(kind(libc::F_WRLCK), range).unwrap();
+        nix::fcntl::fcntl(&file, nix::fcntl::FcntlArg::F_GETLK(&mut lock)).unwrap();
+        let free = kind(lock.l_type) == kind(libc::F_UNLCK);
+        println!("lock probe: {}", if free { "free" } else { "held" });
     }
 
     /// A lock another lock owner holds until dropped.

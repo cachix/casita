@@ -365,23 +365,25 @@ pub enum MetadataError {
     #[error("transient state backend failure: {0}")]
     Transient(String),
     /// A SQLite client outside Casita, such as `sqlite3` or a database
-    /// browser, holds a lock on the local database. Casita cannot keep that
-    /// client from deleting the write-ahead log when it closes, so it neither
-    /// opens nor commits until the client closes. Retrying succeeds once it
-    /// has; tell the user to close it.
+    /// browser, holds a conflicting lock, or all 509 shared-range bytes
+    /// available to Casita processes are claimed. Retry once the client
+    /// closes or another process releases its claim.
     #[error(
-        "a SQLite client holds a lock on {path}; close it so Casita can continue \
-         (it could otherwise delete the write-ahead log Casita commits to)"
+        "cannot lock {path} to protect the write-ahead log. Close any SQLite clients \
+         or wait for another Casita process to release its lock"
     )]
     ForeignSqliteLock {
-        /// The database file or WAL index the client locks.
+        /// The database file or WAL index that could not be locked.
         path: std::path::PathBuf,
     },
     /// The local database or its write-ahead log was removed or replaced
     /// while this process had it open, typically by a SQLite client that
-    /// deleted the log. Commits this process made since then are not durable,
-    /// and nothing it does can be until it restarts. Every later operation on
-    /// the handle fails the same way.
+    /// deleted the log. Commits since then may be lost. Existing handles to
+    /// this database in the current process permanently reject queries,
+    /// writes and payload deletions. Retained snapshots reject fallible
+    /// reads, including buffered rows and the cached generation. Infallible
+    /// accessors still return the cached revision and payload catalog.
+    /// Restart all processes using the repository.
     #[error(
         "{path} was removed or replaced while this process had it open; commits \
          since are not durable. Restart every process using this repository"

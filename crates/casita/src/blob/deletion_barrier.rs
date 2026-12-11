@@ -10,8 +10,8 @@
 //!
 //! A commit is equally lost when the WAL it went to is unlinked, as an
 //! ordinary SQLite client does on close (see `sqlite::DatabaseFiles`). So
-//! before every deletion batch, on every platform, a local database also
-//! holds the locks that keep such clients out and checks its files.
+//! before every deletion batch a local database reasserts its SQLite locks
+//! on Unix and checks the database and WAL identities on every platform.
 
 use std::fs::File;
 use std::io;
@@ -31,12 +31,8 @@ pub struct CommitDurability(Arc<Database>);
 #[derive(Debug)]
 struct Database {
     directory: PathBuf,
-    /// Whether a commit's sync can stop short of stable storage: Apple
-    /// platforms. Unix test builds flush everywhere so every CI platform
-    /// exercises the ordering.
-    flush: bool,
     files: Option<Arc<crate::sqlite::DatabaseFiles>>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     flushes: std::sync::atomic::AtomicUsize,
 }
 
@@ -44,7 +40,6 @@ impl CommitDurability {
     /// For the local Turso database `db` commits through.
     pub(crate) fn for_turso(db: &crate::sqlite::TursoDb) -> Self {
         let mut database = Database::in_directory_of(db.path());
-        database.flush = cfg!(any(target_vendor = "apple", all(test, unix)));
         database.files = Some(db.files().clone());
         Self(Arc::new(database))
     }
@@ -78,9 +73,8 @@ impl Database {
         };
         Self {
             directory,
-            flush: true,
             files: None,
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             flushes: Default::default(),
         }
     }
@@ -92,7 +86,9 @@ impl Database {
         if let Some(files) = &self.files {
             files.before_change()?;
         }
-        if !self.flush {
+        // Only Apple platforms need a drive-cache flush. Exercise the
+        // ordering on every Unix test build.
+        if !cfg!(any(target_vendor = "apple", all(test, unix))) {
             return Ok(());
         }
         // Opening the directory, not the database, leaves the engine's
@@ -100,7 +96,7 @@ impl Database {
         // file would release them.
         File::open(&self.directory)?.sync_all()?;
         tracing::debug!("flushed committed state before deleting payloads");
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         self.flushes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
