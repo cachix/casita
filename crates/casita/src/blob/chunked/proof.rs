@@ -3,7 +3,9 @@
 use super::ChunkedBlobStore;
 use crate::blob::chunked_reader::ChunkSource;
 use crate::blob::{BlobReader, BlobStore};
+use crate::digest::DIGEST_LEN;
 use crate::error::Error;
+use crate::wire::{MANIFEST_HEADER_BYTES, MANIFEST_ROW_BYTES, manifest_row_count_for_bytes};
 use crate::{
     BlobId, ChunkId, Digest,
     blob::{BlobStreamReader, ChunkMeta, MAX_CHUNK_SIZE},
@@ -13,6 +15,9 @@ use bytes::Bytes;
 use object_store::{ObjectStoreExt, path::Path};
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+/// Flat manifest rows fetched per request once a read needs more of them.
+pub(super) const MANIFEST_ROWS_PER_READ: u64 = 256;
 
 pub(super) struct OutboardSource {
     inline: Option<Bytes>,
@@ -117,23 +122,25 @@ impl ProofData {
                 return Ok(false);
             }
             if self.rows.is_empty() {
-                let count = (self.count - self.next_row).min(256);
-                let begin = 8 + self.next_row * 40;
+                let count = (self.count - self.next_row).min(MANIFEST_ROWS_PER_READ);
+                let begin =
+                    MANIFEST_HEADER_BYTES as u64 + self.next_row * MANIFEST_ROW_BYTES as u64;
                 self.rows = self
                     .store
                     .object_store
-                    .get_range(&self.path, begin..begin + count * 40)
+                    .get_range(&self.path, begin..begin + count * MANIFEST_ROW_BYTES as u64)
                     .await
                     .map_err(io::Error::other)?;
-                if self.rows.len() != count as usize * 40 {
+                if self.rows.len() != count as usize * MANIFEST_ROW_BYTES {
                     return Err(io::Error::other("short manifest page"));
                 }
             }
-            let row = self.rows.split_to(40);
+            let row = self.rows.split_to(MANIFEST_ROW_BYTES);
             self.next_row += 1;
+            let (digest, size) = row.split_at(DIGEST_LEN);
             ChunkMeta {
-                digest: ChunkId::new(Digest::try_from(&row[..32]).map_err(io::Error::other)?),
-                size: u64::from_le_bytes(row[32..].try_into().unwrap()),
+                digest: ChunkId::new(Digest::try_from(digest).map_err(io::Error::other)?),
+                size: u64::from_le_bytes(size.try_into().unwrap()),
             }
         };
         if meta.size == 0 || meta.size > MAX_CHUNK_SIZE {
@@ -269,17 +276,17 @@ impl ChunkedBlobStore {
         } else {
             match self.object_store.head(&path).await {
                 Ok(meta) => {
-                    if meta.size < 8 || (meta.size - 8) % 40 != 0 {
+                    let Some(rows) = manifest_row_count_for_bytes(meta.size) else {
                         return Err(io::Error::other("invalid manifest length").into());
-                    }
+                    };
                     let header = self
                         .object_store
-                        .get_range(&path, 0..8)
+                        .get_range(&path, 0..MANIFEST_HEADER_BYTES as u64)
                         .await
                         .map_err(io::Error::other)?;
                     let count =
                         u64::from_le_bytes(header.as_ref().try_into().map_err(io::Error::other)?);
-                    if count != (meta.size - 8) / 40 {
+                    if count != rows {
                         return Err(io::Error::other("invalid manifest count").into());
                     }
                     (count, None)

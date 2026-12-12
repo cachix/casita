@@ -5,6 +5,7 @@ use super::{ChunkedBlobStore, put_object, sharded_path};
 use crate::{
     ChunkId, Digest,
     blob::{ChunkMeta, MAX_CHUNK_SIZE},
+    digest::DIGEST_LEN,
 };
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -16,6 +17,10 @@ use std::{
 };
 
 pub(super) const FANOUT: usize = 64;
+/// One page entry: `u64le` byte span, then the child's 32-byte digest. Unlike a
+/// flat manifest row, the span comes first.
+const ENTRY_BYTES: usize = SPAN_BYTES + DIGEST_LEN;
+const SPAN_BYTES: usize = size_of::<u64>();
 const LEAF_READ_CONCURRENCY: usize = 8;
 pub(super) const LEAF_BYTES: usize = 4096;
 const HEADER: usize = 24;
@@ -134,18 +139,22 @@ impl Pages {
             }
             return Ok(Node::Bytes(payload));
         }
-        if payload.is_empty() || !payload.len().is_multiple_of(40) || payload.len() / 40 > FANOUT {
+        if payload.is_empty()
+            || !payload.len().is_multiple_of(ENTRY_BYTES)
+            || payload.len() / ENTRY_BYTES > FANOUT
+        {
             return Err(invalid());
         }
         let mut sum = 0u64;
         let mut entries = Vec::new();
-        for entry in payload.chunks_exact(40) {
-            let span = integer(&entry[..8])?;
+        for entry in payload.chunks_exact(ENTRY_BYTES) {
+            let (span, digest) = entry.split_at(SPAN_BYTES);
+            let span = integer(span)?;
             if span == 0 || (root.height == 0 && span > MAX_CHUNK_SIZE) {
                 return Err(invalid());
             }
             sum = sum.checked_add(span).ok_or_else(invalid)?;
-            entries.push((span, Digest::try_from(&entry[8..]).map_err(|_| invalid())?));
+            entries.push((span, Digest::try_from(digest).map_err(|_| invalid())?));
         }
         if sum != root.span {
             return Err(invalid());
