@@ -6,7 +6,6 @@ use std::time::Duration;
 use tokio::io::ReadBuf;
 
 use super::*;
-use crate::git::fetch::VecAsyncWriter;
 use crate::{GitObjectFormat, GitObjectKind, git_object_key_for_body};
 
 fn pack<W>(output: &mut W, limit: usize, side_band_64k: bool) -> PackWriter<'_, W> {
@@ -46,7 +45,7 @@ async fn stream_roundtrips_across_buffer_and_output_boundaries() {
             let body = body(size);
             let key =
                 git_object_key_for_body(GitObjectFormat::Sha1, GitObjectKind::Blob, &body).unwrap();
-            let mut output = VecAsyncWriter::default();
+            let mut wire = Vec::new();
             write_payload(
                 &mut body.as_slice(),
                 &key,
@@ -54,11 +53,10 @@ async fn stream_roundtrips_across_buffer_and_output_boundaries() {
                 buffer,
                 6,
                 &permits,
-                &mut pack(&mut output, usize::MAX, side_band),
+                &mut pack(&mut wire, usize::MAX, side_band),
             )
             .await
             .unwrap();
-            let wire = output.into_inner();
             let mut compressed = Vec::new();
             if side_band {
                 let mut cursor = 0;
@@ -92,7 +90,7 @@ async fn malformed_payloads_and_output_limits_remain_errors() {
     let key = git_object_key_for_body(GitObjectFormat::Sha1, GitObjectKind::Blob, &body).unwrap();
     let permits = Arc::new(Semaphore::new(1));
     for size in [body.len() - 1, body.len() + 1] {
-        let mut output = VecAsyncWriter::default();
+        let mut output = Vec::new();
         let error = write_payload(
             &mut body.as_slice(),
             &key,
@@ -109,7 +107,7 @@ async fn malformed_payloads_and_output_limits_remain_errors() {
             GitFetchError::Repository(RepositoryError::Metadata(_))
         ));
     }
-    let mut output = VecAsyncWriter::default();
+    let mut output = Vec::new();
     let error = write_payload(
         &mut body.as_slice(),
         &key,
@@ -140,7 +138,7 @@ fn async_file_reads_work_with_one_blocking_thread() {
         let key =
             git_object_key_for_body(GitObjectFormat::Sha1, GitObjectKind::Blob, &body).unwrap();
         let mut file = tokio::fs::File::open(path).await.unwrap();
-        let mut output = VecAsyncWriter::default();
+        let mut output = Vec::new();
         tokio::time::timeout(
             Duration::from_secs(5),
             write_payload(

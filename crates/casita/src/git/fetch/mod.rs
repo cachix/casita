@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::Poll;
 
 use data_encoding::HEXLOWER;
 use flate2::Compression;
@@ -537,7 +537,7 @@ where
         pipelined: bool,
     ) -> Result<GitFetchPack, GitFetchError> {
         let prepared = self.prepare_pack(request).await?;
-        let mut output = VecAsyncWriter::default();
+        let mut output = Vec::new();
         self.write_prepared_pack_with_read_batch(
             prepared.selected,
             &mut output,
@@ -553,7 +553,7 @@ where
                 .into_iter()
                 .map(|index| self.catalog_record(index).key.native_id().to_vec())
                 .collect(),
-            pack: output.into_inner(),
+            pack: output,
         })
     }
 
@@ -973,9 +973,9 @@ where
     /// Handle one upload-pack request body and return its complete smart-HTTP
     /// response body.
     pub async fn upload_pack(&self, body: &[u8]) -> Result<Vec<u8>, GitFetchError> {
-        let mut output = VecAsyncWriter::default();
+        let mut output = Vec::new();
         self.upload_pack_to(body, &mut output).await?;
-        Ok(output.into_inner())
+        Ok(output)
     }
 
     /// Validate and authorize an upload-pack request before response headers
@@ -2016,39 +2016,6 @@ where
 {
     output.write_all(b"0000").await?;
     Ok(())
-}
-
-#[derive(Default)]
-struct VecAsyncWriter {
-    bytes: Vec<u8>,
-}
-
-impl VecAsyncWriter {
-    fn into_inner(self) -> Vec<u8> {
-        self.bytes
-    }
-}
-
-impl AsyncWrite for VecAsyncWriter {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<Result<usize, std::io::Error>> {
-        self.bytes.extend_from_slice(buffer);
-        Poll::Ready(Ok(buffer.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(
-        self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<(), std::io::Error>> {
-        Poll::Ready(Ok(()))
-    }
 }
 
 #[cfg(test)]
