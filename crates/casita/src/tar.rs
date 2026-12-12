@@ -321,6 +321,11 @@ where
             while let Some(entry) = archive.next_member().await.map_err(decode_error)? {
                 increment_limit("entry count", &mut report.entries, limits.max_entries)?;
                 let path = canonical_path(entry.metadata().path.as_bytes(), limits.max_path_bytes)?;
+                // A dot-only path denotes the archive root. Keep its explicit
+                // directory entry in the tree for counting and duplicate checks.
+                if path.is_empty() && !matches!(entry, Member::Directory { .. }) {
+                    return Err(TarImportError::InvalidPath);
+                }
                 insert_parent_directories(&mut directory_paths, &path);
                 ensure_no_conflict(&tree, &path, matches!(entry, Member::Directory { .. }))?;
 
@@ -410,6 +415,9 @@ where
                         let target = target.as_bytes();
                         let target = canonical_path(target, limits.max_path_bytes)
                             .map_err(|_| TarImportError::InvalidLink)?;
+                        if target.is_empty() {
+                            return Err(TarImportError::InvalidLink);
+                        }
                         report.hardlinks += 1;
                         SourceEntry::Hardlink(target)
                     }
@@ -652,6 +660,7 @@ fn canonical_path(path: &[u8], max_bytes: usize) -> Result<PathKey, TarImportErr
         return Err(TarImportError::InvalidPath);
     }
     path.split(|byte| *byte == b'/')
+        .filter(|component| *component != b".")
         .map(|component| {
             PathComponent::try_from(Bytes::copy_from_slice(component))
                 .map_err(|_| TarImportError::InvalidPath)
@@ -1120,6 +1129,82 @@ mod tests {
             }
             length = record.len();
         }
+    }
+
+    // The tar builder normally strips dot components from entry paths.
+    async fn import_literal_paths(
+        entries: &[(&str, EntryType, &str)],
+    ) -> Result<TarImportReport, TarImportError> {
+        let mut builder = Builder::new(Vec::new());
+        for &(path, kind, target) in entries {
+            let mut header = Header::new_gnu();
+            header.as_mut_bytes()[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_entry_type(kind);
+            header.set_mode(0o644);
+            header.set_size(0);
+            if !target.is_empty() {
+                header.set_link_name_literal(target).unwrap();
+            }
+            header.set_cksum();
+            builder.append(&header, &[][..]).unwrap();
+        }
+        repository()
+            .await
+            .import_tar(
+                Cursor::new(builder.into_inner().unwrap()),
+                "tar/dot".parse().unwrap(),
+                TarImportLimits::default(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn dot_paths_and_hardlink_targets_have_the_same_canonical_root() {
+        use EntryType::{Directory, Link, Regular};
+        let report = import_literal_paths(&[
+            ("./", Directory, ""),
+            ("./copy", Link, "./dir/./file"),
+            ("./dir/./file", Regular, ""),
+        ])
+        .await
+        .unwrap();
+        let plain = import_literal_paths(&[("copy", Regular, ""), ("dir/file", Regular, "")])
+            .await
+            .unwrap();
+        assert_eq!(report.root, plain.root);
+        assert_eq!(
+            (report.entries, report.directories, report.hardlinks),
+            (3, 1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn dot_normalization_preserves_path_checks() {
+        use EntryType::{Directory, Link, Regular};
+        for entries in [
+            [("./a", Regular, ""), ("a", Regular, "")],
+            [(".", Directory, ""), ("./", Directory, "")],
+        ] {
+            assert!(matches!(
+                import_literal_paths(&entries).await,
+                Err(TarImportError::DuplicatePath)
+            ));
+        }
+        for path in [".", "././", "./../a", "./a//b", "/./a"] {
+            let result = import_literal_paths(&[(path, Regular, "")]).await;
+            assert!(
+                matches!(result, Err(TarImportError::InvalidPath)),
+                "{path}: {result:?}"
+            );
+        }
+        assert!(matches!(
+            import_literal_paths(&[("link", Link, "./")]).await,
+            Err(TarImportError::InvalidLink)
+        ));
+        assert!(matches!(
+            canonical_path(b"./a", 2),
+            Err(TarImportError::InvalidPath)
+        ));
     }
 
     fn raw_archive(path: &[u8], kind: u8, body: &[u8]) -> Vec<u8> {
