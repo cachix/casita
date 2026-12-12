@@ -395,17 +395,16 @@ where
                     .ok_or_else(|| RepositoryError::Absent(key.to_string()))?;
                 if record.key() != &ObjectKey::blob(record.payload()) || !record.links().is_empty()
                 {
-                    return Err(crate::error::Error::Msg(
+                    return Err(RepositoryError::InvalidInput(
                         "overwrite requires a raw blob object".into(),
-                    )
-                    .into());
+                    ));
                 }
                 crate::verified::patch::aligned(
                     record.payload_size(),
                     offset,
                     replacement.len() as u64,
                 )
-                .map_err(crate::error::Error::from)?;
+                .map_err(|error| RepositoryError::InvalidInput(error.to_string()))?;
                 let (actual, proof) = self
                     .repository
                     .payloads
