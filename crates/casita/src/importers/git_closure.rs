@@ -8,6 +8,7 @@ use async_trait::async_trait;
 
 use super::{BackendImporter, Importer};
 use crate::blob::BlobStore;
+use crate::cancellation::{Cancellation, Cancelled};
 use crate::git::repository::{DEFAULT_GIT_IMPORT_BUFFERED_BYTES, DEFAULT_GIT_IMPORT_CONCURRENCY};
 use crate::metadata::MetadataStore;
 use crate::repository::{OwnedRetentionHold, Repository};
@@ -25,6 +26,7 @@ pub struct GitClosureImport {
     pub(crate) roots: Vec<ObjectKey>,
     pub(crate) concurrency: NonZeroUsize,
     pub(crate) max_buffered_bytes: NonZeroU64,
+    pub(crate) cancellation: Cancellation,
 }
 
 impl GitClosureImport {
@@ -43,6 +45,7 @@ impl GitClosureImport {
                 .collect(),
             concurrency: DEFAULT_GIT_IMPORT_CONCURRENCY,
             max_buffered_bytes: DEFAULT_GIT_IMPORT_BUFFERED_BYTES,
+            cancellation: Cancellation::never(),
         }
     }
 
@@ -58,6 +61,44 @@ impl GitClosureImport {
     /// additional; repository payload limits still apply to every object.
     pub fn with_max_buffered_bytes(mut self, bytes: NonZeroU64) -> Self {
         self.max_buffered_bytes = bytes;
+        self
+    }
+
+    /// Stop cooperatively when `cancelled` returns true. The callback can run
+    /// on the async task or its blocking source worker and must return promptly
+    /// without panicking; a panic on the worker fails the import as a source error.
+    /// It is checked between discovery, decoding and object publication
+    /// batches, between decoded objects, and before completeness marking. An
+    /// individual decode or storage write already in progress is allowed to
+    /// settle, and completeness marking, once started, runs to completion.
+    /// Partial records remain unrooted and are not marked complete; a later
+    /// import safely reuses any that collection has not removed. A cancelled
+    /// import fails with [`GitClosureImportError::Cancelled`], which the
+    /// application API reports as `ErrorKind::Cancelled`.
+    ///
+    /// Any shared flag works, for example an `AtomicBool` or a
+    /// `tokio_util::sync::CancellationToken` through
+    /// `move || token.is_cancelled()`:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicBool, Ordering};
+    ///
+    /// let stop = Arc::new(AtomicBool::new(false));
+    /// let request = casita::import::GitClosureImport::new(".git/objects", [])
+    ///     .with_cancellation_check({
+    ///         let stop = stop.clone();
+    ///         move || stop.load(Ordering::Relaxed)
+    ///     });
+    /// // Later, from any thread: the import stops at its next check.
+    /// stop.store(true, Ordering::Relaxed);
+    /// # drop(request);
+    /// ```
+    pub fn with_cancellation_check(
+        mut self,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.cancellation = Cancellation::from_fn(cancelled);
         self
     }
 }
@@ -99,6 +140,9 @@ impl<R> std::fmt::Debug for GitClosureImportOutcome<R> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GitClosureImportError {
+    /// The import was cancelled before it finished.
+    #[error("Git closure import cancelled")]
+    Cancelled,
     /// The selection is not a set of native keys in one Git hash format.
     #[error("invalid Git closure selection: {0}")]
     InvalidSelection(String),
@@ -122,10 +166,17 @@ pub enum GitClosureImportError {
     Repository(#[from] crate::repository::RepositoryError),
 }
 
+impl From<Cancelled> for GitClosureImportError {
+    fn from(Cancelled: Cancelled) -> Self {
+        Self::Cancelled
+    }
+}
+
 impl GitClosureImportError {
     pub(crate) fn category(&self) -> crate::RepositoryErrorCategory {
         use crate::RepositoryErrorCategory as Category;
         match self {
+            Self::Cancelled => Category::Cancelled,
             Self::InvalidSelection(_) | Self::RootKind { .. } => Category::InvalidInput,
             Self::Git(_) => Category::InvalidData,
             Self::Source(_) => Category::Backend,
@@ -142,8 +193,11 @@ impl<PS: BlobStore, SS: MetadataStore> BackendImporter<Repository<PS, SS>> for G
         self,
         repository: &Repository<PS, SS>,
     ) -> Result<Self::Report, Self::Error> {
-        let session = repository.mutation_session().await?;
-        let report = crate::git::repository::closure_import::import(&session, &self).await?;
+        self.cancellation.check()?;
+        let mut writer = crate::git::repository::closure_import::ImportWriter::owned(
+            repository.mutation_session().await?,
+        );
+        let report = crate::git::repository::closure_import::import(&mut writer, &self).await?;
         let reader = repository.owned_read_hold().await?;
         Ok(GitClosureImportOutcome { report, reader })
     }
@@ -188,6 +242,7 @@ impl<'session, PS: BlobStore, SS: MetadataStore> Importer<crate::MutationSession
         self,
         session: &crate::MutationSession<'session, PS, SS>,
     ) -> Result<Self::Report, Self::Error> {
-        crate::git::repository::closure_import::import(session, &self).await
+        let mut writer = crate::git::repository::closure_import::ImportWriter::Borrowed(session);
+        crate::git::repository::closure_import::import(&mut writer, &self).await
     }
 }
