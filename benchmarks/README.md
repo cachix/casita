@@ -2460,6 +2460,56 @@ cargo bench --no-default-features --features experimental --bench metadata_verif
 The [metadata buffer report](reports/2026-10-06-metadata-buffers/README.md)
 retains both orders and build and host provenance.
 
+## WAL growth under retained object protection
+
+`retained_wal` measures how a retained reader's metadata snapshot holds back
+local WAL checkpoints. Each case imports a sentinel blob, takes a retained
+reader, removes the sentinel's root and then performs unbatched 512-byte
+`BlobImport`s that each replace one root. The `snapshot` case keeps the reader;
+the `objects` case keeps only the `ObjectRetention` guard from
+`retain_objects()`. Each case reports write time, peak WAL bytes, WAL bytes
+after the writes and after a `flush` checkpoint, and whether that `flush` was
+refused as `Busy`, as one JSON line.
+
+The write counts 32, 256 and 1,024 bracket the automatic checkpoint: at 32
+writes both cases stay below it and their WAL peaks match, while at 256 and
+1,024 the snapshot's WAL keeps growing and the guard's stays near 4 MB. Every
+case checks the imported identities, reads the sentinel back after collection,
+requires it to be collected once protection is released and requires a clean
+`fsck`; the guard case must also truncate the WAL to zero. `benchmark all` runs
+it in `core-primitives` and rejects missing, duplicate or inconsistent cases.
+`CASITA_BENCH_RETAINED_WRITES` selects the write counts.
+
+```sh
+CASITA_BENCH_RETAINED_WRITES=32,256,1024 \
+  cargo bench --no-default-features --features native,experimental --bench retained_wal
+python3 -m unittest benchmarks.tests.test_retained_wal
+```
+
+The [retained WAL report](reports/2026-10-06-retained-wal/README.md) retains
+both processes per case and their build and host provenance.
+
+## Protected object reads
+
+`object_reads` reads a working set of locally stored blobs through a held
+`RetainedReader` snapshot (`snapshot`), through an `ObjectReader`, which looks
+each object up with its own short metadata read (`objects`), and through
+`ObjectReader::objects`, which looks up the whole working set in one call and
+opens each returned `ProtectedObject` without a further lookup (`batched`).
+Each pass opens a verified reader for every key and reads it to the end,
+checking the exact bytes. Working sets of 128, 256 and 257 objects reach both
+sides of the 256-key query chunk. All readers run in the same process on the
+same repository, so the snapshot is a control for host drift. Payloads are
+128 B and 4 KiB. `benchmark all` runs it in `core-primitives`.
+
+```sh
+cargo bench --no-default-features --features native,experimental --bench object_reads
+cargo bench --no-default-features --features native,experimental --bench object_reads -- --test
+```
+
+The [protected object read report](reports/2026-10-06-protected-object-reads/README.md)
+compares the readers per process and records build and host provenance.
+
 ## Native Git import phase profiling
 
 `git-import-profile` runs the permanent `git-scale` many-object, delta-heavy,

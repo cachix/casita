@@ -29,6 +29,14 @@ does not retain unrelated records published later. Creation generations are
 repository bookkeeping, not part of an object's content identity. See
 [Garbage Collection](../garbage-collection/) for the full collection sequence.
 
+On a local repository, a `RetainedReader` keeps a database read transaction
+open, which blocks WAL checkpoints for as long as it lives. A service that keeps
+objects available for a long time can keep the protection without the
+snapshot: `retain_objects` returns a guard that only protects the objects, and
+`object_reader` also reads them through short queries bounded by the reader's
+generation. Roots and application metadata still need the snapshot. See the
+[Rust API](../../reference/rust-api/).
+
 ## Conditional publication
 
 Scripts can use `root set NAME TARGET --if-absent` to claim an unregistered
