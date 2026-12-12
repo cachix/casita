@@ -11,6 +11,12 @@ legacy v7 archives, streams mixing POSIX and GNU framing, and sparse files.
 Other extensions follow `tar-codec`'s default decode policy, which rejects unknown
 PAX vendor extensions. Any execute bit marks a regular file executable.
 
+Archives created with `tar -cf release.tar -C dir .` may include a `./`
+directory entry. Casita treats it as the root and ignores `.` components in
+entry paths and hard link targets. Paths such as `a` and `./a` name the same
+entry, so including both is a duplicate. Absolute paths, empty components and
+`..` remain invalid. Path limits apply before normalization.
+
 ## CLI
 
 `import` detects a tar file from its first valid header; `import -i tar` also
