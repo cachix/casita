@@ -72,11 +72,9 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# These sources are immutable in the resolved graph: Chroma and Turso are
-# pinned by commit, and Chroma's Google Cloud dependency uses an exact tag.
+# Chroma is pinned by commit and its Google Cloud dependency uses an exact tag.
 allow-git = [
   "https://github.com/domenkozar/chroma",
   "https://github.com/yoshidan/google-cloud-rust",
-  "https://github.com/cachix/turso",
 ]
 unused-allowed-source = "deny"
