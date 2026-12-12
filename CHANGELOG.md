@@ -140,6 +140,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - Native Git imports release pack mappings and caches sooner by lowering the
   source reopening threshold from 128 MiB to 32 MiB of decoded objects.
   Closure imports drop the old source before opening the next one.
+- Git view imports use object headers to select refs and pinned revisions.
+  Deferring full reads until traversal removes the need for the 64 MiB Gix
+  cache of decoded objects.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;

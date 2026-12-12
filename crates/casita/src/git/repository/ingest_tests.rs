@@ -375,6 +375,39 @@ async fn the_source_reopens_after_each_full_mapping_window() {
 }
 
 #[tokio::test]
+async fn selection_reads_headers_and_every_object_is_decoded_once() {
+    // A commit, its tree and three blobs. A branch, a lightweight tag and a
+    // pinned revision all select the commit.
+    let source = sized_source(&[1, 2, 3]);
+    source.git(&["tag", "v1"]);
+    let tip = source.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    let (repository, _) = repository(1, 65536, 0);
+    let options = NativeGitImportOptions {
+        revisions: vec![tip],
+        ..options(1, 65536)
+    };
+    let (result, profile) =
+        import_profile::capture(repository.import_native_git_view(source.0.path(), &options)).await;
+    validate(&repository, &source, &result.unwrap()).await;
+    let calls = |phase| {
+        let index = import_profile::PHASES
+            .iter()
+            .position(|name| *name == phase)
+            .unwrap();
+        profile.calls[index]
+    };
+    // Serial staging looks up no header while traversing, so every header read
+    // here is the selection's: one per ref and pin. No object is read twice in
+    // full, so a decoded-object cache would have nothing to serve.
+    assert_eq!(
+        (calls("source_header"), calls("source_decode")),
+        (3, 5),
+        "headers read and objects decoded"
+    );
+    assert_eq!(profile.decoded_objects, 5);
+}
+
+#[tokio::test]
 async fn failed_and_cancelled_imports_drop_work_and_preserve_the_previous_root() {
     let source = Source::new(17, false);
     let (repository, activity) = repository(16, 64 * 1024 * 1024, 0);

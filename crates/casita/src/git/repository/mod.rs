@@ -661,9 +661,11 @@ where
     use crate::git::{GitObjectFormat, GitRefValue, git_key_parts, git_object_key};
 
     let source_path = source.as_ref().to_path_buf();
+    // The source gets no object cache: selection reads headers and the
+    // traversal decodes each object once, so a cache would copy every decoded
+    // body without ever serving one.
     let mut source = gix::open_opts(&source_path, gix::open::Options::isolated())
         .map_err(|error| GitViewError::Import(error.to_string()))?;
-    source.object_cache_size_if_unset(64 * 1024 * 1024);
     let object_format = match source.object_hash() {
         gix::hash::Kind::Sha1 => GitObjectFormat::Sha1,
         gix::hash::Kind::Sha256 => GitObjectFormat::Sha256,
@@ -710,10 +712,14 @@ where
             }
             let target = reference.target();
             let value = if let Some(oid) = target.try_id() {
-                let object = source
-                    .find_object(oid)
-                    .map_err(|error| GitViewError::Import(error.to_string()))?;
-                let kind = gix_kind(object.kind)?;
+                // Selection needs only the kind; the traversal decodes the object.
+                let header = {
+                    #[cfg(test)]
+                    let _timer = import_profile::time(2);
+                    source.find_header(oid)
+                }
+                .map_err(|error| GitViewError::Import(error.to_string()))?;
+                let kind = gix_kind(header.kind())?;
                 let key = git_object_key(object_format, kind, oid.as_bytes().to_vec())?;
                 queue.push_back(key.clone());
                 GitRefValue::Direct(key)
@@ -738,12 +744,15 @@ where
     for revision in &options.revisions {
         let oid = gix::ObjectId::from_hex(revision.as_bytes())
             .map_err(|e| GitViewError::Import(e.to_string()))?;
-        let object = source
-            .find_object(oid)
-            .map_err(|e| GitViewError::Import(e.to_string()))?;
+        let header = {
+            #[cfg(test)]
+            let _timer = import_profile::time(2);
+            source.find_header(oid)
+        }
+        .map_err(|e| GitViewError::Import(e.to_string()))?;
         let key = git_object_key(
             object_format,
-            gix_kind(object.kind)?,
+            gix_kind(header.kind())?,
             oid.as_bytes().to_vec(),
         )?;
         let name = crate::CanonicalRefName::try_from(format!("refs/casita/pins/{oid}"))?;
@@ -964,7 +973,6 @@ where
                     // retains a pack mapping when the source handle is replaced.
                     source = gix::open_opts(&source_path, gix::open::Options::isolated())
                         .map_err(|error| GitViewError::Import(error.to_string()))?;
-                    source.object_cache_size_if_unset(64 * 1024 * 1024);
                     source_mapping_bytes = 0;
                     #[cfg(test)]
                     import_profile::source_reopened();

@@ -2356,6 +2356,11 @@ inventories reachable and newly added bytes per revision. Dashboards and
 `benchmark revisions` group samples by operation, file count, blob size, layout,
 concurrency and byte budget.
 
+Git views select refs and pinned revisions from object headers, so the importer
+can skip the decoded-object cache. The
+[Git import results](reports/2026-12-16-git-source-window.md) include incremental
+imports below both thresholds to isolate the effect of this change.
+
 ```sh
 benchmark run git-ingest-concurrency --profile standard --repetitions 3 \
   --output /tmp/git-ingest.json --report /tmp/git-ingest.md
