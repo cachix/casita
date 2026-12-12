@@ -819,7 +819,7 @@ impl ChunkedBlobStore {
             Ok(res) => {
                 let bytes = res.bytes().await.map_err(io::Error::other)?;
                 if let Some(root) = pages::Root::decode(&bytes)? {
-                    if root.kind != pages::CHUNKS {
+                    if root.kind != pages::PageKind::Chunks {
                         return Err(pages::invalid());
                     }
                     let cursor = pages::Cursor::new(self, root).await?;

@@ -2938,15 +2938,22 @@ async fn paged_versions_share_metadata_across_reopen_and_reader_retention() {
     let original: Vec<u8> = (0..8 * 1024 * 1024 + 1).map(|i| (i * 29) as u8).collect();
     let old = store.put_slice(&original).await.unwrap();
     let pages = super::pages::Pages::from(&store);
-    let old_root = super::pages::descriptor(&store, &store.blob_path(&old), super::pages::CHUNKS)
-        .await
-        .unwrap()
-        .unwrap();
-    let old_bao =
-        super::pages::descriptor(&store, &store.outboard_path(&old), super::pages::OUTBOARD)
-            .await
-            .unwrap()
-            .unwrap();
+    let old_root = super::pages::descriptor(
+        &store,
+        &store.blob_path(&old),
+        super::pages::PageKind::Chunks,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let old_bao = super::pages::descriptor(
+        &store,
+        &store.outboard_path(&old),
+        super::pages::PageKind::Outboard,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let mut old_pages = std::collections::BTreeSet::new();
     pages.mark(old_root, &mut old_pages).await.unwrap();
     pages.mark(old_bao, &mut old_pages).await.unwrap();
@@ -2982,20 +2989,28 @@ async fn paged_versions_share_metadata_across_reopen_and_reader_retention() {
     let mut new_pages = std::collections::BTreeSet::new();
     pages
         .mark(
-            super::pages::descriptor(&store, &store.blob_path(&new), super::pages::CHUNKS)
-                .await
-                .unwrap()
-                .unwrap(),
+            super::pages::descriptor(
+                &store,
+                &store.blob_path(&new),
+                super::pages::PageKind::Chunks,
+            )
+            .await
+            .unwrap()
+            .unwrap(),
             &mut new_pages,
         )
         .await
         .unwrap();
     pages
         .mark(
-            super::pages::descriptor(&store, &store.outboard_path(&new), super::pages::OUTBOARD)
-                .await
-                .unwrap()
-                .unwrap(),
+            super::pages::descriptor(
+                &store,
+                &store.outboard_path(&new),
+                super::pages::PageKind::Outboard,
+            )
+            .await
+            .unwrap()
+            .unwrap(),
             &mut new_pages,
         )
         .await
@@ -3091,10 +3106,14 @@ async fn paged_corruption_never_releases_unauthenticated_data_or_publishes_an_ed
     let (store, _) = small_chunked_store();
     let original: Vec<_> = (0..2 * 1024 * 1024 + 1).map(|i| (i * 53) as u8).collect();
     let old = store.put_slice(&original).await.unwrap();
-    let root = super::pages::descriptor(&store, &store.outboard_path(&old), super::pages::OUTBOARD)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = super::pages::descriptor(
+        &store,
+        &store.outboard_path(&old),
+        super::pages::PageKind::Outboard,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let pages = super::pages::Pages::from(&store);
     let path = pages.path(&root.hash);
     let bytes = store
@@ -3196,16 +3215,24 @@ async fn manifest_publication_rebuilds_flat_metadata_without_changing_identity()
     .unwrap();
     store.put_manifest(&id, chunks.clone()).await.unwrap();
     assert!(
-        super::pages::descriptor(&store, &store.blob_path(&id), super::pages::CHUNKS)
-            .await
-            .unwrap()
-            .is_some()
+        super::pages::descriptor(
+            &store,
+            &store.blob_path(&id),
+            super::pages::PageKind::Chunks
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
     assert!(
-        super::pages::descriptor(&store, &store.outboard_path(&id), super::pages::OUTBOARD)
-            .await
-            .unwrap()
-            .is_some()
+        super::pages::descriptor(
+            &store,
+            &store.outboard_path(&id),
+            super::pages::PageKind::Outboard
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
     assert_eq!(store.chunks(&id).await.unwrap().unwrap(), chunks);
     assert_eq!(store.get_outboard(&id).await.unwrap().unwrap(), outboard);
@@ -3270,10 +3297,14 @@ async fn paged_fsck_repairs_corrupt_and_missing_outboard_pages() {
         .await
         .unwrap();
     drop(mutation);
-    let root = super::pages::descriptor(&store, &store.outboard_path(&id), super::pages::OUTBOARD)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = super::pages::descriptor(
+        &store,
+        &store.outboard_path(&id),
+        super::pages::PageKind::Outboard,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let path = super::pages::Pages::from(&store).path(&root.hash);
     for missing in [false, true] {
         if missing {
@@ -3308,10 +3339,14 @@ async fn paged_fsck_repairs_a_corrupt_chunk_map_from_a_replica() {
     let replica = Repository::new(replica_store.clone(), MemoryMetadataStore::new().unwrap());
     let data: Vec<_> = (0..2 * 1024 * 1024 + 1).map(|i| (i * 43) as u8).collect();
     let id = publish_repair_payload(&target, &replica_store, &data).await;
-    let root = super::pages::descriptor(&store, &store.blob_path(&id), super::pages::CHUNKS)
-        .await
-        .unwrap()
-        .unwrap();
+    let root = super::pages::descriptor(
+        &store,
+        &store.blob_path(&id),
+        super::pages::PageKind::Chunks,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let path = super::pages::Pages::from(&store).path(&root.hash);
     put_object(
         &store.object_store,

@@ -28,12 +28,30 @@ const MAX_PAGE: usize = HEADER + LEAF_BYTES;
 const MAGIC: &[u8; 8] = b"CASPAGE1";
 const NODE_MAGIC: &[u8; 8] = b"CASNODE1";
 pub(super) const DESCRIPTOR_BYTES: usize = 56;
-pub(super) const CHUNKS: u8 = 0;
-pub(super) const OUTBOARD: u8 = 1;
+/// What a metadata page tree indexes. The discriminant is byte 8 of every
+/// descriptor and node header, so the values are part of the stored format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum PageKind {
+    /// A chunk manifest: entries are chunk spans and digests.
+    Chunks = 0,
+    /// A Bao outboard: leaves hold the outboard's bytes.
+    Outboard = 1,
+}
+
+impl PageKind {
+    pub(super) fn decode(byte: u8) -> io::Result<Self> {
+        match byte {
+            0 => Ok(Self::Chunks),
+            1 => Ok(Self::Outboard),
+            _ => Err(invalid()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Root {
-    pub kind: u8,
+    pub kind: PageKind,
     pub height: u8,
     pub span: u64,
     pub hash: Digest,
@@ -47,9 +65,9 @@ pub(super) fn invalid() -> io::Error {
 fn integer(bytes: &[u8]) -> io::Result<u64> {
     Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| invalid())?))
 }
-fn header(magic: &[u8; 8], kind: u8, height: u8, span: u64) -> Vec<u8> {
+fn header(magic: &[u8; 8], kind: PageKind, height: u8, span: u64) -> Vec<u8> {
     let mut bytes = Vec::from(magic.as_slice());
-    bytes.extend_from_slice(&[kind, height, 0, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[kind as u8, height, 0, 0, 0, 0, 0, 0]);
     bytes.extend_from_slice(&span.to_le_bytes());
     bytes
 }
@@ -67,12 +85,12 @@ impl Root {
             return Err(invalid());
         }
         let root = Self {
-            kind: bytes[8],
+            kind: PageKind::decode(bytes[8])?,
             height: bytes[9],
             span: integer(&bytes[16..24])?,
             hash: Digest::try_from(&bytes[24..]).map_err(|_| invalid())?,
         };
-        if root.kind > OUTBOARD || root.height > 11 || root.span == 0 || bytes[10..16] != [0; 6] {
+        if root.height > 11 || root.span == 0 || bytes[10..16] != [0; 6] {
             return Err(invalid());
         }
         Ok(Some(root))
@@ -122,8 +140,7 @@ impl Pages {
         self.decode(root, bytes)
     }
     pub fn decode(&self, root: Root, bytes: Bytes) -> io::Result<Node> {
-        if root.kind > OUTBOARD
-            || root.height > 11
+        if root.height > 11
             || root.span == 0
             || bytes.len() < HEADER
             || bytes.len() > MAX_PAGE
@@ -133,7 +150,7 @@ impl Pages {
             return Err(invalid());
         }
         let payload = bytes.slice(HEADER..);
-        if root.height == 0 && root.kind == OUTBOARD {
+        if root.height == 0 && root.kind == PageKind::Outboard {
             if payload.len() as u64 != root.span || payload.is_empty() {
                 return Err(invalid());
             }
@@ -183,7 +200,13 @@ impl Pages {
             )
         })
     }
-    async fn save(&self, kind: u8, height: u8, span: u64, payload: &[u8]) -> io::Result<Root> {
+    async fn save(
+        &self,
+        kind: PageKind,
+        height: u8,
+        span: u64,
+        payload: &[u8],
+    ) -> io::Result<Root> {
         let mut bytes = header(NODE_MAGIC, kind, height, span);
         bytes.extend_from_slice(payload);
         let root = Root {
@@ -207,10 +230,11 @@ impl Pages {
             payload.extend_from_slice(&c.size.to_le_bytes());
             payload.extend_from_slice(c.digest.digest().as_bytes());
         }
-        self.save(CHUNKS, 0, span, &payload).await
+        self.save(PageKind::Chunks, 0, span, &payload).await
     }
     pub async fn bytes_leaf(&self, bytes: &[u8]) -> io::Result<Root> {
-        self.save(OUTBOARD, 0, bytes.len() as u64, bytes).await
+        self.save(PageKind::Outboard, 0, bytes.len() as u64, bytes)
+            .await
     }
     async fn branch(&self, children: &[Root]) -> io::Result<Root> {
         let first = children.first().ok_or_else(invalid)?;
@@ -574,9 +598,9 @@ impl iroh_io::AsyncSliceReader for Cursor {
 pub(super) async fn descriptor(
     store: &ChunkedBlobStore,
     path: &Path,
-    kind: u8,
+    kind: PageKind,
 ) -> io::Result<Option<Root>> {
-    if kind == OUTBOARD {
+    if kind == PageKind::Outboard {
         let digest = crate::BlobId::new(super::digest_from_location(path)?);
         if let Some(bytes) = store.packed_outboard_root(&digest, None).await? {
             let root = Root::decode(&bytes)?;
@@ -592,7 +616,7 @@ pub(super) async fn descriptor(
 pub(super) async fn loose_descriptor(
     store: &ChunkedBlobStore,
     path: &Path,
-    kind: u8,
+    kind: PageKind,
 ) -> io::Result<Option<Root>> {
     let bytes = match store
         .object_store
@@ -619,7 +643,7 @@ pub(super) struct Data {
 }
 impl Data {
     pub async fn new(store: &ChunkedBlobStore, root: Root) -> io::Result<Self> {
-        if root.kind != CHUNKS {
+        if root.kind != PageKind::Chunks {
             return Err(invalid());
         }
         Ok(Self {
@@ -661,6 +685,28 @@ impl iroh_io::AsyncSliceReader for Data {
 mod tests {
     use super::*;
     use iroh_io::AsyncSliceReader;
+
+    /// Each kind keeps its stored byte through a descriptor, and a byte naming
+    /// no kind is rejected rather than decoded.
+    #[test]
+    fn page_kinds_keep_their_stored_bytes() {
+        let descriptor = |kind| Root {
+            kind,
+            height: 0,
+            span: 1,
+            hash: blake3::hash(b"page").into(),
+        };
+        for (kind, byte) in [(PageKind::Chunks, 0), (PageKind::Outboard, 1)] {
+            let bytes = descriptor(kind).encode();
+            assert_eq!(bytes[8], byte);
+            assert_eq!(Root::decode(&bytes).unwrap(), Some(descriptor(kind)));
+        }
+        let mut unknown = descriptor(PageKind::Chunks).encode();
+        for byte in [2, u8::MAX] {
+            unknown[8] = byte;
+            assert!(Root::decode(&unknown).is_err(), "kind byte {byte}");
+        }
+    }
 
     #[tokio::test]
     async fn chunk_tree_boundaries_share_unchanged_pages_and_bound_the_cache() {

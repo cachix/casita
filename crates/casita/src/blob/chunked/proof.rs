@@ -49,11 +49,14 @@ impl OutboardSource {
         let inline = store.packed_outboard_root(digest, catalog).await?;
         let root = match &inline {
             Some(bytes) => super::pages::Root::decode(bytes)?,
-            None => super::pages::loose_descriptor(store, &path, super::pages::OUTBOARD).await?,
+            None => {
+                super::pages::loose_descriptor(store, &path, super::pages::PageKind::Outboard)
+                    .await?
+            }
         };
         let paged = match root {
             Some(root) => {
-                if root.span != size || root.kind != super::pages::OUTBOARD {
+                if root.span != size || root.kind != super::pages::PageKind::Outboard {
                     return Err(io::Error::other("outboard size mismatch"));
                 }
                 Some(super::pages::Cursor::new(store, root).await?)
@@ -262,15 +265,16 @@ impl ChunkedBlobStore {
         size: u64,
     ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
         let path = self.blob_path(digest);
-        let paged = match super::pages::descriptor(self, &path, super::pages::CHUNKS).await? {
-            Some(root) => {
-                if root.span != size {
-                    return Err(io::Error::other("manifest size mismatch").into());
+        let paged =
+            match super::pages::descriptor(self, &path, super::pages::PageKind::Chunks).await? {
+                Some(root) => {
+                    if root.span != size {
+                        return Err(io::Error::other("manifest size mismatch").into());
+                    }
+                    Some(super::pages::Data::new(self, root).await?)
                 }
-                Some(super::pages::Data::new(self, root).await?)
-            }
-            None => None,
-        };
+                None => None,
+            };
         let (count, bare) = if paged.is_some() {
             (0, None)
         } else {
