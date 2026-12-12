@@ -1005,28 +1005,6 @@ mod tests {
     use super::*;
     use crate::{Digest, NamespaceId};
 
-    #[derive(Debug, Default)]
-    struct VecWriter(Vec<u8>);
-
-    impl AsyncWrite for VecWriter {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buffer: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            self.0.extend_from_slice(buffer);
-            Poll::Ready(Ok(buffer.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
     struct FragmentedReader {
         bytes: std::io::Cursor<Vec<u8>>,
         fragment: usize,
@@ -1175,7 +1153,7 @@ mod tests {
         let header =
             CasitarHeader::new(records.iter().map(|record| record.key().clone()).collect())
                 .unwrap();
-        let mut writer = CasitarWriter::new(VecWriter::default(), header, limits())
+        let mut writer = CasitarWriter::new(Vec::new(), header, limits())
             .await
             .unwrap();
         let mut source = std::io::Cursor::new(body.clone());
@@ -1187,7 +1165,7 @@ mod tests {
             writer.write_record(record).await.unwrap();
         }
         let (output, stats) = writer.finish().await.unwrap();
-        (output.0, stats, records, body)
+        (output, stats, records, body)
     }
 
     #[tokio::test]
@@ -1208,9 +1186,9 @@ mod tests {
             reader.next_frame().await,
             Err(CasitarStreamError::PayloadPending(_))
         ));
-        let mut payload = VecWriter::default();
+        let mut payload = Vec::new();
         reader.read_payload_to(&mut payload).await.unwrap();
-        assert_eq!(payload.0, body);
+        assert_eq!(payload, body);
         for expected in records {
             assert_eq!(
                 reader.next_frame().await.unwrap(),
@@ -1602,7 +1580,7 @@ mod tests {
         let record = ObjectRecord::new(root.clone(), payload, 3, vec![]).unwrap();
         let header = CasitarHeader::new(vec![root]).unwrap();
 
-        let mut writer = CasitarWriter::new(VecWriter::default(), header.clone(), limits())
+        let mut writer = CasitarWriter::new(Vec::new(), header.clone(), limits())
             .await
             .unwrap();
         assert!(matches!(
@@ -1623,7 +1601,7 @@ mod tests {
         ));
         writer.finish().await.unwrap();
 
-        let mut writer = CasitarWriter::new(VecWriter::default(), header.clone(), limits())
+        let mut writer = CasitarWriter::new(Vec::new(), header.clone(), limits())
             .await
             .unwrap();
         let mut short = std::io::Cursor::new(&body[..2]);
@@ -1636,7 +1614,7 @@ mod tests {
             Err(CasitarStreamError::Poisoned)
         ));
 
-        let mut writer = CasitarWriter::new(VecWriter::default(), header, limits())
+        let mut writer = CasitarWriter::new(Vec::new(), header, limits())
             .await
             .unwrap();
         let mut long = std::io::Cursor::new(b"abcd".as_slice());
@@ -1646,7 +1624,7 @@ mod tests {
         ));
 
         let mut writer = CasitarWriter::new(
-            VecWriter::default(),
+            Vec::new(),
             CasitarHeader::new(vec![key("example.root.v1", 2)]).unwrap(),
             limits(),
         )
@@ -1670,7 +1648,7 @@ mod tests {
         let second = key("example.record.v1", 2);
         let header = CasitarHeader::new(vec![first.clone(), second.clone()]).unwrap();
 
-        let mut writer = CasitarWriter::new(VecWriter::default(), header.clone(), limits())
+        let mut writer = CasitarWriter::new(Vec::new(), header.clone(), limits())
             .await
             .unwrap();
         let mut higher = std::io::Cursor::new(payloads[1].1);
@@ -1703,7 +1681,7 @@ mod tests {
             vec![],
         )
         .unwrap();
-        let mut writer = CasitarWriter::new(VecWriter::default(), header.clone(), limits())
+        let mut writer = CasitarWriter::new(Vec::new(), header.clone(), limits())
             .await
             .unwrap();
         let mut body = std::io::Cursor::new(payloads[0].1);
@@ -1720,7 +1698,7 @@ mod tests {
             }) if previous == second && current == first
         ));
 
-        let mut writer = CasitarWriter::new(VecWriter::default(), header, limits())
+        let mut writer = CasitarWriter::new(Vec::new(), header, limits())
             .await
             .unwrap();
         let mut first_body = std::io::Cursor::new(payloads[0].1);
@@ -1789,7 +1767,7 @@ mod tests {
             reader.next_frame().await.unwrap(),
             Some(CasitarReadFrame::Payload { .. })
         ));
-        let mut output = VecWriter::default();
+        let mut output = Vec::new();
         let mut copy = Box::pin(reader.read_payload_to(&mut output));
         assert!(matches!(copy.as_mut().poll(&mut context), Poll::Pending));
         drop(copy);
@@ -1868,7 +1846,7 @@ mod tests {
         let max_archive_bytes = header.encode().len() as u64;
         assert!(matches!(
             CasitarWriter::new(
-                VecWriter::default(),
+                Vec::new(),
                 header,
                 CasitarStreamLimits {
                     max_archive_bytes,
