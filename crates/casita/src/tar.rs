@@ -322,7 +322,12 @@ where
                 increment_limit("entry count", &mut report.entries, limits.max_entries)?;
                 let path = canonical_path(entry.metadata().path.as_bytes(), limits.max_path_bytes)?;
                 insert_parent_directories(&mut directory_paths, &path);
-                ensure_no_conflict(&tree, &path, matches!(entry, Member::Directory { .. }))?;
+                ensure_no_conflict(
+                    &tree,
+                    &directory_paths,
+                    &path,
+                    matches!(entry, Member::Directory { .. }),
+                )?;
 
                 let source = match entry {
                     Member::File {
@@ -488,12 +493,8 @@ where
             .map_err(TarImportError::Tar)?;
 
         let leaves = resolve_links(&tree, files)?;
-        for path in tree.keys() {
-            insert_parent_directories(&mut directory_paths, path);
-        }
         let mut directories: BTreeMap<PathKey, Directory> = directory_paths
-            .iter()
-            .cloned()
+            .into_iter()
             .map(|path| (path, Directory::new()))
             .collect();
         for (path, node) in leaves {
@@ -687,6 +688,7 @@ fn insert_parent_directories(directories: &mut BTreeSet<PathKey>, path: &[PathCo
 
 fn ensure_no_conflict(
     tree: &BTreeMap<PathKey, SourceEntry>,
+    directories: &BTreeSet<PathKey>,
     path: &[PathComponent],
     directory: bool,
 ) -> Result<(), TarImportError> {
@@ -701,11 +703,8 @@ fn ensure_no_conflict(
             return Err(TarImportError::ConflictingPath);
         }
     }
-    if !directory
-        && tree
-            .keys()
-            .any(|other| other.starts_with(path) && other.len() > path.len())
-    {
+    // Every earlier entry registered its ancestors, even implicit directories.
+    if !directory && directories.contains(path) {
         return Err(TarImportError::ConflictingPath);
     }
     Ok(())
@@ -715,33 +714,34 @@ fn resolve_links(
     tree: &BTreeMap<PathKey, SourceEntry>,
     mut leaves: BTreeMap<PathKey, Node>,
 ) -> Result<BTreeMap<PathKey, Node>, TarImportError> {
-    let mut links = Vec::new();
     for (path, entry) in tree {
         match entry {
             SourceEntry::Symlink(node) => {
                 leaves.insert(path.clone(), node.clone());
             }
-            SourceEntry::Hardlink(target) => links.push((path.clone(), target)),
+            SourceEntry::Hardlink(_) => {
+                // Follow forward references iteratively. Cache the whole chain so
+                // each hardlink is expanded once, regardless of archive order.
+                let mut current = path;
+                let mut chain = BTreeSet::new();
+                let file = loop {
+                    if let Some(node @ Node::File { .. }) = leaves.get(current) {
+                        break node.clone();
+                    }
+                    let Some(SourceEntry::Hardlink(target)) = tree.get(current) else {
+                        return Err(TarImportError::InvalidHardlink);
+                    };
+                    if !chain.insert(current) {
+                        return Err(TarImportError::InvalidHardlink);
+                    }
+                    current = target;
+                };
+                for link in chain {
+                    leaves.insert(link.clone(), file.clone());
+                }
+            }
             SourceEntry::File | SourceEntry::Directory => {}
         }
-    }
-    while !links.is_empty() {
-        let mut unresolved = Vec::new();
-        let mut made_progress = false;
-        for (path, target) in links {
-            match leaves.get(target) {
-                Some(Node::File { .. }) => {
-                    leaves.insert(path, leaves.get(target).expect("just found").clone());
-                    made_progress = true;
-                }
-                Some(_) => return Err(TarImportError::InvalidHardlink),
-                None => unresolved.push((path, target)),
-            }
-        }
-        if !made_progress {
-            return Err(TarImportError::InvalidHardlink);
-        }
-        links = unresolved;
     }
     Ok(leaves)
 }
@@ -904,6 +904,83 @@ mod tests {
             std::fs::read_link(output.path().join("tool")).unwrap(),
             std::path::PathBuf::from("bin/tool")
         );
+    }
+
+    #[tokio::test]
+    async fn file_conflicts_with_an_implicit_directory_in_either_order() {
+        let parent = ("dir", b"parent".as_slice(), 0o644);
+        let child = ("dir/sub/file", b"child".as_slice(), 0o644);
+        for entries in [[parent, child], [child, parent]] {
+            let result = repository()
+                .await
+                .import_tar(
+                    Cursor::new(archive(&entries).await),
+                    "tar/conflict".parse().unwrap(),
+                    TarImportLimits::default(),
+                )
+                .await;
+            assert!(matches!(result, Err(TarImportError::ConflictingPath)));
+        }
+
+        // A later explicit directory is legal, as is a sibling sharing its prefix.
+        let mut builder = Builder::new(Vec::new());
+        for (path, kind) in [
+            ("dir/sub/file", EntryType::Regular),
+            ("dir", EntryType::Directory),
+            ("dir2", EntryType::Regular),
+        ] {
+            let mut header = Header::new_ustar();
+            header.set_entry_type(kind);
+            header.set_size(0);
+            header.set_mode(0o755);
+            builder.append_data(&mut header, path, &[][..]).unwrap();
+        }
+        let report = repository()
+            .await
+            .import_tar(
+                Cursor::new(builder.into_inner().unwrap()),
+                "tar/implicit".parse().unwrap(),
+                TarImportLimits::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!((report.directories, report.files), (1, 2));
+    }
+
+    #[test]
+    fn hardlinks_require_a_regular_file_at_the_end_of_each_chain() {
+        let key = |path: &str| canonical_path(path.as_bytes(), 64).unwrap();
+        let mut tree = BTreeMap::from([
+            (key("a"), SourceEntry::Hardlink(key("b"))),
+            (key("b"), SourceEntry::Hardlink(key("c"))),
+            (key("d"), SourceEntry::Hardlink(key("b"))),
+        ]);
+        for target in [
+            None,
+            Some(SourceEntry::Directory),
+            Some(SourceEntry::Symlink(Node::Symlink {
+                target: SymlinkTarget::try_from("file").unwrap(),
+            })),
+            Some(SourceEntry::Hardlink(key("a"))),
+            Some(SourceEntry::Hardlink(key("c"))),
+        ] {
+            if let Some(entry) = target {
+                tree.insert(key("c"), entry);
+            }
+            assert!(matches!(
+                resolve_links(&tree, BTreeMap::new()),
+                Err(TarImportError::InvalidHardlink)
+            ));
+        }
+        tree.insert(key("c"), SourceEntry::File);
+        let file = Node::File {
+            digest: crate::BlobId::new(blake3::hash(b"x").into()),
+            size: 1,
+            executable: true,
+        };
+        let resolved = resolve_links(&tree, BTreeMap::from([(key("c"), file.clone())])).unwrap();
+        assert_eq!(resolved.len(), 4);
+        assert!(resolved.values().all(|node| node == &file));
     }
 
     #[tokio::test]

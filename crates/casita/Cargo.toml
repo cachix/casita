@@ -246,6 +246,11 @@ harness = false
 required-features = ["native", "experimental"]
 
 [[bench]]
+name = "tar_scaling"
+harness = false
+required-features = ["native", "experimental"]
+
+[[bench]]
 name = "dedup"
 harness = false
 required-features = ["native", "experimental"]

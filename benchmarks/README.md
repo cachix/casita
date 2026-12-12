@@ -2189,6 +2189,20 @@ remaining bytes are new content; on hash-only rebuild pairs it stores 2 to
 that does not exist in Casita; exact rows model the current backend without
 pack, catalog, or transfer costs.
 
+## Tar path and hardlink scaling
+
+The `tar_scaling` Criterion target runs in `core-primitives` and `benchmark all`.
+It imports 256, 1,024 and 4,096 entries into fresh memory repositories.
+Flat archives repeat a tiny executable file under distinct names. Forward
+chains use the same names, each linking to the next until the final file.
+Both must produce the same independently constructed directory. Each iteration
+checks the published root, counts and payload bytes outside the timed import.
+
+```sh
+devenv shell cargo bench --features experimental --bench tar_scaling
+devenv shell cargo test --features experimental --bench tar_scaling
+```
+
 ## Pipelined tar imports
 
 The permanent `tar_import` Criterion target compares `max_in_flight_files=1`
