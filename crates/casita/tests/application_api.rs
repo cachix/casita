@@ -265,6 +265,46 @@ async fn writes_publish_verified_content_without_preparation() {
 }
 
 #[tokio::test]
+async fn overwrite_rejects_invalid_inputs_without_replacing_the_root() {
+    let repository = Repository::memory().unwrap();
+    let target = name("target");
+    let blob = repository
+        .import(casita::import::BlobImport::new(
+            &b"data"[..],
+            target.clone(),
+        ))
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let tree = repository
+        .import(casita::import::FilesystemImport::new(
+            directory.path(),
+            name("tree"),
+        ))
+        .await
+        .unwrap();
+    let missing = ObjectKey::blob(BlobId::new(Digest::hash(b"missing")));
+
+    for (key, offset, expected) in [
+        (&tree, 0, ErrorKind::InvalidInput),
+        (&blob, 4, ErrorKind::InvalidInput),
+        (&blob, u64::MAX, ErrorKind::InvalidInput),
+        (&missing, 0, ErrorKind::Absent),
+    ] {
+        let error = repository
+            .overwrite_blob(key, offset, b"x", target.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert_eq!(error.retry_disposition(), casita::RetryDisposition::Never);
+        assert_eq!(
+            repository.root(&target).await.unwrap().as_ref(),
+            Some(&blob)
+        );
+    }
+}
+
+#[tokio::test]
 async fn built_in_workflows_publish_copy_archive_and_restore_a_tree() {
     let work = tempfile::tempdir().unwrap();
     let source = work.path().join("source");
