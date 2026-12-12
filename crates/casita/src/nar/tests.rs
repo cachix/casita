@@ -741,6 +741,86 @@ async fn silent_corruption_requires_scrub_and_known_failure_invalidates_reuse() 
     assert_eq!(repaired.nar_sha256(), Sha256::digest(HELLO).as_slice());
 }
 
+/// A damaged verified read through any retained entry point must invalidate
+/// the NAR association by itself, without a scrub, so that later lookups stop
+/// trusting the damaged content. Depending on where the damage is detected,
+/// the open or the read may fail; both must record the failure.
+#[tokio::test]
+async fn damaged_verified_opens_invalidate_associations() {
+    #[derive(Clone, Copy, Debug)]
+    enum EntryPoint {
+        RetainedReader,
+        ObjectReader,
+        ProtectedObject,
+    }
+    for entry in [
+        EntryPoint::RetainedReader,
+        EntryPoint::ObjectReader,
+        EntryPoint::ProtectedObject,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root;
+        {
+            let repo = Repository::local(dir.path()).await.unwrap();
+            let report = repo.import(NarImport::new(HELLO)).await.unwrap();
+            root = report.root().clone();
+            publish(&repo, &report).await;
+            drop(report);
+            repo.flush().await.unwrap();
+        }
+        let mut packs = Vec::new();
+        pack_files(&dir.path().join("blobs/packs"), &mut packs);
+        assert!(!packs.is_empty());
+        for path in &packs {
+            let length = std::fs::metadata(path).unwrap().len();
+            std::fs::write(path, vec![0; length as usize]).unwrap();
+        }
+        let repo = Repository::local(dir.path()).await.unwrap();
+        let held = repo.retained_reader().await.unwrap();
+        assert!(
+            lookup_nar(&held, &root, &NarRequirements::default())
+                .await
+                .unwrap()
+                .is_some(),
+            "{entry:?}: the association must be trusted before the damaged read"
+        );
+        let key = object_key(&root).unwrap();
+        let opened = match entry {
+            EntryPoint::RetainedReader => held.open_verified(&key).await,
+            EntryPoint::ObjectReader => held.object_reader().unwrap().open_verified(&key).await,
+            EntryPoint::ProtectedObject => {
+                let objects = held
+                    .object_reader()
+                    .unwrap()
+                    .objects(std::slice::from_ref(&key))
+                    .await
+                    .unwrap();
+                let object = objects.into_iter().next().flatten();
+                match object {
+                    Some(object) => object.open_verified().await.map(Some),
+                    None => Ok(None),
+                }
+            }
+        };
+        let read_failed = match opened {
+            Ok(Some(mut reader)) => reader.read_to_end(&mut Vec::new()).await.is_err(),
+            Err(_) => true,
+            Ok(None) => panic!("{entry:?}: retained record disappeared"),
+        };
+        assert!(
+            read_failed,
+            "{entry:?}: zeroed packs must fail verification"
+        );
+        assert!(
+            lookup_nar(&held, &root, &NarRequirements::default())
+                .await
+                .unwrap()
+                .is_none(),
+            "{entry:?}: a damaged verified read must invalidate the association"
+        );
+    }
+}
+
 #[tokio::test]
 async fn missing_pack_cannot_satisfy_a_cached_association() {
     let dir = tempfile::tempdir().unwrap();
