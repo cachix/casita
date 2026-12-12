@@ -79,6 +79,13 @@ jobs:
       # crate cache on the pinned rustc rather than whatever the image ships.
       - name: Expose the devenv rust toolchain
         run: devenv shell -- bash -c 'dirname "$(command -v rustc)"' | tail -1 >> "$GITHUB_PATH"
+      # The macOS runner runs out of disk retaining debug info for FSKit
+      # and the different feature sets. Set this before rust-cache keys the build.
+      - name: Reduce Cargo disk usage on macOS
+        if: runner.os == 'macOS'
+        run: |
+          echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_TEST_DEBUG=0" >> "$GITHUB_ENV"
       # cache ~/.cargo and ./target: the clippy hook plus the two test builds
       # recompile the whole dependency graph on every run otherwise. cachix
       # above caches the toolchain, not crate builds.
