@@ -273,3 +273,56 @@ async fn physical_fsck_rejects_corrupt_and_missing_payloads_with_delayed_reads()
         assert_eq!(objects.active.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+#[ignore = "permanent physical-fsck benchmark corpus"]
+async fn benchmark_physical_fsck_latency() {
+    let files: usize = std::env::var("CASITA_PHYSICAL_FSCK_FILES")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let delay_ms: u64 = std::env::var("CASITA_PHYSICAL_FSCK_DELAY_MS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=10_000).contains(&files) && delay_ms <= 10);
+    let (repository, objects) = fixture(files, delay_ms, FIXTURE_PACK_BYTES).await;
+    let started = std::time::Instant::now();
+    let report = repository.preview_fsck_repair(None).await.unwrap();
+    let nanos = started.elapsed().as_nanos();
+    assert!(report.is_healthy(), "{report:?}");
+    assert_eq!(report.payloads_checked, files + 1);
+    assert!(report.bytes_checked > files as u64 * 30);
+    assert!(report.outboards_checked >= files.div_ceil(4));
+    assert!(repository.fsck().await.unwrap().is_clean());
+    let peak = objects.peak.load(Ordering::SeqCst);
+    assert_eq!(objects.active.load(Ordering::SeqCst), 0);
+    // Full verification must still reject byte damage after the healthy scan.
+    let mut packs = objects.inner.list(Some(&Path::from("packs")));
+    let pack = packs.next().await.unwrap().unwrap().location;
+    drop(packs);
+    objects
+        .inner
+        .put(
+            &pack,
+            bytes::Bytes::from_static(b"SYNTHETIC CORRUPTION").into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !repository
+            .preview_fsck_repair(None)
+            .await
+            .unwrap()
+            .is_healthy()
+    );
+    println!(
+        "physical_fsck_sample {}",
+        serde_json::json!({
+            "files": files, "delay_ms": delay_ms, "nanos": nanos,
+            "payloads_checked": report.payloads_checked, "bytes_checked": report.bytes_checked,
+        "outboards_checked": report.outboards_checked,
+            "peak_storage_reads": peak, "full_logical_clean": true, "corruption_rejected": true,
+        })
+    );
+}
