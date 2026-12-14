@@ -1242,8 +1242,8 @@ fn decode_payload_summary(
 }
 
 /// Witness rows inserted by earlier commits and return how many changed.
-/// Rows already witnessed match nothing, so republishing them leaves their
-/// pages clean.
+/// Distinguish an absent key from an already witnessed row without
+/// rewriting the latter or decoding its record.
 async fn witness_existing_tx(
     transaction: &Transaction<'_>,
     keys: &BTreeSet<ObjectKey>,
@@ -1251,14 +1251,33 @@ async fn witness_existing_tx(
     if keys.is_empty() {
         return Ok(0);
     }
+    let mut lookup = transaction
+        .prepare_cached(
+            "SELECT validated FROM objects \
+             WHERE namespace = ?1 AND native_id = ?2",
+        )
+        .await?;
     let mut remember = transaction
         .prepare_cached(
             "UPDATE objects SET validated = 1 \
-             WHERE namespace = ?1 AND native_id = ?2 AND validated = 0",
+             WHERE namespace = ?1 AND native_id = ?2",
         )
         .await?;
     let mut changed = 0;
     for key in keys {
+        let mut rows = lookup
+            .query(params![key.namespace().as_str(), key.native_id()])
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Err(MetadataError::MissingObject {
+                missing: key.clone(),
+                from: None,
+            });
+        };
+        if row.get::<i64>(0)? != 0 {
+            continue;
+        }
+        drop(rows);
         changed += remember
             .execute(params![key.namespace().as_str(), key.native_id()])
             .await?;

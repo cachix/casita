@@ -337,12 +337,12 @@ pub enum MetadataError {
     /// The same immutable key already names a different record.
     #[error("immutable object conflict at {0}")]
     ImmutableConflict(ObjectKey),
-    /// A root or forward link names an absent record.
+    /// A root, forward link or validation mark names an absent record.
     #[error("object graph is missing {missing}, referenced from {from:?}")]
     MissingObject {
         /// Missing key.
         missing: ObjectKey,
-        /// Referrer, or `None` when a root directly names the missing key.
+        /// Referrer, or `None` for a root or a direct validation mark.
         from: Option<ObjectKey>,
     },
     /// A collection retained set is not closed over forward links and roots.
@@ -1116,6 +1116,13 @@ impl MemoryMetadataStore {
                 &newly_validated,
             )?;
             for key in newly_validated {
+                // A mark need not be reachable from any newly named root.
+                if !next_objects.contains_key(&key) {
+                    return Err(MetadataError::MissingObject {
+                        missing: key,
+                        from: None,
+                    });
+                }
                 if !next_validated.contains(&key) {
                     next_validated.insert(key);
                 }

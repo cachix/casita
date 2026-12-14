@@ -270,6 +270,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - Blob overwrites now report `InvalidInput` for non-blob objects and
   replacement ranges outside the blob or beyond the integer limit.
 
+- Memory and SQLite now reject validation marks for missing objects with
+  `MissingObject`, matching WAL3 even when the commit sets no roots.
+
 - NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
   archive decoder occupied a blocking worker while waiting on the consumer,
   which needs that pool to store the archive; with one worker, a 32 MiB file
