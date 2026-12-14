@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crossbeam_channel as mpsc;
+use gix::error::ResultExt as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::git::{
@@ -572,9 +573,9 @@ impl gix::objs::Write for CasitaGixOdb {
         kind: gix::objs::Kind,
         from: &[u8],
         id: gix::ObjectId,
-    ) -> std::result::Result<gix::ObjectId, gix::objs::write::Error> {
+    ) -> gix::Result<gix::ObjectId> {
         self.write_input(kind, from.len() as u64, &mut &*from, Some(id))
-            .map_err(Into::into)
+            .or_error()
     }
 
     fn write_stream(
@@ -582,8 +583,8 @@ impl gix::objs::Write for CasitaGixOdb {
         kind: gix::objs::Kind,
         size: u64,
         from: &mut dyn Read,
-    ) -> std::result::Result<gix::ObjectId, gix::objs::write::Error> {
-        self.write_input(kind, size, from, None).map_err(Into::into)
+    ) -> gix::Result<gix::ObjectId> {
+        self.write_input(kind, size, from, None).or_error()
     }
 
     fn write_stream_with_known_id(
@@ -592,9 +593,8 @@ impl gix::objs::Write for CasitaGixOdb {
         size: u64,
         from: &mut dyn Read,
         id: gix::ObjectId,
-    ) -> std::result::Result<gix::ObjectId, gix::objs::write::Error> {
-        self.write_input(kind, size, from, Some(id))
-            .map_err(Into::into)
+    ) -> gix::Result<gix::ObjectId> {
+        self.write_input(kind, size, from, Some(id)).or_error()
     }
 }
 
@@ -603,18 +603,16 @@ impl gix::objs::Find for CasitaGixOdb {
         &self,
         id: &gix::oid,
         buffer: &'a mut Vec<u8>,
-    ) -> std::result::Result<Option<gix::objs::Data<'a>>, gix::objs::find::Error> {
-        self.find_into(id, buffer).map_err(Into::into)
+    ) -> gix::Result<Option<gix::objs::Data<'a>>> {
+        self.find_into(id, buffer).or_error()
     }
 }
 
 impl gix::objs::FindHeader for CasitaGixOdb {
-    fn try_header(
-        &self,
-        id: &gix::oid,
-    ) -> std::result::Result<Option<gix::objs::Header>, gix::objs::find::Error> {
+    fn try_header(&self, id: &gix::oid) -> gix::Result<Option<gix::objs::Header>> {
         Ok(self
-            .header(id)?
+            .header(id)
+            .or_error()?
             .map(|(kind, size)| gix::objs::Header { kind, size }))
     }
 }
@@ -626,12 +624,10 @@ impl gix::objs::Exists for CasitaGixOdb {
 }
 
 impl gix::odb::Header for CasitaGixOdb {
-    fn try_header(
-        &self,
-        id: &gix::oid,
-    ) -> std::result::Result<Option<gix::odb::find::Header>, gix::objs::find::Error> {
+    fn try_header(&self, id: &gix::oid) -> gix::Result<Option<gix::odb::find::Header>> {
         Ok(self
-            .header(id)?
+            .header(id)
+            .or_error()?
             .map(|(kind, size)| gix::odb::find::Header::Loose { kind, size }))
     }
 }

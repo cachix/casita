@@ -1689,11 +1689,18 @@ fn parse_pkt_lines(input: &[u8]) -> Result<Vec<Vec<u8>>, GitFetchError> {
     let mut cursor = 0usize;
     let mut lines = Vec::new();
     while cursor < input.len() {
-        let decoded = pkt_decode::streaming(&input[cursor..]).map_err(|error| match error {
-            pkt_decode::Error::DataLengthLimitExceeded { .. } => {
+        let remaining = &input[cursor..];
+        let decoded = pkt_decode::streaming(remaining).map_err(|error| {
+            // gix reports both malformed and oversized packets as validation errors.
+            if let Some(prefix) = remaining.get(..4)
+                && let Ok(pkt_decode::PacketLineOrWantedSize::Wanted(size)) =
+                    pkt_decode::hex_prefix(prefix)
+                && usize::from(size) + prefix.len() > MAX_PKT_LINE
+            {
                 GitFetchError::Limit(format!("pkt-line exceeds the Git protocol limit: {error}"))
+            } else {
+                GitFetchError::Protocol(format!("invalid pkt-line: {error}"))
             }
-            _ => GitFetchError::Protocol(format!("invalid pkt-line: {error}")),
         })?;
         let pkt_decode::Stream::Complete {
             line,
@@ -2236,7 +2243,7 @@ mod tests {
         let base_oid = [7u8; 20];
         let encoded =
             encode_pack_object(full_header, &target, Some((&base_oid, &base)), 6).unwrap();
-        let entry = gix_pack::data::Entry::from_bytes(&encoded, 0, base_oid.len()).unwrap();
+        let entry = gix_pack::data::Entry::from_bytes(&encoded, 0, gix_hash::Kind::Sha1).unwrap();
         assert!(matches!(
             entry.header,
             gix_pack::data::entry::Header::RefDelta { base_id }
@@ -2354,6 +2361,18 @@ mod tests {
         put_pkt_line(&mut expected, b"NAK\n").unwrap();
         assert_eq!(response, expected);
         assert!(!response.windows(4).any(|window| window == b"PACK"));
+    }
+
+    #[test]
+    fn packet_parser_distinguishes_oversized_and_truncated_packets() {
+        assert!(matches!(
+            parse_pkt_lines(b"fff1"),
+            Err(GitFetchError::Limit(_))
+        ));
+        assert!(matches!(
+            parse_pkt_lines(b"fff0"),
+            Err(GitFetchError::Protocol(_))
+        ));
     }
 
     #[test]

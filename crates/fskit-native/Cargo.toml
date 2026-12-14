@@ -13,7 +13,7 @@ setup = ["dep:tempfile", "dep:serde_json"]
 
 [target.'cfg(unix)'.dependencies]
 tempfile = { version = "3", optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 libc = "0.2"
 tracing = "0.1"
 

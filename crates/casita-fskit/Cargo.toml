@@ -24,11 +24,11 @@ required-features = ["repository"]
 fskit-native = { path = "../fskit-native", features = ["setup"] }
 casita = { path = "../casita", default-features = false, features = ["native"], optional = true }
 casita-fs = { path = "../casita-fs", default-features = false, features = ["darwin-fskit"], optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "io-util"], optional = true }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "io-util"], optional = true }
 anyhow = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 
 # Development and benchmark bundle setup.
 [[bin]]

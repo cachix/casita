@@ -4,6 +4,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use casita::experimental::{CasitaGixOdb, CasitaGixOdbOptions, GitObjectFormat, Repository};
+use gix::error::ResultExt as _;
 use gix::objs::{Find, FindHeader, Write};
 use serde_json::{Value, json};
 
@@ -18,7 +19,7 @@ impl Write for MemoryOdb {
         kind: gix::objs::Kind,
         from: &[u8],
         id: gix::ObjectId,
-    ) -> Result<gix::ObjectId, gix::objs::write::Error> {
+    ) -> gix::Result<gix::ObjectId> {
         let actual = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, from)?;
         assert_eq!(actual, id);
         self.0.borrow_mut().insert(id, (kind, from.to_vec()));
@@ -30,9 +31,9 @@ impl Write for MemoryOdb {
         kind: gix::objs::Kind,
         _size: u64,
         from: &mut dyn std::io::Read,
-    ) -> Result<gix::ObjectId, gix::objs::write::Error> {
+    ) -> gix::Result<gix::ObjectId> {
         let mut body = Vec::new();
-        from.read_to_end(&mut body)?;
+        from.read_to_end(&mut body).or_error()?;
         let id = gix::objs::compute_hash(gix::hash::Kind::Sha1, kind, &body)?;
         self.0.borrow_mut().insert(id, (kind, body));
         Ok(id)
@@ -44,9 +45,9 @@ impl Write for MemoryOdb {
         _size: u64,
         from: &mut dyn std::io::Read,
         id: gix::ObjectId,
-    ) -> Result<gix::ObjectId, gix::objs::write::Error> {
+    ) -> gix::Result<gix::ObjectId> {
         let mut body = Vec::new();
-        from.read_to_end(&mut body)?;
+        from.read_to_end(&mut body).or_error()?;
         self.write_buf_with_known_id(kind, &body, id)
     }
 }
@@ -56,7 +57,7 @@ impl Find for MemoryOdb {
         &self,
         id: &gix::oid,
         buffer: &'a mut Vec<u8>,
-    ) -> Result<Option<gix::objs::Data<'a>>, gix::objs::find::Error> {
+    ) -> gix::Result<Option<gix::objs::Data<'a>>> {
         let objects = self.0.borrow();
         let Some((kind, body)) = objects.get(id) else {
             return Ok(None);
@@ -72,10 +73,7 @@ impl Find for MemoryOdb {
 }
 
 impl FindHeader for MemoryOdb {
-    fn try_header(
-        &self,
-        id: &gix::oid,
-    ) -> Result<Option<gix::objs::Header>, gix::objs::find::Error> {
+    fn try_header(&self, id: &gix::oid) -> gix::Result<Option<gix::objs::Header>> {
         Ok(self
             .0
             .borrow()
