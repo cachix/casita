@@ -121,6 +121,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Changed
 
+- Tar import accepts a `./` root directory and normalizes `.` components in
+  member paths and hard link targets before detecting duplicates and conflicts.
+
 - Tar and OCI filesystem imports use `tar-codec` instead of `astral-tokio-tar`.
   The decoder requires UTF-8 paths and link targets and rejects legacy v7,
   mixed POSIX/GNU framing, sparse files, and unknown PAX vendor extensions.
