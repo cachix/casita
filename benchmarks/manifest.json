@@ -1367,6 +1367,8 @@
         "--bench",
         "tar_import",
         "--bench",
+        "tar_scaling",
+        "--bench",
         "filesystem_import",
         "--bench",
         "dedup",
@@ -2557,6 +2559,16 @@
             "whole-blob digest",
             "exact reference FastCDC chunk identities and sizes",
             "full readback for every file"
+          ]
+        },
+        "tar-import-scaling": {
+          "runner": "cargo bench --features experimental --bench tar_scaling",
+          "shapes": ["flat", "forward-chain"],
+          "entries": [256, 1024, 4096],
+          "correctness": [
+            "independently constructed canonical and published root",
+            "file, hardlink, entry and byte counts",
+            "payload readback"
           ]
         },
         "tar-import-pipeline": {
