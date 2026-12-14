@@ -390,7 +390,10 @@ impl Tree {
         }
         drop(archive);
         tokio::io::copy(&mut reader, &mut tokio::io::sink()).await?;
-        let actual = format!("sha256:{:x}", reader.hash.finalize());
+        let actual = format!(
+            "sha256:{}",
+            data_encoding::HEXLOWER.encode(&reader.hash.finalize())
+        );
         if actual != diff_id {
             return Err(invalid(format!(
                 "uncompressed layer digest mismatch: expected {diff_id}, got {actual}"

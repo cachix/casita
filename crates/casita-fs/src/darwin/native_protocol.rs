@@ -35,7 +35,8 @@ pub fn session(repository: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn descriptor(session: &Path, name: &[u8]) -> PathBuf {
-    session.join(format!("root-{:x}", Sha256::digest(name)))
+    let hash = data_encoding::HEXLOWER.encode(&Sha256::digest(name));
+    session.join(format!("root-{hash}"))
 }
 
 pub fn encode(name: &[u8], node: casita::Node) -> io::Result<Vec<u8>> {

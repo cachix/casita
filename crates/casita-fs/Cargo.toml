@@ -12,17 +12,18 @@ publish = false
 [features]
 default = ["linux-fuse", "darwin-fskit"]
 linux-fuse = ["dep:fuse-backend-rs", "dep:rustix"]
-darwin-fskit = ["dep:tempfile", "dep:sha2", "dep:serde_json", "dep:fskit-native"]
+darwin-fskit = ["dep:tempfile", "dep:sha2", "dep:data-encoding", "dep:serde_json", "dep:fskit-native"]
 
 [dependencies]
 bytes = "1"
 casita = { path = "../casita", default-features = false, features = ["native"] }
 tempfile = { version = "3", optional = true }
-sha2 = { version = "0.10", optional = true }
-serde_json = { version = "1", optional = true }
+sha2 = { version = "0.11", optional = true }
+data-encoding = { version = "2", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 anyhow = "1"
 async-trait = "0.1"
-tokio = { version = "1", default-features = false, features = ["io-util", "rt"] }
+tokio = { version = "1.53.3", default-features = false, features = ["io-util", "rt"] }
 tracing = "0.1"
 
 [target.'cfg(unix)'.dependencies]
@@ -31,13 +32,13 @@ fskit-native = { path = "../fskit-native", features = ["setup"], optional = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuse-backend-rs = { version = "0.14", optional = true }
-rustix = { version = "1", default-features = false, features = ["process"], optional = true }
+rustix = { version = "1.1.6", default-features = false, features = ["process"], optional = true }
 
 [dev-dependencies]
 casita = { path = "../casita", default-features = false, features = ["native", "experimental"] }
 bytes = "1"
 tempfile = "3"
-tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.53.3", default-features = false, features = ["macros", "rt-multi-thread"] }
 
 [[example]]
 name = "bench"
