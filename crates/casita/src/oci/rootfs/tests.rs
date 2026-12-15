@@ -38,7 +38,7 @@ async fn tar(items: &[Item<'_>]) -> Vec<u8> {
 }
 
 fn diff_id(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    super::super::sha256_hex(bytes)
 }
 
 fn file(tree: &Tree, name: &str, expected: &[u8]) {

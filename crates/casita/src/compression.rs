@@ -35,9 +35,8 @@ pub(crate) fn compress(bytes: &[u8], level: i32) -> io::Result<Vec<u8>> {
 }
 
 pub(crate) fn decompress(bytes: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-    // The convenience bulk API reserves its entire capacity argument unless
-    // zstd's experimental feature is enabled. A corruption limit of 256 MiB
-    // must not become a 256 MiB allocation for every small state record.
+    // Bulk decoding can reserve the full limit when a frame omits its size.
+    // Use it only for a single sized frame and stream the rest below.
     let frame_size = zstd::zstd_safe::get_frame_content_size(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid zstd frame header"))?;
     if let Some(size) = frame_size {
@@ -86,6 +85,15 @@ pub(crate) fn decompress(bytes: &[u8], limit: usize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_zstd_1_5_7_storage_frame() {
+        // Generated with zstd 1.5.7 using -3 --no-check --stream-size=896.
+        let frame = b"\x28\xb5\x2f\xfd\x60\x80\x02\x75\x00\x00\x38casita \x01\x00\x76\x55\x15\x23";
+        let body = b"casita ".repeat(128);
+        assert_eq!(decompress(frame, body.len()).unwrap(), body);
+        assert!(decompress(frame, body.len() - 1).is_err());
+    }
 
     #[test]
     fn compressed_frames_do_not_retain_plaintext_sized_allocations() {
