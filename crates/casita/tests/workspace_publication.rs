@@ -71,6 +71,45 @@ fn interrupted_init_does_not_change_the_imported_tree_before_or_after_retry() {
 }
 
 #[test]
+fn import_omits_a_marker_symlink_only_when_it_identifies_a_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("work");
+    fs::create_dir(&root).unwrap();
+    let clean = import(&root);
+    std::os::unix::fs::symlink("../marker", root.join(".casita")).unwrap();
+
+    let key = import(&root);
+    casita(&root, &["checkout", &key, "../restored"]);
+    assert_eq!(
+        fs::read_link(temp.path().join("restored/.casita")).unwrap(),
+        Path::new("../marker")
+    );
+
+    fs::write(
+        temp.path().join("marker"),
+        format!("casita-workspace-v1\nworkspace = \"{ID}\"\n"),
+    )
+    .unwrap();
+    assert_eq!(import(&root), clean);
+}
+
+#[test]
+fn interrupted_init_inside_an_enclosing_workspace_keeps_the_same_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let outer = temp.path().join("outer");
+    let child = outer.join("child");
+    fs::create_dir_all(&child).unwrap();
+    casita(&outer, &["init"]);
+    fs::write(child.join("file"), "user file").unwrap();
+    let clean = import(&child);
+
+    fs::write(child.join(STAGED), "casita-workspace-v1").unwrap();
+    assert_eq!(import(&child), clean);
+    casita(&child, &["init"]);
+    assert_eq!(import(&child), clean);
+}
+
+#[test]
 fn import_while_a_competing_marker_is_staged_matches_import_after_cleanup() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("work");

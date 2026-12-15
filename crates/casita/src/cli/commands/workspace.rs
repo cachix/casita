@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use casita::experimental::RootName;
+use casita::import::FilesystemImport;
 
 use super::{Error, run::RunConfig};
 
@@ -14,7 +15,7 @@ type MarkerDir = PathBuf;
 
 #[cfg(unix)]
 const STAGING_PREFIX: &str = ".casita-tmp-";
-pub(super) const MARKER: &str = ".casita";
+const MARKER: &str = ".casita";
 const HEADER: &str = "casita-workspace-v1";
 
 /// A project-local identity whose objects and roots live in the global store.
@@ -189,9 +190,34 @@ fn is_staging_file(name: &std::ffi::OsStr, regular: bool) -> bool {
             })
 }
 
-#[cfg(unix)]
-pub(super) fn is_control_entry(name: &std::ffi::OsStr, regular: bool) -> bool {
-    name == MARKER || is_staging_file(name, regular)
+/// Only a discovered workspace owns its marker, which may itself be a symlink.
+pub(super) fn exclude_control_files(
+    input: FilesystemImport,
+    workspace: Option<&Workspace>,
+    path: &Path,
+) -> FilesystemImport {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return input;
+    };
+    if workspace.is_some_and(|workspace| path == workspace.root()) {
+        #[cfg(unix)]
+        return input.exclude_root_entries(|name, regular| {
+            name == MARKER || is_staging_file(name, regular)
+        });
+        #[cfg(not(unix))]
+        return input.exclude(MARKER);
+    }
+
+    // A first init in the current directory can overlap the walk or leave a
+    // staging file behind, even when discovery found an enclosing workspace.
+    // It only creates regular files, so preserve dangling .casita symlinks.
+    #[cfg(unix)]
+    if std::env::current_dir().is_ok_and(|cwd| path == cwd) {
+        return input.exclude_root_entries(|name, regular| {
+            (regular && name == MARKER) || is_staging_file(name, regular)
+        });
+    }
+    input
 }
 
 #[cfg(unix)]

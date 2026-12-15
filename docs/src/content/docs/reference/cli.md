@@ -93,8 +93,10 @@ directory omits its `.casita` marker.
 On Unix, `init` reserves regular files named `.casita-tmp-<uuid>` with a
 lowercase version 4 UUID for staging. A workspace import skips these files at
 the top level, including any left behind by an interrupted `init`. This also
-applies to `casita import .` before the first marker is published. Nested files,
-directories, symlinks and explicit `--repository` imports keep their usual meaning.
+applies to `casita import .` before the first marker is published, even inside
+an enclosing workspace. A dangling `.casita` symlink remains part of the tree.
+Nested files, directories, symlinks and explicit `--repository` imports keep
+their usual meaning.
 
 `--retention` publishes the root and policy together for filesystem and tar
 imports. Roots are permanent by default; omitting the flag keeps an existing

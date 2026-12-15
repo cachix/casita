@@ -1,6 +1,6 @@
 //! CLI repository setup, workspace scoping, and command dispatch.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use casita::experimental::MetadataStore as _;
 use casita::experimental::{BlobId, DirectoryId, ObjectKey, RootChange, RootName};
@@ -84,22 +84,6 @@ fn automatic_root(
     source: &str,
 ) -> Result<RootName, Error> {
     scoped_root(workspace, nested_name(prefix, source))
-}
-
-/// A workspace marker is control data only at its own workspace root.
-/// On Unix the current directory may also contain an interrupted first
-/// initialization, before a marker is available for discovery.
-fn imports_workspace_root(workspace: Option<&Workspace>, path: &Path) -> bool {
-    let Ok(path) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    match workspace {
-        Some(workspace) => path == workspace.root(),
-        #[cfg(unix)]
-        None => std::env::current_dir().is_ok_and(|cwd| path == cwd),
-        #[cfg(not(unix))]
-        None => false,
-    }
 }
 
 /// Dispatch one CLI invocation from a stack-bounded handle.
@@ -402,22 +386,13 @@ async fn run_inner(cli: Cli) -> Result<(), Error> {
                 Some(name) => scoped_root(workspace.as_ref(), name)?,
                 None => automatic_root(workspace.as_ref(), "auto", &canonical_source(&args.path))?,
             };
-            let excludes_marker =
-                uses_default_repository && imports_workspace_root(workspace.as_ref(), &args.path);
             let mut input =
                 casita::import::FilesystemImport::new(&args.path, name.clone()).reread(args.rehash);
             if let Some(concurrency) = args.file_concurrency {
                 input = input.with_file_concurrency(concurrency);
             }
-            if excludes_marker {
-                #[cfg(unix)]
-                {
-                    input = input.exclude_root_entries(workspace::is_control_entry);
-                }
-                #[cfg(not(unix))]
-                {
-                    input = input.exclude(workspace::MARKER);
-                }
+            if uses_default_repository {
+                input = workspace::exclude_control_files(input, workspace.as_ref(), &args.path);
             }
             if let Some(retention) = args.retention {
                 input = input.with_retention(retention.into());
