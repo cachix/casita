@@ -155,6 +155,8 @@ mod conformance;
 mod coordination;
 mod digest;
 mod directory;
+#[cfg(all(unix, feature = "native"))]
+mod directory_sync;
 #[cfg(feature = "native")]
 mod durable_rename;
 mod encode;

@@ -276,6 +276,14 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   concurrent publication, retries, and cancellation. Readers capture a coherent
   catalog view and retry deferred-run loading when synchronization replaces it.
 
+- On Unix, `casita init` now publishes a fully synced `.casita` marker and
+  syncs the workspace directory on creation and reuse. If the directory
+  sync fails, retrying `init` preserves the workspace UUID. Workspace imports
+  skip marker staging files left by concurrent or interrupted initialization.
+- On Unix, `casita archive create` and the Casitar Rust API sync the destination
+  directory after publishing an archive. If the directory sync fails, export
+  reports an error and leaves the complete archive in place.
+
 - Combined and repairing blob stores support object-scoped reads and Bao
   proofs. Repair uploads use the reader's pin during concurrent collection.
 

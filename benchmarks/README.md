@@ -2830,8 +2830,12 @@ checks exact reuse counters, archive identity, root preservation, full checkout
 contents and executable bits, and fsck. Corrupted incoming bytes must fail even
 when the destination already has their payload.
 
-All four runners participate in `benchmark all`:
+The following runners participate in `benchmark all`.
 
+- `file-publication` times a small archive with and without `--force`, then
+  workspace creation and reuse against a warmed, isolated global repository.
+  It checks verified archive bytes, temporary cleanup and the workspace UUID.
+  With `--baseline-bin` it alternates binary order each round.
 - `casitar-scaling`: payload sizes around 64 KiB and object-count scaling.
 - `casitar-import-profile`: opt-in import phase timings.
 - `casitar-pin-profile`: pin-journal counts with a bounded append budget.
@@ -2842,6 +2846,9 @@ including the directory, on opposite sides of the 256-record publication batch.
 The standard import matrix also includes 4,096 files.
 
 ```sh
+benchmark run file-publication --repetitions 20 \
+  --casita-bin target/release/casita --baseline-bin /path/to/main/casita \
+  --output publication.json
 benchmark run casitar-pin-profile --profile smoke --repetitions 1 \
   --casita-bin /absolute/candidate --baseline-bin /absolute/baseline \
   --output /absolute/boundary.json
