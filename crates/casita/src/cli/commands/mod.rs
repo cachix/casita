@@ -86,14 +86,20 @@ fn automatic_root(
     scoped_root(workspace, nested_name(prefix, source))
 }
 
-/// A workspace marker is local control data, never project content.  Only an
-/// import rooted at the workspace itself can contain it; importing a child or
-/// a parent keeps its ordinary filesystem meaning.
+/// A workspace marker is control data only at its own workspace root.
+/// On Unix the current directory may also contain an interrupted first
+/// initialization, before a marker is available for discovery.
 fn imports_workspace_root(workspace: Option<&Workspace>, path: &Path) -> bool {
-    let Some(workspace) = workspace else {
+    let Ok(path) = std::fs::canonicalize(path) else {
         return false;
     };
-    std::fs::canonicalize(path).is_ok_and(|path| path == workspace.root())
+    match workspace {
+        Some(workspace) => path == workspace.root(),
+        #[cfg(unix)]
+        None => std::env::current_dir().is_ok_and(|cwd| path == cwd),
+        #[cfg(not(unix))]
+        None => false,
+    }
 }
 
 /// Dispatch one CLI invocation from a stack-bounded handle.
@@ -286,11 +292,13 @@ async fn run_inner(cli: Cli) -> Result<(), Error> {
         Command::Init => {
             let revision = repository.metadata().snapshot().await?.revision();
             if uses_default_repository {
-                let workspace = Workspace::create_at(std::env::current_dir()?)?;
+                let workspace = Workspace::create_at(".")?;
+                // The working directory can move while the marker is synced.
+                let current = std::env::current_dir()?;
                 println!(
                     "initialized workspace {} at {} (global repository {})",
                     workspace.id(),
-                    workspace.root().display(),
+                    current.display(),
                     repository_dir.display()
                 );
             } else {
@@ -394,14 +402,22 @@ async fn run_inner(cli: Cli) -> Result<(), Error> {
                 Some(name) => scoped_root(workspace.as_ref(), name)?,
                 None => automatic_root(workspace.as_ref(), "auto", &canonical_source(&args.path))?,
             };
-            let excludes_marker = imports_workspace_root(workspace.as_ref(), &args.path);
+            let excludes_marker =
+                uses_default_repository && imports_workspace_root(workspace.as_ref(), &args.path);
             let mut input =
                 casita::import::FilesystemImport::new(&args.path, name.clone()).reread(args.rehash);
             if let Some(concurrency) = args.file_concurrency {
                 input = input.with_file_concurrency(concurrency);
             }
             if excludes_marker {
-                input = input.exclude(workspace::MARKER);
+                #[cfg(unix)]
+                {
+                    input = input.exclude_root_entries(workspace::is_control_entry);
+                }
+                #[cfg(not(unix))]
+                {
+                    input = input.exclude(workspace::MARKER);
+                }
             }
             if let Some(retention) = args.retention {
                 input = input.with_retention(retention.into());

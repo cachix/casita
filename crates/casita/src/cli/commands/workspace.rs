@@ -7,6 +7,13 @@ use casita::experimental::RootName;
 
 use super::{Error, run::RunConfig};
 
+#[cfg(unix)]
+use crate::directory_sync::DirectorySync as MarkerDir;
+#[cfg(not(unix))]
+type MarkerDir = PathBuf;
+
+#[cfg(unix)]
+const STAGING_PREFIX: &str = ".casita-tmp-";
 pub(super) const MARKER: &str = ".casita";
 const HEADER: &str = "casita-workspace-v1";
 
@@ -28,8 +35,12 @@ struct MarkerConfig {
 
 impl Workspace {
     fn read(root: PathBuf) -> Result<Self, Error> {
+        let contents = std::fs::read_to_string(root.join(MARKER))?;
+        Self::parse(root, &contents)
+    }
+
+    fn parse(root: PathBuf, contents: &str) -> Result<Self, Error> {
         let marker = root.join(MARKER);
-        let contents = std::fs::read_to_string(&marker)?;
         let Some((header, body)) = contents.split_once('\n') else {
             return Err(invalid_marker(&marker, "unknown format"));
         };
@@ -90,10 +101,16 @@ impl Workspace {
 
     /// Make a workspace marker in `root`, or return the existing marker there.
     pub(super) fn create_at(root: impl AsRef<Path>) -> Result<Self, Error> {
-        let root = std::fs::canonicalize(root)?;
         #[cfg(unix)]
-        let directory = crate::directory_sync::DirectorySync::open(&root)?;
-        let workspace = Self::open_or_create(root)?;
+        let directory = MarkerDir::open(root.as_ref())?;
+        let root = std::fs::canonicalize(root)?;
+        #[cfg(not(unix))]
+        let directory = root.clone();
+        Self::create_in(directory, root)
+    }
+
+    fn create_in(directory: MarkerDir, root: PathBuf) -> Result<Self, Error> {
+        let workspace = Self::open_or_create(&directory, root)?;
 
         // Another process may already be using this UUID. Never unlink the
         // published marker. Sync on reuse too, so a retry can finish the job.
@@ -107,10 +124,11 @@ impl Workspace {
         Ok(workspace)
     }
 
-    fn open_or_create(root: PathBuf) -> Result<Self, Error> {
-        let marker = root.join(MARKER);
-        if marker.exists() {
-            return Self::read(root);
+    fn open_or_create(directory: &MarkerDir, root: PathBuf) -> Result<Self, Error> {
+        match read_marker(directory) {
+            Ok(contents) => return Self::parse(root, &contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
         let mut bytes = [0_u8; 16];
@@ -130,41 +148,117 @@ impl Workspace {
         );
         let contents = format!("{HEADER}\nworkspace = \"{id}\"\n");
 
-        match publish_marker(&marker, contents.as_bytes()) {
+        match publish_marker(directory, &id, contents.as_bytes()) {
             Ok(()) => Ok(Self {
                 root,
                 id,
                 run: RunConfig::default(),
             }),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Self::read(root),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Self::parse(root, &read_marker(directory)?)
+            }
             Err(error) => Err(error.into()),
         }
     }
 }
 
 #[cfg(unix)]
-fn publish_marker(marker: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+fn read_marker(directory: &MarkerDir) -> std::io::Result<String> {
+    use rustix::fs::{Mode, OFlags, openat};
 
-    // Readers must only see a complete, synced marker. Keep the original
-    // create_new mode (subject to umask) and let competing creators race
-    // only at the final no-clobber publication.
-    let mut staged = tempfile::Builder::new()
-        .prefix(".casita-tmp-")
-        .permissions(std::fs::Permissions::from_mode(0o666))
-        .tempfile_in(marker.parent().expect("workspace marker has a parent"))?;
-    staged.write_all(contents)?;
-    staged.as_file().sync_all()?;
-    staged.persist_noclobber(marker).map_err(|e| e.error)?;
-    Ok(())
+    let fd = openat(
+        directory,
+        MARKER,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    std::io::read_to_string(std::fs::File::from(fd))
+}
+
+#[cfg(unix)]
+fn is_staging_file(name: &std::ffi::OsStr, regular: bool) -> bool {
+    regular
+        && name
+            .to_str()
+            .and_then(|name| name.strip_prefix(STAGING_PREFIX))
+            .is_some_and(|id| {
+                is_uuid(id)
+                    && id.as_bytes()[14] == b'4'
+                    && matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
+                    && !id.bytes().any(|b| b.is_ascii_uppercase())
+            })
+}
+
+#[cfg(unix)]
+pub(super) fn is_control_entry(name: &std::ffi::OsStr, regular: bool) -> bool {
+    name == MARKER || is_staging_file(name, regular)
+}
+
+#[cfg(unix)]
+fn publish_marker(directory: &MarkerDir, id: &str, contents: &[u8]) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+
+    // Every operation uses the same open directory, even if its path moves.
+    // The UUID makes the temporary name unique to this attempt.
+    let staged = format!("{STAGING_PREFIX}{id}");
+    let fd = openat(
+        directory,
+        staged.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o666),
+    )?;
+    let mut file = std::fs::File::from(fd);
+    let result = (|| {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        // Never replace a concurrent winner. A successful rename consumes
+        // the staging name. Other Unix filesystems can publish by hard link.
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple",
+            target_os = "redox"
+        ))]
+        match rustix::fs::renameat_with(
+            directory,
+            staged.as_str(),
+            directory,
+            MARKER,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => return Ok(true),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP,
+            ) => {}
+            Err(error) => return Err(std::io::Error::from(error)),
+        }
+        rustix::fs::linkat(
+            directory,
+            staged.as_str(),
+            directory,
+            MARKER,
+            AtFlags::empty(),
+        )?;
+        Ok(false)
+    })();
+    if !matches!(result, Ok(true)) {
+        let _ = unlinkat(directory, staged.as_str(), AtFlags::empty());
+    }
+    result.map(|_| ())
 }
 
 #[cfg(not(unix))]
-fn publish_marker(marker: &Path, contents: &[u8]) -> std::io::Result<()> {
+fn read_marker(directory: &MarkerDir) -> std::io::Result<String> {
+    std::fs::read_to_string(directory.join(MARKER))
+}
+
+#[cfg(not(unix))]
+fn publish_marker(directory: &MarkerDir, _id: &str, contents: &[u8]) -> std::io::Result<()> {
+    let marker = directory.join(MARKER);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(marker)?;
+        .open(&marker)?;
     if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
         let _ = std::fs::remove_file(marker);
         return Err(error);
@@ -244,11 +338,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn init_follows_the_open_directory_when_its_path_is_replaced() {
+        let temporary = tempfile::tempdir().unwrap();
+        let original = temporary.path().join("work");
+        let moved = temporary.path().join("moved");
+        std::fs::create_dir(&original).unwrap();
+        let directory = MarkerDir::open(&original).unwrap();
+        let reuse = MarkerDir::open(&original).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::create_dir(&original).unwrap();
+
+        // The old path is deliberately stale. Neither publication nor reuse
+        // should resolve it again after opening the directory.
+        let created = Workspace::create_in(directory, original.clone()).unwrap();
+        assert_eq!(Workspace::read(moved).unwrap().id(), created.id());
+        assert_eq!(
+            Workspace::create_in(reuse, original.clone()).unwrap(),
+            created
+        );
+        assert!(std::fs::read_dir(original).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn losing_publisher_discards_its_staged_marker_without_replacing_the_winner() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path();
         let winner = Workspace::create_at(root).unwrap();
-        let error = publish_marker(&root.join(MARKER), b"losing marker").unwrap_err();
+        let directory = MarkerDir::open(root).unwrap();
+        let error = publish_marker(&directory, winner.id(), b"losing marker").unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(Workspace::read(winner.root.clone()).unwrap(), winner);
         assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);

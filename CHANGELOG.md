@@ -274,7 +274,8 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 - On Unix, `casita init` now publishes a fully synced `.casita` marker and
   syncs the workspace directory on creation and reuse. If the directory
-  sync fails, retrying `init` preserves the workspace UUID.
+  sync fails, retrying `init` preserves the workspace UUID. Workspace imports
+  skip marker staging files left by concurrent or interrupted initialization.
 - On Unix, `casita archive create` and the Casitar Rust API sync the destination
   directory after publishing an archive. If the directory sync fails, export
   reports an error and leaves the complete archive in place.

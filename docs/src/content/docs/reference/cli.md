@@ -67,7 +67,9 @@ workspace marker after opening the global profile. With `--repository`, creates
 or opens that local profile and prints its path and current repository revision.
 
 On Unix, Casita syncs a new marker before publishing it, then syncs the
-workspace directory. It also syncs the directory when reusing a marker.
+workspace directory. It uses the same open directory for marker creation,
+publication and sync, even if the directory moves. It also syncs the directory
+when reusing a marker.
 If the directory sync fails, Casita reports an error and leaves the marker
 in place. Run `casita init` again to retry the sync with the same workspace UUID.
 
@@ -87,6 +89,13 @@ For a filesystem import, `--root` names the tree. When omitted, Casita derives
 a name below `auto/` from the canonical source path. In a workspace, both
 explicit and automatic names are scoped by its UUID. Importing the workspace
 directory omits its `.casita` marker.
+
+On Unix, `init` reserves regular files named `.casita-tmp-<uuid>` with a
+lowercase version 4 UUID for staging. A workspace import skips these files at
+the top level, including any left behind by an interrupted `init`. This also
+applies to `casita import .` before the first marker is published. Nested files,
+directories, symlinks and explicit `--repository` imports keep their usual meaning.
+
 `--retention` publishes the root and policy together for filesystem and tar
 imports. Roots are permanent by default; omitting the flag keeps an existing
 root's policy. Git, Casitar, and OCI imports do not accept this flag.

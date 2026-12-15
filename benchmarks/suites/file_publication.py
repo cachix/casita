@@ -61,7 +61,9 @@ def measure(fixture, directory, variant, repetition):
                 identity = contents
             if contents != identity or value not in (directory / "stdout").read_text():
                 raise common.BenchmarkError("workspace identity changed")
-            gate = "valid marker and matching workspace UUID"
+            if list(directory.glob(".casita-tmp-*")):
+                raise common.BenchmarkError("workspace initialization left a staged marker")
+            gate = "valid marker, matching workspace UUID and temporary cleanup"
         yield {"operation": operation, "variant": variant, "repetition": repetition,
                "status": "ok", "correctness": gate, **result}
 

@@ -11,10 +11,23 @@ pub(crate) struct DirectorySync {
     path: std::path::PathBuf,
 }
 
+impl std::os::fd::AsFd for DirectorySync {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.handle.as_fd()
+    }
+}
+
 impl DirectorySync {
     pub(crate) fn open(directory: &Path) -> io::Result<Self> {
         Ok(Self {
-            handle: std::fs::File::open(directory)?,
+            handle: rustix::fs::open(
+                directory,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )?
+            .into(),
             #[cfg(test)]
             path: directory.to_owned(),
         })

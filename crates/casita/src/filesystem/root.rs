@@ -34,6 +34,14 @@ use futures::stream::BoxStream;
 
 use crate::error::Error;
 
+/// Exclude entries during the walk, before they can be opened or cached.
+#[derive(Clone, Debug)]
+pub(crate) enum Exclusion {
+    Exact(PathBuf),
+    #[cfg(all(feature = "cli", unix))]
+    RootEntry(fn(&OsStr, bool) -> bool),
+}
+
 /// An open directory handle that contains every operation beneath it.
 #[derive(Clone, Debug)]
 pub(crate) struct FsRoot {
@@ -254,7 +262,7 @@ impl FsRoot {
     /// Walk separate handles with shared pages. Indices only route entries;
     /// no synthetic filesystem parent or symlink resolution is involved.
     pub(crate) fn walk_forest_pages(
-        roots: &[(Self, Option<PathBuf>)],
+        roots: &[(Self, Option<Exclusion>)],
         max_entries: usize,
         page_entries: usize,
     ) -> BoxStream<'static, Result<Vec<(usize, RootedEntry)>, Error>> {
@@ -276,7 +284,7 @@ impl FsRoot {
                         while page.len() < page_entries {
                             if active.is_none() {
                                 let Some((index, (root, excluded))) = remaining.next() else { break };
-                                active = Some((index, BlockingWalk::new(&root, max_entries - emitted, excluded.as_deref())?));
+                                active = Some((index, BlockingWalk::new(&root, max_entries - emitted, excluded)?));
                             }
                             let (index, walk) = active.as_mut().unwrap();
                             let entries = walk.next_page(page_entries - page.len())?;
@@ -308,7 +316,7 @@ impl FsRoot {
     pub(crate) fn walk_post_order_pages_excluding(
         &self,
         max_entries: usize,
-        excluded: Option<PathBuf>,
+        excluded: Option<Exclusion>,
         page_entries: usize,
     ) -> BoxStream<'static, Result<Vec<RootedEntry>, Error>> {
         let dir = self.dir.clone();
@@ -317,7 +325,7 @@ impl FsRoot {
                 Err(Error::from("filesystem walk page size must be nonzero"))?;
             }
             let mut walk = tokio::task::spawn_blocking(move || {
-                BlockingWalk::new(&dir, max_entries, excluded.as_deref())
+                BlockingWalk::new(&dir, max_entries, excluded)
             })
             .await??;
             loop {
@@ -483,7 +491,7 @@ struct BlockingWalk {
     stack: Vec<WalkFrame>,
     max_entries: usize,
     emitted: usize,
-    excluded: Option<PathBuf>,
+    excluded: Option<Exclusion>,
 }
 
 impl BlockingWalk {
@@ -503,12 +511,12 @@ impl BlockingWalk {
         })
     }
 
-    fn new(root: &Dir, max_entries: usize, excluded: Option<&Path>) -> Result<Self, Error> {
+    fn new(root: &Dir, max_entries: usize, excluded: Option<Exclusion>) -> Result<Self, Error> {
         Ok(Self {
             stack: vec![Self::frame(PathBuf::new(), root.try_clone()?)?],
             max_entries,
             emitted: 0,
-            excluded: excluded.map(Path::to_path_buf),
+            excluded,
         })
     }
 
@@ -543,11 +551,7 @@ impl BlockingWalk {
             let name = top.children[top.next].clone();
             top.next += 1;
             let path = top.path.join(&name);
-            if self
-                .excluded
-                .as_deref()
-                .is_some_and(|excluded| excluded == path)
-            {
+            if matches!(&self.excluded, Some(Exclusion::Exact(exact)) if *exact == path) {
                 continue;
             }
             // `file_type` comes from the directory listing, so it never follows.
@@ -560,6 +564,13 @@ impl BlockingWalk {
                 Err(error) => return Err(error.into()),
             };
             let file_type = metadata.file_type();
+            #[cfg(all(feature = "cli", unix))]
+            if top.path.as_os_str().is_empty()
+                && let Some(Exclusion::RootEntry(skip)) = &self.excluded
+                && skip(&name, file_type.is_file())
+            {
+                continue;
+            }
 
             if file_type.is_symlink() {
                 // The stored text, not a resolved path: a link in an imported
@@ -591,7 +602,11 @@ fn walk_blocking(
     max_entries: usize,
     excluded: Option<&Path>,
 ) -> Result<Vec<RootedEntry>, Error> {
-    let mut walk = BlockingWalk::new(root, max_entries, excluded)?;
+    let mut walk = BlockingWalk::new(
+        root,
+        max_entries,
+        excluded.map(|p| Exclusion::Exact(p.to_owned())),
+    )?;
     let mut entries = Vec::new();
     loop {
         let page = walk.next_page(1_024)?;

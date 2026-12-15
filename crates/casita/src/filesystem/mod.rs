@@ -17,7 +17,7 @@ use futures::stream::{self, BoxStream, StreamExt, TryStreamExt};
 
 use crate::BlobId;
 use crate::error::Error;
-use crate::filesystem::root::{FileIdentity, FsRoot, RootedEntry};
+use crate::filesystem::root::{Exclusion, FileIdentity, FsRoot, RootedEntry};
 
 /// One post-order entry produced by a filesystem walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +105,11 @@ where
     F: Fn(PathBuf, Option<FileIdentity>) -> Fut + Send + Sync + 'a,
     Fut: Future<Output = Result<(u64, bool, BlobId), Error>> + Send,
 {
-    let pages = root.walk_post_order_pages_excluding(max_entries, excluded, WALK_PAGE_ENTRIES);
+    let pages = root.walk_post_order_pages_excluding(
+        max_entries,
+        excluded.map(Exclusion::Exact),
+        WALK_PAGE_ENTRIES,
+    );
     let pages = Box::pin(pages.map_ok(|page| page.into_iter().map(|entry| (0, entry)).collect()));
     Box::pin(
         ingest_pages(
@@ -120,7 +124,7 @@ where
 }
 
 pub(crate) fn walk_import_pages<'a, F, Fut, R, RFut>(
-    roots: &[(FsRoot, Option<PathBuf>)],
+    roots: &[(FsRoot, Option<Exclusion>)],
     recognize: R,
     ingest_file: F,
     max_entries: usize,
