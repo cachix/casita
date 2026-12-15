@@ -1,5 +1,30 @@
 # Benchmark suite
 
+## Retention sets
+
+Run `cargo bench --no-default-features --features native,experimental --bench retention_set`
+or append `-- --test` for correctness only. The cases also run in
+`benchmark all --suites core-primitives`.
+
+The memory and local cases replace one member of a flat selection of existing
+raw blobs. `manual` uses a sorted slice, `LinkedObject::encode`, `stage_object`
+and `publish_rooted`. `replace` uses `stage_linked` on an ordered set
+and the same `publish_rooted` call.
+`unchanged` republishes the current set with the same helper. At 32, 256,
+1024 and 4096 members, `grouped` prepublishes the stable members as one
+linked object. Each replacement then links to that group and the changing
+blob. This assumes one known changing slot. Each run starts
+with a warm repository. The timer includes session acquisition through root
+publication and excludes preparing the input, draining lease releases,
+correctness checks and collection.
+
+An independent root keeps all candidate blobs available. Rotate through 33
+choices and collect every 32 replacements so the next manifest has no cached
+closure. Each iteration checks that condition, the resulting root, canonical
+key, exact links and payload length. The 256-key traversal batch and the
+64 and 128 KiB payload boundaries are covered on both sides. A v1 manifest
+of these blob keys takes 33 + 70 × members bytes before compression.
+
 ## WAL3 commit preparation
 
 `benchmark run wal3-commit-preparation --iterations 100 --output /tmp/wal3-commit-preparation.json`

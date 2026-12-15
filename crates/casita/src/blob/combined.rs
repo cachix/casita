@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use super::{BlobReader, BlobStore, BlobStreamReader, BlobWriter, ChunkMeta};
 use crate::digest::BlobId;
 use crate::error::Error;
+use crate::metadata::DataPinLease;
 
 /// A [`BlobStore`] layering a writable `near` tier over a read-fallback `far`
 /// tier.
@@ -13,7 +14,8 @@ use crate::error::Error;
 /// holds the blob; new blobs are written to `near`. This models a local
 /// writable cache in front of a slower or shared upstream you can read from
 /// (for example a remote object store). It does **not** copy blobs from `far`
-/// into `near` on read.
+/// into `near` on read. For object-scoped reads, the repository catalog
+/// belongs to `near`. The far tier must support scoped reads without it.
 ///
 /// ```
 /// # #[cfg(feature = "experimental")]
@@ -63,10 +65,7 @@ where
         self.near.write_scope()
     }
 
-    fn begin_pinned_batch(
-        &self,
-        pin: crate::metadata::DataPinLease,
-    ) -> Result<super::BlobBatchGuard, Error> {
+    fn begin_pinned_batch(&self, pin: DataPinLease) -> Result<super::BlobBatchGuard, Error> {
         self.near.begin_pinned_batch(pin)
     }
 
@@ -90,6 +89,23 @@ where
         }
         tracing::debug!(blob = %digest, "blob read falling back to far tier");
         self.far.open_read(digest).await
+    }
+
+    async fn open_read_scoped(
+        &self,
+        digest: &BlobId,
+        pin: DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn BlobReader>>, Error> {
+        if let Some(reader) = self
+            .near
+            .open_read_scoped(digest, pin.clone(), catalog)
+            .await?
+        {
+            return Ok(Some(reader));
+        }
+        // Only near participates in this repository's catalog publication.
+        self.far.open_read_scoped(digest, pin, None).await
     }
 
     async fn open_stream(
@@ -116,6 +132,23 @@ where
             return Ok(Some(reader));
         }
         self.far.open_proof(digest, size).await
+    }
+
+    async fn open_proof_scoped(
+        &self,
+        digest: &BlobId,
+        size: u64,
+        pin: DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
+        if let Some(reader) = self
+            .near
+            .open_proof_scoped(digest, size, pin.clone(), catalog)
+            .await?
+        {
+            return Ok(Some(reader));
+        }
+        self.far.open_proof_scoped(digest, size, pin, None).await
     }
 
     async fn overwrite(

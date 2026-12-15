@@ -13,6 +13,11 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Added
 
+- The experimental Rust API adds `MutationSession::stage_linked` to stage a
+  `casita.linked.v1` object from a set of required links and an opaque body.
+  Applications can publish it under a local root to retain several objects
+  together.
+
 - `GitClosureImport` imports selected native Git closures without named views or
   per-revision inventories. It reuses verified subtrees and returns a retained
   reader protecting the result until application roots are published. A
@@ -273,6 +278,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - On Unix, `casita archive create` and the Casitar Rust API sync the destination
   directory after publishing an archive. If the directory sync fails, export
   reports an error and leaves the complete archive in place.
+
+- Combined and repairing blob stores support object-scoped reads and Bao
+  proofs. Repair uploads use the reader's pin during concurrent collection.
 
 - Blob overwrites now report `InvalidInput` for non-blob objects and
   replacement ranges outside the blob or beyond the integer limit.
