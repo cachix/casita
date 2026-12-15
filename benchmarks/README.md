@@ -1,5 +1,30 @@
 # Benchmark suite
 
+## Retention sets
+
+Run `cargo bench --no-default-features --features native,experimental --bench retention_set`
+or append `-- --test` for correctness only. The cases also run in
+`benchmark all --suites core-primitives`.
+
+The memory and local cases replace one member of a flat selection of existing
+raw blobs. `manual` uses a sorted slice, `LinkedObject::encode`, `stage_object`
+and `publish_rooted`. `replace` uses `stage_linked` on an ordered set
+and the same `publish_rooted` call.
+`unchanged` republishes the current set with the same helper. At 32, 256,
+1024 and 4096 members, `grouped` prepublishes the stable members as one
+linked object. Each replacement then links to that group and the changing
+blob. This assumes one known changing slot. Each run starts
+with a warm repository. The timer includes session acquisition through root
+publication and excludes preparing the input, draining lease releases,
+correctness checks and collection.
+
+An independent root keeps all candidate blobs available. Rotate through 33
+choices and collect every 32 replacements so the next manifest has no cached
+closure. Each iteration checks that condition, the resulting root, canonical
+key, exact links and payload length. The 256-key traversal batch and the
+64 and 128 KiB payload boundaries are covered on both sides. A v1 manifest
+of these blob keys takes 33 + 70 × members bytes before compression.
+
 ## WAL3 commit preparation
 
 `benchmark run wal3-commit-preparation --iterations 100 --output /tmp/wal3-commit-preparation.json`
@@ -3124,3 +3149,16 @@ upload concurrency, memory admission, and the inline-hashing boundary. It runs
 in `benchmark all`. See the
 [cases, correctness gates, and measurement notes](chunk-hash-batch.md)
 for reproducible commands and retained paired reports.
+
+### Full physical fsck latency
+
+`python -m benchmarks.cli run physical-fsck --profile standard --output benchmarks/results/physical-fsck.json`
+measures complete physical byte, digest, and size verification over synthetic
+packed payloads with zero or one millisecond of modeled storage wait per read.
+Standard cases cover 6/7/8/9/166/840 files, including both sides of the bounded
+read window; these file counts are not Relay revision counts. Each sample also
+requires exact payload counts, a clean full logical audit, and rejection of
+subsequent physical pack corruption. Those audits are outside timing. The suite
+is included in `benchmark all` and accepts an immutable `--probe-binary` with
+`--no-build`. This controlled wait model is not a paced Relay, cold-cache,
+provider-capacity, or device/network qualification.

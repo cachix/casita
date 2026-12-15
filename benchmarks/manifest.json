@@ -1379,6 +1379,8 @@
         "--bench",
         "metadata_verification",
         "--bench",
+        "retention_set",
+        "--bench",
         "compression_handoff",
         "--bench",
         "git_fetch_fairness",
@@ -1636,6 +1638,17 @@
       "target": "benchmarks.suites.transfer.s3_path",
       "profiles": [
         "custom"
+      ]
+    },
+    {
+      "id": "physical-fsck",
+      "suite_id": "collection-and-fsck",
+      "title": "Full-byte physical fsck under bounded storage latency",
+      "kind": "module",
+      "target": "benchmarks.suites.physical_fsck",
+      "profiles": [
+        "smoke",
+        "standard"
       ]
     },
     {
@@ -2205,12 +2218,29 @@
         "verified-stream",
         "proof-verified-overwrite",
         "paged-metadata-overwrite",
+        "retention-set",
         "concurrent-repair",
         "canonical-encode",
         "canonical-decode",
         "directory-lookup"
       ],
       "cases": {
+        "retention-set": {
+          "runner": "cargo bench --no-default-features --features native,experimental --bench retention_set",
+          "correctness_runner": "cargo bench --no-default-features --features native,experimental --bench retention_set -- --test",
+          "backends": ["memory", "local"],
+          "members": [1, 32, 255, 256, 257, 935, 936, 1024, 1871, 1872, 4096],
+          "variants": ["manual", "replace", "unchanged", "grouped"],
+          "grouped_members": [32, 256, 1024, 4096],
+          "metrics": ["wall time per publication"],
+          "correctness": [
+            "initial closure covers all members and optional stable group",
+            "changed selection absent and unchanged selection present before timing",
+            "canonical linked v1 object key and exact published root",
+            "stored direct links and encoded payload length"
+          ],
+          "included_in": "benchmark all --suites core-primitives"
+        },
         "nar-partial-hit": {
           "runner": "cargo bench --bench nar_associations -- nar_partial",
           "correctness_runner": "cargo bench --bench nar_associations -- nar_partial --test",

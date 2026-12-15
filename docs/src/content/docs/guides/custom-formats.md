@@ -131,6 +131,53 @@ declared direct child's verified record or payload. Read it through
 `DirectLinkView`; keep verification deterministic and independent of the
 network, clock, and mutable roots.
 
+## Retain optional references locally
+
+The built-in `casita.linked.v1` format works when the application can
+interpret the body itself. For example, a checkpoint can link to the current
+revision and record the previous revision's key in its opaque body. A reader
+can decode that key with `decode_object_key` even after the older revision
+has been collected.
+
+```rust
+# async fn example() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+use std::collections::BTreeSet;
+use casita::experimental::{Repository, RootName, encode_object_key};
+
+let repo = Repository::memory()?;
+let name = RootName::try_from("local/log")?;
+let session = repo.mutation_session().await?;
+let old = session.stage_blob(b"revision 1").await?;
+let latest = session.stage_blob(b"revision 2").await?;
+let previous = old.record().key().clone();
+let required = BTreeSet::from([latest.record().key().clone()]);
+let checkpoint = session.stage_linked(&required, &encode_object_key(&previous)).await?;
+
+// Publish both revisions, the checkpoint and our local selection atomically.
+let mut keep = BTreeSet::from([checkpoint.record().key().clone(), previous.clone()]);
+let selection = session.stage_linked(&keep, &[]).await?;
+let target = selection.record().key().clone();
+session.publish_rooted(vec![old, latest, checkpoint, selection], name.clone(), target).await?;
+drop(session);
+
+// Keep the same checkpoint and its required revision.
+keep.remove(&previous);
+let session = repo.mutation_session().await?;
+let selection = session.stage_linked(&keep, &[]).await?;
+let target = selection.record().key().clone();
+session.publish_rooted(vec![selection], name, target).await?;
+# Ok(())
+# }
+```
+
+If many revisions always stay together, stage them once as a linked object.
+Later selections can link to that object's key alongside the changing keys.
+
+For a custom format, validate the encoding of optional keys in `verify` and
+omit them from `context.finish(links)`. Keep this choice deterministic across
+repositories. To retain an optional target that is already missing, import
+it before updating the selection or stage both in one mutation.
+
 ## Test the format
 
 Test valid input, malformed or truncated payloads, wrong native IDs, size and

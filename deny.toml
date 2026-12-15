@@ -13,6 +13,10 @@ ignore = [
   # object_store 0.14 / quick-xml 0.41.
   "RUSTSEC-2026-0194",
   "RUSTSEC-2026-0195",
+  # WAL3's Parquet 55 is the only consumer of thrift 0.17. Parquet reads
+  # compact protocol data, while this advisory affects TBinaryInputProtocol.
+  # Remove when WAL3 drops thrift or resolves thrift >= 0.23.
+  "RUSTSEC-2026-0435",
 ]
 unused-ignored-advisory = "deny"
 

@@ -534,7 +534,7 @@ async fn nested_git_order_and_canonical_roundtrip() {
                 },
             },
         ];
-        nix_archive::git::hash_node::<Sha256>(&Node::Directory(&children))
+        nix_archive::git::hash_node::<sha2_compat::Sha256>(&Node::Directory(&children))
             .unwrap()
             .hash
     };
