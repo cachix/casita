@@ -234,7 +234,9 @@ where
     }
 
     /// Export selected complete graphs to a temporary sibling and atomically
-    /// publish the completed file at `destination`.
+    /// publish the completed file at `destination`. On Unix the containing
+    /// directory is then synced. If that sync fails the method returns an I/O
+    /// error and leaves the complete archive in place.
     ///
     /// A failure or cancelled future removes the temporary file and never
     /// exposes a partial archive at `destination`. This compatibility method
@@ -265,7 +267,9 @@ where
     ///
     /// [`CasitarExportFilePolicy::CreateNew`] performs an atomic no-clobber
     /// publication, including against a destination created concurrently while
-    /// the archive is being written.
+    /// the archive is being written. Both policies sync the containing directory
+    /// on Unix after publication. If that sync fails, the complete archive
+    /// remains visible and the method returns an I/O error.
     #[tracing::instrument(name = "casitar.export_file_with_policy", skip_all, fields(?policy))]
     pub async fn export_casitar_file_with_policy<I, T>(
         &self,
@@ -718,6 +722,11 @@ impl AtomicOutput {
         file.flush().await?;
         file.sync_all().await?;
         drop(file);
+        // Fail before replacing the destination if we cannot open its parent.
+        #[cfg(unix)]
+        let directory = crate::directory_sync::DirectorySync::open(
+            self.temporary.parent().expect("sibling temporary"),
+        )?;
         match self.policy {
             CasitarExportFilePolicy::CreateNew => {
                 std::fs::hard_link(&self.temporary, &self.destination)?;
@@ -733,6 +742,18 @@ impl AtomicOutput {
                 self.published = true;
             }
         }
+        // The archive is already visible. A sync error cannot safely roll
+        // back the publication, especially if we replaced an existing file.
+        #[cfg(unix)]
+        tokio::task::spawn_blocking(move || directory.sync())
+            .await
+            .map_err(io::Error::other)?
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("archive published but directory sync failed: {error}"),
+                )
+            })?;
         Ok(())
     }
 }
@@ -1100,6 +1121,37 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&destination).unwrap(), b"existing archive");
         assert_no_temporary_files(directory.path());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_sync_failure_reports_error_but_leaves_the_complete_archive() {
+        let (repository, name, _, _, _) = graph_repository().await;
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("release.casitar");
+        let limits = CasitarStreamLimits::default();
+        let (expected, _) = repository
+            .export_casitar([name.clone()], Vec::new(), limits)
+            .await
+            .unwrap();
+
+        for policy in [
+            CasitarExportFilePolicy::CreateNew,
+            CasitarExportFilePolicy::Replace,
+        ] {
+            if policy == CasitarExportFilePolicy::Replace {
+                std::fs::write(&destination, b"old archive").unwrap();
+            }
+            crate::directory_sync::fail_next_sync(directory.path());
+            let error = repository
+                .export_casitar_file_with_policy([name.clone()], &destination, limits, policy)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CasitarExportError::Io(ref e)
+                if e.to_string().contains("archive published but directory sync failed")));
+            assert_eq!(std::fs::read(&destination).unwrap(), expected);
+            assert_no_temporary_files(directory.path());
+        }
     }
 
     #[derive(Clone)]

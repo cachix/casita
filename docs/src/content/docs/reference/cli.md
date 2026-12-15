@@ -63,7 +63,9 @@ casita [--repository PATH] init
 ```
 
 Without `--repository`, creates or reuses the current directory's `.casita`
-workspace marker after opening the global profile. With `--repository`, creates
+workspace marker after opening the global profile. On Unix, creation syncs
+both the marker and its directory. If the sync fails, Casita reports an
+error and attempts to remove the new marker. With `--repository`, creates
 or opens that local profile and prints its path and current repository revision.
 
 ### `import`
@@ -271,6 +273,10 @@ By default, successful checkout also registers an `auto/checkout/...` root
 derived from the canonical destination path. That root retains the materialized
 closure until explicitly removed. `--no-root` skips this step.
 
+Checkout does not flush the tree to stable storage. After a power loss, you
+can remove an incomplete tree and repeat the checkout if the graph is still
+retained.
+
 ## Named roots
 
 Roots retain the complete forward closure of one exact object.
@@ -443,9 +449,13 @@ closure through one source snapshot, deduplicates their union, then writes
 payloads and records in canonical order. Equal root sets and logical closures
 produce equal archive bytes regardless of selector order or traversal spill.
 
-File output is staged, synced, and atomically published. It refuses an existing
-destination by default, including one created concurrently; `--force` selects
-atomic replacement. `--output -` writes only archive bytes to stdout and sends
+Casita stages and syncs the file before publishing it atomically. It refuses
+an existing destination by default, including one created concurrently.
+`--force` selects atomic replacement. On Unix, Casita then syncs the destination
+directory. If this last sync fails, the command reports an error. The complete
+archive is visible, but its name may be lost on power failure.
+
+`--output -` writes only archive bytes to stdout and sends
 the human report to stderr. `--json` and `--force` are rejected for stdout
 output.
 

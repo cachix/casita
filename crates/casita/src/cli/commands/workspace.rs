@@ -124,7 +124,10 @@ impl Workspace {
             Ok(mut file) => {
                 if let Err(error) = (|| -> std::io::Result<()> {
                     file.write_all(contents.as_bytes())?;
-                    file.sync_all()
+                    file.sync_all()?;
+                    #[cfg(unix)]
+                    crate::directory_sync::DirectorySync::open(&root)?.sync()?;
+                    Ok(())
                 })() {
                     let _ = std::fs::remove_file(&marker);
                     return Err(error.into());
@@ -209,6 +212,24 @@ mod tests {
         let first = Workspace::create_at(temporary.path()).unwrap();
         let second = Workspace::create_at(temporary.path()).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_failure_removes_the_new_marker_and_allows_retry() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        crate::directory_sync::fail_next_sync(&root);
+        let error = Workspace::create_at(&root).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("injected directory sync failure")
+        );
+        assert!(!root.join(MARKER).exists());
+
+        let created = Workspace::create_at(&root).unwrap();
+        assert_eq!(Workspace::read(root).unwrap(), created);
     }
 
     #[test]

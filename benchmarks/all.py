@@ -122,6 +122,7 @@ SMOKE = {
     "raw-blob-closures": ["--blobs", "4096"],
     "concurrent-publication": ["--depth", "8", "--files", "4"],
     "casitar": ["--profile", "smoke"],
+    "file-publication": [],
     "casitar-scaling": ["--profile", "smoke"],
     "casitar-import-profile": ["--profile", "smoke"],
     "casitar-pin-profile": ["--profile", "smoke"],
@@ -164,7 +165,7 @@ def build_commands(selected, build_dir):
             names.add(SUITE_BUILD_SPECS[suite].artifact_name)
         elif suite in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "logical-state", "wal3-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
             names.add("casita-lib-test")
-        elif suite in {"casitar", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
+        elif suite in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
             names.add("casita")
     if "fsck" in selected:
         names.add("casita-lib-test")
@@ -233,7 +234,7 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
         arguments += ["--seed-probe", str(binary_dir / "casita-lib-test")]
     if identifier in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "logical-state", "wal3-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
         arguments += ["--probe-binary", str(binary_dir / "casita-lib-test")]
-    elif identifier in {"casitar", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
+    elif identifier in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
         arguments += ["--casita-bin", str(binary_dir / "casita")]
         if identifier.startswith("casitar-") and profile == "standard":
             arguments += ["--profile", "standard"]

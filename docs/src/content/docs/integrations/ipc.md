@@ -283,6 +283,10 @@ an empty destination directory and returns `present: false`.
 The parent must exist. For a present root, the destination may be absent or
 an empty real directory. For a missing root, it must be absent.
 
+Neither `artifact.checkout` nor `artifact.restore` guarantees that the result
+survives power loss. Keep the source root so you can remove an incomplete
+destination and repeat the request.
+
 ## Shutdown and cancellation
 
 `rpc.shutdown` closes only this connection after returning `null`. Omit

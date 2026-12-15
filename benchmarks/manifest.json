@@ -1841,6 +1841,16 @@
       ]
     },
     {
+      "id": "file-publication",
+      "suite_id": "casitar",
+      "title": "Archive create and replace, workspace marker creation and reuse",
+      "kind": "module",
+      "target": "benchmarks.suites.file_publication",
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
       "id": "casitar-scaling",
       "suite_id": "casitar",
       "title": "Archive payload and object scaling with destination reuse",

@@ -233,6 +233,9 @@ where
 
     /// Materialize a verified canonical-directory graph while a retention hold
     /// prevents its payloads from being collected.
+    ///
+    /// Checkout does not flush the tree to stable storage. Keep a root for
+    /// the graph so you can repeat the checkout after a power loss.
     #[tracing::instrument(name = "repository.checkout", skip_all)]
     pub async fn checkout(
         &self,

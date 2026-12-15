@@ -73,7 +73,9 @@ outside the destination. Stored symlinks are recreated rather than followed.
 
 Successful checkout creates an `auto/checkout/...` root by default. Use
 `--no-root` only when another root already retains the graph or the restored
-copy is intentionally disposable.
+copy is intentionally disposable. Checkout does not flush the restored tree
+to stable storage. If power loss interrupts persistence, remove the incomplete
+tree and check out the retained graph again.
 
 ## Restoring a tree elsewhere
 
