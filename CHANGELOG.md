@@ -272,6 +272,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Fixed
 
+- Catalog synchronization preserves flushed and prepared payload changes across
+  concurrent publication, retries, and cancellation. Readers capture a coherent
+  catalog view and retry deferred-run loading when synchronization replaces it.
+
 - On Unix, `casita init` now publishes a fully synced `.casita` marker and
   syncs the workspace directory on creation and reuse. If the directory
   sync fails, retrying `init` preserves the workspace UUID. Workspace imports
