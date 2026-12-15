@@ -42,6 +42,35 @@ run_batch() {
     done
 }
 
+if [[ ${1:-} == --low-load ]]; then
+    # Check the whole host and the four logical CPUs used by the probe.
+    python3 - <<'PY'
+from pathlib import Path
+import time
+
+def sample():
+    rows = (line.split() for line in Path("/proc/stat").read_text().splitlines())
+    names = ("cpu", "cpu2", "cpu3", "cpu4", "cpu5")
+    return [list(map(int, row[1:9])) for row in rows if row and row[0] in names]
+
+def busy(a, b):
+    ticks = [y - x for x, y in zip(a, b)]
+    return 100 * (1 - (ticks[3] + ticks[4]) / sum(ticks))
+
+a = sample()
+while True:
+    time.sleep(10)
+    b = sample()
+    host, *cores = [busy(x, y) for x, y in zip(a, b)]
+    print(f"Host {host:.1f}% busy, benchmark CPUs {sum(cores)/4:.1f}% busy", flush=True)
+    if host <= 8 and sum(cores) / 4 <= 8:
+        break
+    a = b
+PY
+    run_batch concurrent-publication quiet 100 2-5 --files 4 --depth 8
+    exit 0
+fi
+
 run_batch catalog-synchronization samples 8 2 --entries 65536 --iterations 100
 run_batch concurrent-publication samples 8 2-5 --files 4 --depth 8
 run_batch concurrent-publication confirm 24 2-5 --files 4 --depth 8

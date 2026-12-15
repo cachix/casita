@@ -15,13 +15,14 @@ each pair and the number of pairs where the candidate took longer or used
 more memory. The two medians can move in a different direction from the paired
 change. The first batch used eight pairs per suite. The second repeated eight
 catalog pairs and extended publication to 24 pairs because the first batch
-showed a slowdown with one local writer.
+showed a slowdown with one local writer. A [low-load follow-up](#low-load-publication-follow-up)
+used 100 publication pairs to check the earlier results.
 
 These are optimized native library test binaries on a shared Ryzen 7 7840S
 running Linux 7.3.7 and Rust 1.97.1. Both used 256 release codegen units and
 optimization level 1 for `turso_core` to limit compiler memory. Casita used
 level 3. Other work on the host affected timings. No sample was removed.
-The [samples](samples.json.gz) include both batches, warmups, all probe
+The [samples](samples.json.gz) include the first two batches, warmups, all probe
 metrics, process timings and peak RSS.
 
 ## Catalog synchronization
@@ -93,6 +94,33 @@ with replacement via Python's `random.Random(1741).choices`, restarting the
 generator per row. The bounds are the 250th and 9,750th ordered medians.
 They describe sampling variability on this host.
 
+## Low-load publication follow-up
+
+The same binaries ran 100 more pairs on CPUs 2 to 5, with the same depth,
+file count and alternating order. The 10 seconds before warmup averaged
+3.8% CPU use across the machine and 0.9% across the four benchmark CPUs.
+During the run the other 12 logical CPUs averaged 4.8% use. The machine was
+shared. These percentages count idle and I/O wait as inactive in Linux
+`/proc/stat`. The [follow-up data](low-load.json.gz) include all 202 processes
+and CPU use sampled every two seconds. All closure checks passed.
+
+| Backend | Writers | Baseline ms | Candidate ms | Paired change | 95% bootstrap interval | Slower |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| local | 1 | 32.721 | 33.005 | +0.4% | [-0.4%, +1.7%] | 54/100 |
+| local | 4 | 51.073 | 51.667 | +1.4% | [+0.02%, +3.20%] | 60/100 |
+| local | 16 | 117.958 | 119.152 | +0.8% | [-0.2%, +2.5%] | 59/100 |
+| memory | 1 | 0.795 | 0.800 | +1.0% | [-1.2%, +2.5%] | 54/100 |
+| memory | 4 | 17.561 | 17.546 | -1.4% | [-12.6%, +7.1%] | 48/100 |
+| memory | 16 | 40.391 | 36.168 | -6.2% | [-19.8%, +2.4%] | 43/100 |
+
+The large single-writer and in-memory slowdowns did not repeat. The clearest
+remaining cost was four local writers, with a paired median of +1.44%.
+The candidate was slower by 0.92% when it ran second and 1.72% when it ran
+first. The lower interval bound is close to zero. The other five intervals
+include zero, and the wide in-memory intervals leave substantial uncertainty.
+Intervals use the same resampling method as above, without adjustment for
+multiple comparisons. Whole-process time changed by +0.1% and peak RSS by +0.4%.
+
 ## Process totals
 
 | Suite | Metric | Initial | Change | Higher | Repeat | Change | Higher |
@@ -112,4 +140,12 @@ directory containing the raw JSON results.
 
 ```sh
 bash benchmarks/reports/2026-12-15-catalog-synchronization/reproduce.sh
+```
+
+For the publication follow-up alone, the script waits for a 10-second
+window with at most 8% CPU use on the host and across the benchmark CPUs
+before starting the warmup and 100 measured pairs.
+
+```sh
+bash benchmarks/reports/2026-12-15-catalog-synchronization/reproduce.sh --low-load
 ```
