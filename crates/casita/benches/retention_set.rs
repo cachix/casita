@@ -1,9 +1,10 @@
 //! One-member replacements, unchanged publication and reuse of a stable group.
 use casita::experimental::{
-    BlobGc, ClosureStatus, LinkedObject, MetadataStore, ObjectKey, Repository, RetentionSet,
-    RootName, flush_repository_leases,
+    BlobGc, ClosureStatus, LinkedObject, MetadataStore, ObjectKey, Repository, RootName,
+    flush_repository_leases,
 };
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 const ROTATION: usize = 32;
@@ -11,7 +12,7 @@ const ROTATION: usize = 32;
 struct Fixture<PS, SS> {
     repo: Repository<PS, SS>,
     name: RootName,
-    keep: RetentionSet,
+    keep: BTreeSet<ObjectKey>,
     choices: Vec<ObjectKey>,
     index: usize,
 }
@@ -44,17 +45,22 @@ impl<PS: BlobGc + 'static, SS: MetadataStore + 'static> Fixture<PS, SS> {
             .await
             .unwrap();
         let name: RootName = "selection".parse().unwrap();
-        let mut keep: RetentionSet = keys[..width - 1].iter().cloned().collect();
+        let mut keep: BTreeSet<ObjectKey> = keys[..width - 1].iter().cloned().collect();
         if grouped {
             // Only the last slot ever changes. Publish the stable members once.
             let stable = session.stage_linked(&keep, &[]).await.unwrap();
             let key = stable.record().key().clone();
             assert!(stable.record().links().iter().eq(&keep));
             session.publish_unrooted(vec![stable]).await.unwrap();
-            keep = RetentionSet::from([key]);
+            keep = BTreeSet::from([key]);
         }
         keep.insert(keys[width - 1].clone());
-        let initial = repo.set_retention(name.clone(), &keep).await.unwrap();
+        let selection = session.stage_linked(&keep, &[]).await.unwrap();
+        let initial = selection.record().key().clone();
+        session
+            .publish_rooted(vec![selection], name.clone(), initial.clone())
+            .await
+            .unwrap();
         drop(session);
         assert_eq!(
             repo.verify_closure(&initial).await.unwrap(),
@@ -99,22 +105,20 @@ impl<PS: BlobGc + 'static, SS: MetadataStore + 'static> Fixture<PS, SS> {
             drop(before);
 
             let start = Instant::now();
-            let actual = if mode == "manual" {
-                let session = self.repo.mutation_session().await.unwrap();
+            let session = self.repo.mutation_session().await.unwrap();
+            let staged = if mode == "manual" {
                 let payload = LinkedObject::encode(&links, &[]).unwrap();
                 let key = LinkedObject::key(&payload).unwrap();
-                let staged = session.stage_object(key.clone(), &payload).await.unwrap();
-                session
-                    .publish_rooted(vec![staged], self.name.clone(), key.clone())
-                    .await
-                    .unwrap();
-                key
+                session.stage_object(key, &payload).await.unwrap()
             } else {
-                self.repo
-                    .set_retention(self.name.clone(), &self.keep)
-                    .await
-                    .unwrap()
+                session.stage_linked(&self.keep, &[]).await.unwrap()
             };
+            let actual = staged.record().key().clone();
+            session
+                .publish_rooted(vec![staged], self.name.clone(), actual.clone())
+                .await
+                .unwrap();
+            drop(session);
             elapsed += start.elapsed();
 
             flush_repository_leases().await.unwrap();

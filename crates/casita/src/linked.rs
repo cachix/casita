@@ -12,12 +12,6 @@ use crate::{Digest, ObjectKeyError};
 /// Frozen namespace for generic linked application metadata.
 pub const LINKED_OBJECT_NAMESPACE: &str = "casita.linked.v1";
 
-/// Objects to retain together through one linked object.
-///
-/// The set supplies canonical link order and removes duplicates. Building or
-/// editing it has no effect on a repository until a root retains the result.
-pub type RetentionSet = std::collections::BTreeSet<ObjectKey>;
-
 const LINKED_MAGIC: &[u8] = b"casita-linked-v1\0";
 
 /// Why a canonical linked-object payload is invalid.
@@ -96,7 +90,7 @@ impl LinkedObject {
 
     #[cfg(feature = "native")]
     pub(crate) fn encode_set(
-        links: &RetentionSet,
+        links: &std::collections::BTreeSet<ObjectKey>,
         body: &[u8],
         limits: &FormatLimits,
     ) -> Result<Vec<u8>, FormatError> {

@@ -14,9 +14,10 @@ the 95% confidence intervals for each median in microseconds.
 | 1,024 | 61.5 | 62.9 | 35.2 | 31.1 |
 | 4,096 | 125.4 | 130.7 | 60.2 | 34.0 |
 
-Both flat replacement paths use the same build and the same v1 encoding.
-The manual path starts from a sorted slice and the helper starts from a
-`RetentionSet`. No consistent winner emerged. Replacing just one member
+These measurements used commit `79f1cdb7`, before the publication wrapper
+was inlined into the benchmark. Both flat replacement paths used the same
+build and v1 encoding. The manual path starts from a sorted slice and the
+helper starts from a `BTreeSet<ObjectKey>`. Replacing just one member
 still encodes all 4,096 blob keys in a 286,753-byte manifest. Even an
 unchanged publication has to encode the set and protect its direct links.
 

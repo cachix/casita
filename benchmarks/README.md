@@ -8,7 +8,8 @@ or append `-- --test` for correctness only. The cases also run in
 
 The memory and local cases replace one member of a flat selection of existing
 raw blobs. `manual` uses a sorted slice, `LinkedObject::encode`, `stage_object`
-and `publish_rooted`. `replace` uses `set_retention` on an ordered set.
+and `publish_rooted`. `replace` uses `stage_linked` on an ordered set
+and the same `publish_rooted` call.
 `unchanged` republishes the current set with the same helper. At 32, 256,
 1024 and 4096 members, `grouped` prepublishes the stable members as one
 linked object. Each replacement then links to that group and the changing

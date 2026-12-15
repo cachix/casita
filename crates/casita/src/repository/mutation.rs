@@ -1,7 +1,7 @@
 //! Staging, conditional publication, and mutation lifetimes.
 
 use super::*;
-use crate::linked::{LinkedObject, RetentionSet};
+use crate::linked::LinkedObject;
 
 #[cfg(feature = "git")]
 mod proven_closures;
@@ -261,27 +261,6 @@ where
         })
     }
 
-    /// Atomically create or replace a named root retaining all selected closures.
-    ///
-    /// Returns the key of the empty-body `casita.linked.v1` object installed
-    /// under `name`. An empty set keeps the name with no outgoing links.
-    /// Every member must already have a complete closure. For new objects or
-    /// conditional updates, use [`MutationSession::stage_linked`] and publish
-    /// the result in the same mutation as the other changes.
-    pub async fn set_retention(
-        &self,
-        name: RootName,
-        keep: &RetentionSet,
-    ) -> Result<ObjectKey, RepositoryError> {
-        let session = self.mutation_session().await?;
-        let manifest = session.stage_linked(keep, &[]).await?;
-        let key = manifest.record().key().clone();
-        session
-            .publish_rooted(vec![manifest], name, key.clone())
-            .await?;
-        Ok(key)
-    }
-
     /// Remove a name only if it still points at the caller's recorded key.
     pub async fn remove_root_if_matches(
         &self,
@@ -470,7 +449,7 @@ where
     /// that the application resolves separately. Staging alone creates no root.
     pub async fn stage_linked(
         &self,
-        links: &RetentionSet,
+        links: &BTreeSet<ObjectKey>,
         body: &[u8],
     ) -> Result<StagedObject<'_>, RepositoryError> {
         let bytes = LinkedObject::encode_set(links, body, &self.repository.limits)?;

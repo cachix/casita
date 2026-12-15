@@ -1,11 +1,12 @@
 #![cfg(all(feature = "native", feature = "experimental"))]
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use casita::experimental::{
     BlobId, ClosureStatus, ConditionalPublishResult, DestinationRoot, Digest, FormatError,
     FormatLimits, FormatRegistry, LinkedObject, MemoryBlobStore, MemoryMetadataStore, NamespaceId,
-    ObjectFormat, ObjectKey, ObjectRequest, Repository, RepositoryError, RetentionSet, RootChange,
+    ObjectFormat, ObjectKey, ObjectRequest, Repository, RepositoryError, RootChange,
     RootExpectation, RootName, TransferOptions, TransferRequest, VerificationContext,
     VerifiedObject, async_trait, decode_object_key, encode_object_key, flush_repository_leases,
     transfer,
@@ -25,10 +26,10 @@ async fn local_selection_can_shrink_without_changing_the_synced_object() -> Test
     let latest = session.stage_blob(b"current").await?;
     let latest_key = latest.record().key().clone();
     let body = encode_object_key(&old_key);
-    let links = RetentionSet::from([latest_key.clone()]);
+    let links = BTreeSet::from([latest_key.clone()]);
     let head = session.stage_linked(&links, &body).await?;
     let head_key = head.record().key().clone();
-    let mut keep = RetentionSet::from([old_key.clone(), head_key.clone(), old_key.clone()]);
+    let mut keep = BTreeSet::from([old_key.clone(), head_key.clone(), old_key.clone()]);
     let full = session.stage_linked(&keep, &[]).await?;
     let full_key = full.record().key().clone();
     let canonical = LinkedObject::encode(full.record().links(), &[])?;
@@ -87,7 +88,13 @@ async fn local_selection_can_shrink_without_changing_the_synced_object() -> Test
     assert_eq!(imported.records_inserted, 2);
 
     keep.remove(&old_key);
-    let current = source.set_retention(name.clone(), &keep).await?;
+    let session = source.mutation_session().await?;
+    let selection = session.stage_linked(&keep, &[]).await?;
+    let current = selection.record().key().clone();
+    session
+        .publish_rooted(vec![selection], name.clone(), current.clone())
+        .await?;
+    drop(session);
     assert_ne!(current, full_key);
     flush_repository_leases().await?;
     source.collect().await?;
@@ -107,8 +114,11 @@ async fn local_selection_can_shrink_without_changing_the_synced_object() -> Test
 
     // Promoting a missing reference to a required link cannot move the root.
     keep.insert(old_key.clone());
+    let session = source.mutation_session().await?;
+    let missing = session.stage_linked(&keep, &[]).await?;
+    assert_eq!(missing.record().key(), &full_key);
     assert!(matches!(
-        source.set_retention(name.clone(), &keep).await,
+        session.publish_rooted(vec![missing], name.clone(), full_key).await,
         Err(RepositoryError::RootNotPublishable {
             status: ClosureStatus::Missing { missing, .. }, ..
         }) if missing == old_key
@@ -131,11 +141,14 @@ async fn empty_set_keeps_the_name_and_stale_updates_cannot_replace_it() -> TestR
     let name = RootName::try_from("local/selection")?;
     let session = repo.mutation_session().await?;
     let item = session.stage_blob(b"item").await?;
-    let keep = RetentionSet::from([item.record().key().clone()]);
+    let keep = BTreeSet::from([item.record().key().clone()]);
     let manifest = session.stage_linked(&keep, &[]).await?;
     let new_key = manifest.record().key().clone();
-    let empty = repo
-        .set_retention(name.clone(), &RetentionSet::new())
+    let other = repo.mutation_session().await?;
+    let selection = other.stage_linked(&BTreeSet::new(), &[]).await?;
+    let empty = selection.record().key().clone();
+    other
+        .publish_rooted(vec![selection], name.clone(), empty.clone())
         .await?;
     let result = session
         .publish_if_roots_match(
@@ -176,7 +189,7 @@ async fn limits_include_the_linked_framing() -> TestResult {
         },
     );
     let session = repo.mutation_session().await?;
-    let mut keep = RetentionSet::from([key]);
+    let mut keep = BTreeSet::from([key]);
     let exact = session.stage_linked(&keep, b"x").await?;
     assert_eq!(exact.record().key(), &LinkedObject::key(&bytes)?);
     assert!(matches!(session.stage_linked(&keep, b"xx").await,
@@ -219,9 +232,10 @@ async fn custom_verifier_cannot_silently_drop_retained_links() -> TestResult {
         FormatRegistry::new([Arc::new(format) as Arc<dyn ObjectFormat>])?,
         FormatLimits::default(),
     );
-    let keep = RetentionSet::from([ObjectKey::blob(BlobId::new(Digest::hash(b"item")))]);
+    let keep = BTreeSet::from([ObjectKey::blob(BlobId::new(Digest::hash(b"item")))]);
+    let session = repo.mutation_session().await?;
     assert!(matches!(
-        repo.set_retention(RootName::try_from("keep")?, &keep).await,
+        session.stage_linked(&keep, &[]).await,
         Err(RepositoryError::Format(FormatError::RecordMismatch(_)))
     ));
     Ok(())

@@ -13,10 +13,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Added
 
-- The experimental Rust API adds `RetentionSet`, `Repository::set_retention`
-  and `MutationSession::stage_linked`. Applications can retain several object
-  closures under one name and keep optional references in the opaque body of
-  an existing `casita.linked.v1` object.
+- The experimental Rust API adds `MutationSession::stage_linked` to stage a
+  `casita.linked.v1` object from a set of required links and an opaque body.
+  Applications can publish it under a local root to retain several objects
+  together.
 
 - `GitClosureImport` imports selected native Git closures without named views or
   per-revision inventories. It reuses verified subtrees and returns a retained

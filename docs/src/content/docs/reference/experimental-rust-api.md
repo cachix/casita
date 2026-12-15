@@ -118,6 +118,7 @@ The main staging methods are:
 
 - `stage_blob` and `stage_blob_reader` for raw payloads;
 - `stage_object` for a caller-selected generic key and payload;
+- `stage_linked` for a `casita.linked.v1` object with required links and an opaque body;
 - `stage_directory` for canonical directory data;
 - `stage_existing` when the payload already exists in the same store; and
 - `stage_git_blob_file` and `stage_git_blob_files` to reuse stored native Git
@@ -142,14 +143,10 @@ resulting closure is complete and valid. Unrelated revision races can be
 retried; an observed root mismatch is returned as
 `ConditionalPublishResult::RootMismatch` without overwriting the changed name.
 
-`MutationSession::stage_linked(&links, body)` stages a `casita.linked.v1`
-object with a `RetentionSet` of required links and an opaque body. The set
-is a `BTreeSet<ObjectKey>`. Editing it has no effect until publication.
-`Repository::set_retention(name, &keep)` unconditionally sets
-one root to a linked object with an empty body and returns its key. Each
-member's closure must already be complete. An empty set keeps the name.
-To guard against concurrent writers, stage the set with
-`stage_linked(&keep, &[])` and use `publish_if_roots_match`. See
+To retain several objects under one name, collect their keys in a
+`BTreeSet<ObjectKey>`, call `stage_linked(&keys, &[])` and publish the
+result with `publish_rooted`. An empty set keeps the name with no outgoing
+links. Use `publish_if_roots_match` to guard against concurrent writers. See
 [optional references](../../guides/custom-formats/#retain-optional-references-locally).
 
 `Repository::set_root_if_matches(name, target, expected, retention)` provides
