@@ -267,6 +267,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Fixed
 
+- Combined and repairing blob stores support object-scoped reads and Bao
+  proofs. Repair uploads use the reader's pin during concurrent collection.
+
 - Blob overwrites now report `InvalidInput` for non-blob objects and
   replacement ranges outside the blob or beyond the integer limit.
 
