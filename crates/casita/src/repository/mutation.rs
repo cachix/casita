@@ -1,6 +1,7 @@
 //! Staging, conditional publication, and mutation lifetimes.
 
 use super::*;
+use crate::linked::LinkedObject;
 
 #[cfg(feature = "git")]
 mod proven_closures;
@@ -441,6 +442,27 @@ where
                 })
             })
             .await
+    }
+
+    /// Stage a `casita.linked.v1` object with canonical links and an opaque body.
+    ///
+    /// Only `links` participate in closure verification, recursive transfer and
+    /// collection. Object keys encoded in `body` can identify optional content
+    /// that the application resolves separately. Staging alone creates no root.
+    pub async fn stage_linked(
+        &self,
+        links: &BTreeSet<ObjectKey>,
+        body: &[u8],
+    ) -> Result<StagedObject<'_>, RepositoryError> {
+        let bytes = LinkedObject::encode_set(links, body, &self.repository.limits)?;
+        let key = LinkedObject::key(&bytes)
+            .map_err(|error| RepositoryError::InvalidInput(error.to_string()))?;
+        let staged = self.stage_object(key, &bytes).await?;
+        // A custom registry can assign different semantics to the same namespace.
+        if staged.record().links().iter().ne(links) {
+            return Err(FormatError::RecordMismatch(staged.record().key().clone()).into());
+        }
+        Ok(staged)
     }
 
     /// Store bytes and verify them under an exact caller-supplied logical key.
