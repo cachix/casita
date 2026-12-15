@@ -1,6 +1,7 @@
 { pkgs, lib, ... }:
 
 let
+  mingw = pkgs.pkgsCross.mingwW64.stdenv.cc;
   # RustFS 1.0.1 is not in devenv-nixpkgs yet, and 1.0.0-rc.1 there reports
   # healthy before it serves S3. Use the release binaries, the same artifacts
   # Windows CI installs, until pkgs.rustfs catches up. The hashes are the
@@ -98,6 +99,12 @@ in
     # wal3's currently in-tree Chroma dependency graph generates protobuf
     # bindings while compiling `chroma-types`.
     pkgs.protobuf
+    # turso_sdk_kit invokes windres by name for Windows GNU builds.
+    # Only the resource compiler needs MinGW's preprocessor on PATH.
+    (pkgs.writeShellScriptBin "windres" ''
+      export PATH="${mingw}/bin:$PATH"
+      exec x86_64-w64-mingw32-windres "$@"
+    '')
     pkgs.zstd
     pkgs.restic
     pkgs.borgbackup
@@ -112,9 +119,9 @@ in
   # mingw cc for the Windows cargo check, exposed only through the
   # target-scoped variables: putting the cross cc in `packages` would run its
   # setup hook and point CC/CXX at mingw for host builds too.
-  env.CC_x86_64_pc_windows_gnu = "${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-gcc";
-  env.CXX_x86_64_pc_windows_gnu = "${pkgs.pkgsCross.mingwW64.stdenv.cc}/bin/x86_64-w64-mingw32-g++";
-  env.AR_x86_64_pc_windows_gnu = "${pkgs.pkgsCross.mingwW64.stdenv.cc.bintools.bintools}/bin/x86_64-w64-mingw32-ar";
+  env.CC_x86_64_pc_windows_gnu = "${mingw}/bin/x86_64-w64-mingw32-gcc";
+  env.CXX_x86_64_pc_windows_gnu = "${mingw}/bin/x86_64-w64-mingw32-g++";
+  env.AR_x86_64_pc_windows_gnu = "${mingw.bintools.bintools}/bin/x86_64-w64-mingw32-ar";
 
   # clippy runs as a git-hook, on commit and in CI via `devenv test`. devenv
   # points it at the toolchain above and turns offline mode off so it can fetch

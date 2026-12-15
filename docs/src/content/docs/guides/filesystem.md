@@ -75,6 +75,38 @@ Successful checkout creates an `auto/checkout/...` root by default. Use
 `--no-root` only when another root already retains the graph or the restored
 copy is intentionally disposable.
 
+## Restoring a tree elsewhere
+
+Casita stores a symlink's target path as written. Importing the link does
+not read or retain the file it points to.
+
+Consider a build that puts a library in `deps/` and links to it from `output/`.
+
+```text
+build/
+├── deps/
+│   └── runtime.so
+└── output/
+    └── runtime.so -> ../deps/runtime.so
+```
+
+Importing `build/` captures both the link and the library. Importing only
+`build/output/` captures the link alone. After checkout, the link may be
+broken or resolve to a different file on the destination machine.
+
+Absolute paths embedded in executables, scripts, and generated configuration
+can introduce similar dependencies.
+
+Before distributing an artifact, check that it works outside the build environment.
+
+- Include required files in the imported tree and use relative paths within it.
+- Provision external dependencies explicitly at the destination.
+- Test the restored application with the original build directory unavailable.
+
+A successful checkout guarantees that the stored tree was restored. Running
+the application also requires a compatible environment. See
+[Run Applications from Casita](../run/).
+
 ## Release data deliberately
 
 ```console

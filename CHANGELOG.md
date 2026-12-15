@@ -121,6 +121,19 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Changed
 
+- Tar import accepts a `./` root directory and normalizes `.` components in
+  member paths and hard link targets before detecting duplicates and conflicts.
+
+- Tar and OCI filesystem imports use `tar-codec` instead of `astral-tokio-tar`.
+  The decoder requires UTF-8 paths and link targets and rejects legacy v7,
+  mixed POSIX/GNU framing, sparse files, and unknown PAX vendor extensions.
+  Any execute bit marks a regular file executable. Sparse expansion limits
+  remain available for compatibility, and reported sparse expansion is zero.
+  The experimental `TarImportError::UnsupportedEntry` now carries
+  `tar_codec::SpecialKind`.
+
+- Bounded metadata reads during verification size their scratch buffer from
+  the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
   larger individual chunks run alone. A lone chunk of at most 4 KiB
   is hashed inline.
@@ -257,6 +270,15 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - Catalog synchronization preserves flushed and prepared payload changes across
   concurrent publication, retries, and cancellation. Readers capture a coherent
   catalog view and retry deferred-run loading when synchronization replaces it.
+
+- Blob overwrites now report `InvalidInput` for non-blob objects and
+  replacement ranges outside the blob or beyond the integer limit.
+
+- NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
+  archive decoder occupied a blocking worker while waiting on the consumer,
+  which needs that pool to store the archive; with one worker, a 32 MiB file
+  never finished importing. Decoders now run on their own threads, at most 16
+  per process; further imports wait for a decoder slot.
 - A chunked writer waiting on the shared chunk memory budget keeps its
   place in the queue while its own uploads complete.
 - A lone loose chunk whose blob identity is known at EOF is protected

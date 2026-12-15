@@ -230,14 +230,13 @@ async fn writes_publish_verified_content_without_preparation() {
         let child = filesystem.object(&root).await.unwrap().unwrap().links()[0].clone();
         verify(&filesystem, &child, &bytes).await;
 
-        let mut tar = tokio_tar::Builder::new(Vec::new());
-        let mut header = tokio_tar::Header::new_ustar();
+        let mut tar = ::tar::Builder::new(Vec::new());
+        let mut header = ::tar::Header::new_ustar();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o644);
         tar.append_data(&mut header, "file", bytes.as_slice())
-            .await
             .unwrap();
-        let archive = tar.into_inner().await.unwrap();
+        let archive = tar.into_inner().unwrap();
         let destination = Repository::local(work.path().join("tar")).await.unwrap();
         let report = destination
             .import(casita::import::TarImport::new(
@@ -262,6 +261,46 @@ async fn writes_publish_verified_content_without_preparation() {
         let mut expected = bytes;
         expected[1..8].copy_from_slice(b"updated");
         verify(&source, &updated, &expected).await;
+    }
+}
+
+#[tokio::test]
+async fn overwrite_rejects_invalid_inputs_without_replacing_the_root() {
+    let repository = Repository::memory().unwrap();
+    let target = name("target");
+    let blob = repository
+        .import(casita::import::BlobImport::new(
+            &b"data"[..],
+            target.clone(),
+        ))
+        .await
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let tree = repository
+        .import(casita::import::FilesystemImport::new(
+            directory.path(),
+            name("tree"),
+        ))
+        .await
+        .unwrap();
+    let missing = ObjectKey::blob(BlobId::new(Digest::hash(b"missing")));
+
+    for (key, offset, expected) in [
+        (&tree, 0, ErrorKind::InvalidInput),
+        (&blob, 4, ErrorKind::InvalidInput),
+        (&blob, u64::MAX, ErrorKind::InvalidInput),
+        (&missing, 0, ErrorKind::Absent),
+    ] {
+        let error = repository
+            .overwrite_blob(key, offset, b"x", target.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert_eq!(error.retry_disposition(), casita::RetryDisposition::Never);
+        assert_eq!(
+            repository.root(&target).await.unwrap().as_ref(),
+            Some(&blob)
+        );
     }
 }
 

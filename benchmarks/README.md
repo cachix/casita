@@ -2017,6 +2017,46 @@ The [hash-reuse investigation](reports/2026-09-10-hash-reuse.md) retains the
 correctness results and raw timing data. Its shared-host timings are
 inconclusive; use an isolated paired run before making a speedup claim.
 
+## NAR decoder blocking-pool capacity
+
+NAR intake runs the synchronous archive decoder on its own native thread, with
+16 process-wide admission slots shared across repositories and runtimes. It
+previously ran on Tokio's blocking pool, which the import's consumer needs for
+hashing, compression and metadata work. The `nar_import` target has two groups
+for it, registered through `core-primitives` in `manifest.json` and run by
+`benchmark all`:
+
+- `nar_decoder_pool/workers-{1,2}/{8388608,33554432}` imports one deterministic
+  regular-file NAR into a fresh durable repository on a current-thread runtime
+  limited to one or two blocking workers. With the former decoder and one
+  worker, the 8 MiB import completes and the 32 MiB import stalls. These sizes
+  bracket the observed stall; they are not a general buffer threshold.
+- `nar_decoder_admission/{16,17,32}` runs that many concurrent imports of
+  distinct 2 MiB archives into one repository, each its own task on a
+  multi-threaded runtime. 16 and 17 straddle the admission limit; at 32, half
+  of the decoders queue.
+
+Only imports are timed. Outside the timed interval, every sample checks NAR
+size and SHA-256 and scrubs each stored tree against its archive.
+
+`tests/nar_decoder_admission.rs` runs each case in a child process under a
+60-second watchdog, since a stalled decoder can block runtime shutdown. It
+covers both pool limits and sizes, two concurrent 32 MiB imports on one blocking
+worker, three and four on four blocking workers (the former decoder stalls once
+large imports are as many as the workers), and 17 concurrent 2 MiB imports on
+one blocking worker. Bound standalone benchmark runs the same way:
+
+```sh
+devenv shell cargo test --test nar_decoder_admission
+devenv shell timeout 600 cargo bench --bench nar_import -- 'nar_decoder_(pool|admission)'
+```
+
+A queued decoder can be cancelled; an active one keeps its slot until its input
+ends or its caller drops the pipes, so a stalled input holds a slot until then.
+Sixteen is a resource bound, not a measured optimum. The
+[decoder admission report](reports/2026-10-09-nar-decoder-admission/README.md)
+compares both groups and the existing `nar_import` cases with upstream.
+
 ## Repeated durable NAR imports
 
 The `nar_import` Criterion target includes `nar_import_sequence/{15,16,17,18,19,32}`,
@@ -2156,6 +2196,20 @@ remaining bytes are new content; on hash-only rebuild pairs it stores 2 to
 78 times fewer than 8 KiB exact chunks. Slicing rows model an encoder
 that does not exist in Casita; exact rows model the current backend without
 pack, catalog, or transfer costs.
+
+## Tar path and hardlink scaling
+
+The `tar_scaling` Criterion target runs in `core-primitives` and `benchmark all`.
+It imports 256, 1,024 and 4,096 entries into fresh memory repositories.
+Flat archives repeat a tiny executable file under distinct names. Forward
+chains use the same names, each linking to the next until the final file.
+Both must produce the same independently constructed directory. Each iteration
+checks the published root, counts and payload bytes outside the timed import.
+
+```sh
+devenv shell cargo bench --features experimental --bench tar_scaling
+devenv shell cargo test --features experimental --bench tar_scaling
+```
 
 ## Pipelined tar imports
 
@@ -2404,6 +2458,29 @@ lengths retain the configured capacity. A length hint changes allocation only:
 verification still consumes EOF, hashes every byte, and enforces payload limits.
 The [verification buffer report](reports/2026-09-11-verification-buffers.md)
 retains baseline/candidate scratch sizes and validation results.
+
+## Metadata read buffers
+
+`metadata_verification` reads 0, 1, 128, 1,024, 16,384, 65,535, 65,536,
+65,537 and 262,144-byte payloads with known and unknown lengths, and payloads
+over one byte with a one-byte understated length, through three helpers:
+`production` (`VerificationContext::read_to_end_bounded`), `scratch_64k` (the
+former 64 KiB scratch helper) and `hybrid` (a rejected alternative that reads
+known payloads up to 64 KiB straight into the output). Each iteration checks
+complete bytes, identity, size, EOF and the 64 KiB read cap, and that an
+accurate hint sizes production scratch to the payload; preflight JSON lines
+record the largest buffer supplied to the reader. All cases run in
+`benchmark all`.
+`CASITA_METADATA_READ_REVERSE=1` reverses helper order; `benchmark all`
+clears it.
+
+```sh
+cargo bench --no-default-features --features experimental --bench metadata_verification
+cargo bench --no-default-features --features experimental --bench metadata_verification -- --test
+```
+
+The [metadata buffer report](reports/2026-10-06-metadata-buffers/README.md)
+retains both orders and build and host provenance.
 
 ## Native Git import phase profiling
 
@@ -3055,3 +3132,16 @@ upload concurrency, memory admission, and the inline-hashing boundary. It runs
 in `benchmark all`. See the
 [cases, correctness gates, and measurement notes](chunk-hash-batch.md)
 for reproducible commands and retained paired reports.
+
+### Full physical fsck latency
+
+`python -m benchmarks.cli run physical-fsck --profile standard --output benchmarks/results/physical-fsck.json`
+measures complete physical byte, digest, and size verification over synthetic
+packed payloads with zero or one millisecond of modeled storage wait per read.
+Standard cases cover 6/7/8/9/166/840 files, including both sides of the bounded
+read window; these file counts are not Relay revision counts. Each sample also
+requires exact payload counts, a clean full logical audit, and rejection of
+subsequent physical pack corruption. Those audits are outside timing. The suite
+is included in `benchmark all` and accepts an immutable `--probe-binary` with
+`--no-build`. This controlled wait model is not a paced Relay, cold-cache,
+provider-capacity, or device/network qualification.

@@ -140,7 +140,10 @@ fn check_limit(field: &'static str, actual: u64, limit: u64) -> Result<(), OciIm
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    format!(
+        "sha256:{}",
+        data_encoding::HEXLOWER.encode(&Sha256::digest(bytes))
+    )
 }
 
 fn digest_name(digest: &str) -> Result<&str, OciImportError> {

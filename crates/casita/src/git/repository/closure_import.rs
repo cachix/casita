@@ -73,15 +73,15 @@ impl Source {
         limit: u64,
         roots: Arc<[ObjectKey]>,
     ) -> Result<Self> {
+        let object_hash = match format {
+            GitObjectFormat::Sha1 => gix::hash::Kind::Sha1,
+            GitObjectFormat::Sha256 => gix::hash::Kind::Sha256,
+        };
         let options = gix::odb::store::init::Options {
-            object_hash: match format {
-                GitObjectFormat::Sha1 => gix::hash::Kind::Sha1,
-                GitObjectFormat::Sha256 => gix::hash::Kind::Sha256,
-            },
             alloc_limit_bytes: usize::try_from(limit).ok(),
             ..Default::default()
         };
-        let objects = gix::odb::at_opts(path, [], options)
+        let objects = gix::odb::at_opts(path, object_hash, [], options)
             .map_err(source_error)?
             .with_pack_cache(|| {
                 Box::new(gix::odb::pack::cache::lru::MemoryCappedHashmap::new(

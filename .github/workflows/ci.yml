@@ -79,6 +79,13 @@ jobs:
       # crate cache on the pinned rustc rather than whatever the image ships.
       - name: Expose the devenv rust toolchain
         run: devenv shell -- bash -c 'dirname "$(command -v rustc)"' | tail -1 >> "$GITHUB_PATH"
+      # The macOS runner runs out of disk retaining debug info for FSKit
+      # and the different feature sets. Set this before rust-cache keys the build.
+      - name: Reduce Cargo disk usage on macOS
+        if: runner.os == 'macOS'
+        run: |
+          echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+          echo "CARGO_PROFILE_TEST_DEBUG=0" >> "$GITHUB_ENV"
       # cache ~/.cargo and ./target: the clippy hook plus the two test builds
       # recompile the whole dependency graph on every run otherwise. cachix
       # above caches the toolchain, not crate builds.
@@ -127,13 +134,30 @@ jobs:
           cargo test --all-features
           cargo check --features s3 --example s3_sync --test s3_application_api --test s3_multi_owner
           cargo check --manifest-path crates/casita/examples/s3_sync/Cargo.toml
+          CARGO_TARGET_DIR=target cargo test --manifest-path tests/tls_connectors/Cargo.toml
+          cargo fmt --manifest-path tests/tls_connectors/Cargo.toml --check
+          cargo clippy --manifest-path tests/tls_connectors/Cargo.toml --all-targets -- -D warnings
           cargo test
           cargo build --no-default-features
           cargo test --no-default-features
           cargo test --no-default-features --features experimental
           python3 -m unittest discover -s benchmarks -p 'test_*.py'
+
+  # Build the default CLI on its own runner so the benchmark smoke checks
+  # don't compete for disk with the all-features and default test artifacts.
+  benchmark-smoke:
+    name: benchmark smoke (x86_64-linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: cachix/install-nix-action@v31
+      - uses: cachix/cachix-action@v16
+        with:
+          name: devenv
+      - name: Install devenv
+        run: nix profile add nixpkgs#devenv
       - name: Smoke-test end-to-end benchmark adapters
-        if: runner.os == 'Linux'
         shell: devenv shell bash -- -euo pipefail {0}
         run: |
           cargo build --bin casita
@@ -153,7 +177,7 @@ jobs:
           benchmark run fault-and-recovery --casita-bin target/debug/casita --repetitions 1 \
             --output "$RUNNER_TEMP/casita-recovery-smoke.json"
       - name: Keep benchmark smoke outputs
-        if: failure() && runner.os == 'Linux'
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-smoke-${{ github.run_id }}
@@ -203,6 +227,7 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo test --all-features
+      - run: cargo test --manifest-path tests/tls_connectors/Cargo.toml --target-dir target
       - run: cargo build --no-default-features
       - run: cargo test --no-default-features
       - run: cargo test --no-default-features --features experimental

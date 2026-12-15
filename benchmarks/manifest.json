@@ -1367,6 +1367,8 @@
         "--bench",
         "tar_import",
         "--bench",
+        "tar_scaling",
+        "--bench",
         "filesystem_import",
         "--bench",
         "dedup",
@@ -1374,6 +1376,8 @@
         "repairing",
         "--bench",
         "optimization",
+        "--bench",
+        "metadata_verification",
         "--bench",
         "compression_handoff",
         "--bench",
@@ -1632,6 +1636,17 @@
       "target": "benchmarks.suites.transfer.s3_path",
       "profiles": [
         "custom"
+      ]
+    },
+    {
+      "id": "physical-fsck",
+      "suite_id": "collection-and-fsck",
+      "title": "Full-byte physical fsck under bounded storage latency",
+      "kind": "module",
+      "target": "benchmarks.suites.physical_fsck",
+      "profiles": [
+        "smoke",
+        "standard"
       ]
     },
     {
@@ -2264,6 +2279,22 @@
           ],
           "included_in": "benchmark all --suites core-primitives"
         },
+        "nar-decoder-admission": {
+          "runner": "cargo bench --bench nar_import -- 'nar_decoder_(pool|admission)'",
+          "correctness_runner": "cargo bench --bench nar_import -- 'nar_decoder_(pool|admission)' --test",
+          "groups": {
+            "nar_decoder_pool": "one regular-file import of 8 or 32 MiB into a fresh repository on a current-thread runtime with 1 or 2 blocking workers",
+            "nar_decoder_admission": "16, 17 or 32 concurrent 2 MiB imports into one repository, each its own task on a multi-threaded runtime"
+          },
+          "decoder_limit": 16,
+          "purpose": "Keep NAR decoders off the blocking pool their consumers need, and measure the cost of the process-wide decoder limit on both sides of it.",
+          "correctness": [
+            "canonical SHA-256 and NAR size",
+            "payload bytes hashed, or no association hit",
+            "independent stored-content scrub"
+          ],
+          "included_in": "benchmark all --suites core-primitives"
+        },
         "verification-buffers": {
           "runner": "cargo bench --features experimental --bench optimization -- verification_buffers",
           "payload_sizes_bytes": [
@@ -2290,6 +2321,44 @@
             "EOF observed",
             "configured buffer cap"
           ]
+        },
+        "metadata-verification-buffers": {
+          "runner": "cargo bench --no-default-features --features experimental --bench metadata_verification",
+          "payload_sizes_bytes": [
+            0,
+            1,
+            128,
+            1024,
+            16384,
+            65535,
+            65536,
+            65537,
+            262144
+          ],
+          "length_hints": [
+            "known",
+            "unknown",
+            "understated: one byte, for payloads over one byte"
+          ],
+          "metadata_limit_bytes": 268435456,
+          "variants": [
+            "scratch_64k: former 64 KiB scratch helper",
+            "hybrid: rejected direct read of known payloads up to 64 KiB",
+            "production: hint-sized scratch, switching to 64 KiB after an understated hint"
+          ],
+          "metrics": [
+            "bounded metadata read latency",
+            "largest read buffer in bytes, emitted as JSON"
+          ],
+          "correctness": [
+            "complete payload bytes",
+            "whole-payload identity",
+            "complete payload size",
+            "EOF observed",
+            "64 KiB read cap",
+            "hint-sized production scratch for accurate hints"
+          ],
+          "included_in": "benchmark all --suites core-primitives"
         },
         "sliced-transfer": {
           "runner": "cargo bench --features ssh,experimental --bench sliced_transfer",
@@ -2510,6 +2579,16 @@
             "whole-blob digest",
             "exact reference FastCDC chunk identities and sizes",
             "full readback for every file"
+          ]
+        },
+        "tar-import-scaling": {
+          "runner": "cargo bench --features experimental --bench tar_scaling",
+          "shapes": ["flat", "forward-chain"],
+          "entries": [256, 1024, 4096],
+          "correctness": [
+            "independently constructed canonical and published root",
+            "file, hardlink, entry and byte counts",
+            "payload readback"
           ]
         },
         "tar-import-pipeline": {

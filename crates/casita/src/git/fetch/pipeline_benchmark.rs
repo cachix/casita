@@ -8,6 +8,7 @@ use crate::{
     publish_git_view,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Context;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
@@ -271,12 +272,11 @@ async fn controlled_reads_and_backpressure() {
                     .await
                     .unwrap();
                 let selected: BTreeSet<u32> = (0..service.inner.records.len() as u32).collect();
-                let mut baseline = VecAsyncWriter::default();
+                let mut baseline = Vec::new();
                 service
                     .write_prepared_pack(selected.clone(), &mut baseline, false, false)
                     .await
                     .unwrap();
-                let baseline = baseline.into_inner();
                 validate(&baseline, &bodies);
                 for &read_ms in read_delays {
                     for &output_ms in output_delays {

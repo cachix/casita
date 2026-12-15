@@ -341,4 +341,6 @@ mod fsck_benchmark;
 #[cfg(test)]
 mod catalog_sync_tests;
 #[cfg(test)]
+mod physical_fsck_tests;
+#[cfg(test)]
 mod tests;
