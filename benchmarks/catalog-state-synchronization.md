@@ -127,5 +127,7 @@ benchmark run catalog-synchronization --entries 65536 --iterations 100 --repetit
 benchmark all --suites catalog-synchronization --profile smoke --repetitions 1 --output /tmp/catalog-synchronization-smoke
 ```
 
-See the [before/after measurement report](reports/2026-10-05-catalog-synchronization/README.md)
-for results, retained samples, and baseline reproduction instructions.
+The [original measurements](reports/2026-10-05-catalog-synchronization/README.md)
+compare the PR with its upstream base. The [follow-up measurements](reports/2026-12-15-catalog-synchronization/README.md)
+compare the merged PR with the revision and replay fixes, including concurrent
+publication. Both reports include samples and reproduction instructions.
