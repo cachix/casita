@@ -17,6 +17,24 @@ for rebuildable artifacts; Git histories and releases can remain permanent.
 The policy is repository metadata and does not change the root record's frozen
 encoding.
 
+## Keep selected revisions of a log
+
+A Merkle node can identify both children even when a reader keeps only one
+path through the tree. Store the ordered child keys in the node's payload.
+Include only dependencies that every reader must have in its verified forward
+links. An optional key in the payload acts as a weak reference. The application
+can look it up and must handle its absence.
+
+Each repository can keep a different path by naming a separate
+[`RetentionSet`](../../guides/custom-formats/#retain-optional-references-locally)
+containing the checkpoint, the selected revision and any intermediate nodes.
+Replacing that set leaves the checkpoint unchanged. Collection can reclaim
+the previous set and anything it alone retained once active holds end.
+
+Recursive sync and Casitar follow verified links. Select the checkpoint to
+share just its required graph, or select the retention set to share the
+chosen path too.
+
 ## Active operations also retain data
 
 Mutation sessions protect staged payloads until publication finishes or the

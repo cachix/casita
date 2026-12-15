@@ -142,6 +142,16 @@ resulting closure is complete and valid. Unrelated revision races can be
 retried; an observed root mismatch is returned as
 `ConditionalPublishResult::RootMismatch` without overwriting the changed name.
 
+`MutationSession::stage_linked(&links, body)` stages a `casita.linked.v1`
+object with a `RetentionSet` of required links and an opaque body. The set
+is a `BTreeSet<ObjectKey>`. Editing it has no effect until publication.
+`Repository::set_retention(name, &keep)` unconditionally sets
+one root to a linked object with an empty body and returns its key. Each
+member's closure must already be complete. An empty set keeps the name.
+To guard against concurrent writers, stage the set with
+`stage_linked(&keep, &[])` and use `publish_if_roots_match`. See
+[optional references](../../guides/custom-formats/#retain-optional-references-locally).
+
 `Repository::set_root_if_matches(name, target, expected, retention)` provides
 the same conditional publication for one existing target, with an optional
 retention-policy change in the same commit. `expected: None` requires absence;

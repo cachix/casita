@@ -86,7 +86,7 @@ pub use crate::ipld::{
     IpldError, LinkedIpld, LinkedIpldFormat, RAW_CODEC, RawIpldFormat,
 };
 pub use crate::linked::{
-    LINKED_OBJECT_NAMESPACE, LinkedObject, LinkedObjectError, LinkedObjectFormat,
+    LINKED_OBJECT_NAMESPACE, LinkedObject, LinkedObjectError, LinkedObjectFormat, RetentionSet,
 };
 pub use crate::node::Node;
 pub use crate::object::{
