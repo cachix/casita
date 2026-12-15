@@ -714,11 +714,69 @@ mod tests {
             .unwrap();
     }
 
+    async fn check_builtin_state_store(store: &dyn MetadataStore) {
+        check_state_store(store).await.unwrap();
+
+        // Built-in stores persist validation marks even when no root is named.
+        let first = verified_blob(b"first witness").await.unwrap();
+        let second = verified_blob(b"second witness").await.unwrap();
+        let keys = [first.record().key().clone(), second.record().key().clone()];
+        let missing = ObjectKey::blob(BlobId::new(Digest::from([0xff; 32])));
+        let mut seed = MetadataMutation::new();
+        seed.add_object(first);
+        let initial = store.snapshot().await.unwrap().revision();
+        let revision = store.commit(&initial, seed).await.unwrap().revision;
+
+        for checked in [false, true] {
+            if checked && !store.supports_metadata_records() {
+                continue;
+            }
+            let mut invalid = MetadataMutation::new();
+            invalid
+                .add_object(second.clone())
+                .mark_validated_closures(keys.clone())
+                .mark_validated_closures([missing.clone()]);
+            let result = if checked {
+                store.commit_checked(invalid).await
+            } else {
+                store.commit(&revision, invalid).await
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(MetadataError::MissingObject { missing: ref key, from: None })
+                        if key == &missing
+                ),
+                "{result:?}"
+            );
+            let snapshot = store.snapshot().await.unwrap();
+            assert_eq!(snapshot.revision(), revision);
+            assert!(snapshot.object(&keys[1]).await.unwrap().is_none());
+            assert_eq!(
+                snapshot.validated_closures(&keys).await.unwrap(),
+                [false, false]
+            );
+        }
+
+        // A retry can witness an old row and a new row together, repeatedly.
+        let mut valid = MetadataMutation::new();
+        valid
+            .add_object(second)
+            .mark_validated_closures(keys.clone());
+        let revision = store.commit(&revision, valid).await.unwrap().revision;
+        let mut repeat = MetadataMutation::new();
+        repeat.mark_validated_closures(keys.clone());
+        store.commit(&revision, repeat).await.unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        assert_eq!(
+            snapshot.validated_closures(&keys).await.unwrap(),
+            [true, true]
+        );
+    }
+
     #[tokio::test]
     async fn memory_state_store_shares_the_contract() {
-        check_state_store(&MemoryMetadataStore::new().unwrap())
-            .await
-            .unwrap();
+        check_builtin_state_store(&MemoryMetadataStore::new().unwrap()).await;
     }
 
     #[tokio::test]
@@ -727,7 +785,7 @@ mod tests {
         let store = crate::TursoMetadataStore::open(directory.path().join("conformance.sqlite"))
             .await
             .unwrap();
-        check_state_store(&store).await.unwrap();
+        check_builtin_state_store(&store).await;
     }
 
     #[tokio::test]
@@ -775,6 +833,6 @@ mod tests {
             crate::metadata::Wal3MetadataStore::open(storage, "conformance/state", "writer")
                 .await
                 .unwrap();
-        check_state_store(&store).await.unwrap();
+        check_builtin_state_store(&store).await;
     }
 }
