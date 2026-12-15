@@ -21,6 +21,9 @@ type Completion = Box<dyn FnOnce(CatalogOutcome) -> Result<(), Error> + Send>;
 #[must_use = "a prepared catalog must remain owned until metadata commit resolves"]
 pub struct PreparedCatalog {
     catalog: Option<Vec<u8>>,
+    // The metadata witness used to build a packed candidate, including the
+    // external descriptor when the state store keeps the root out of line.
+    pub(crate) parent: Option<crate::Digest>,
     completion: Option<Completion>,
 }
 
@@ -33,6 +36,7 @@ impl PreparedCatalog {
     ) -> Self {
         Self {
             catalog,
+            parent: None,
             completion: Some(Box::new(completion)),
         }
     }
@@ -41,6 +45,7 @@ impl PreparedCatalog {
     pub fn unchanged() -> Self {
         Self {
             catalog: None,
+            parent: None,
             completion: None,
         }
     }

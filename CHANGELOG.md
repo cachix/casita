@@ -272,6 +272,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Fixed
 
+- Catalog synchronization preserves flushed and prepared payload changes across
+  concurrent publication, retries, and cancellation. Readers capture a coherent
+  catalog view and retry deferred-run loading when synchronization replaces it.
+
 - Combined and repairing blob stores support object-scoped reads and Bao
   proofs. Repair uploads use the reader's pin during concurrent collection.
 
