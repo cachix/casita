@@ -63,10 +63,13 @@ casita [--repository PATH] init
 ```
 
 Without `--repository`, creates or reuses the current directory's `.casita`
-workspace marker after opening the global profile. On Unix, creation syncs
-both the marker and its directory. If the sync fails, Casita reports an
-error and attempts to remove the new marker. With `--repository`, creates
+workspace marker after opening the global profile. With `--repository`, creates
 or opens that local profile and prints its path and current repository revision.
+
+On Unix, Casita syncs a new marker before publishing it, then syncs the
+workspace directory. It also syncs the directory when reusing a marker.
+If the directory sync fails, Casita reports an error and leaves the marker
+in place. Run `casita init` again to retry the sync with the same workspace UUID.
 
 ### `import`
 

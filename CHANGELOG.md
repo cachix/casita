@@ -267,11 +267,12 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Fixed
 
-- On Unix, `casita init` now syncs the workspace directory after creating
-  `.casita`. File exports through `casita archive create` and the Casitar
-  Rust API sync the destination directory after publishing the archive.
-  This protects the new names against power loss. If the directory sync
-  fails, export reports an error and leaves the complete archive in place.
+- On Unix, `casita init` now publishes a fully synced `.casita` marker and
+  syncs the workspace directory on creation and reuse. If the directory
+  sync fails, retrying `init` preserves the workspace UUID.
+- On Unix, `casita archive create` and the Casitar Rust API sync the destination
+  directory after publishing an archive. If the directory sync fails, export
+  reports an error and leaves the complete archive in place.
 
 - Blob overwrites now report `InvalidInput` for non-blob objects and
   replacement ranges outside the blob or beyond the integer limit.

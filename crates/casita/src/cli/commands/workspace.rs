@@ -1,6 +1,5 @@
 //! Portable attachment of one working tree to the user's global repository.
 
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +91,23 @@ impl Workspace {
     /// Make a workspace marker in `root`, or return the existing marker there.
     pub(super) fn create_at(root: impl AsRef<Path>) -> Result<Self, Error> {
         let root = std::fs::canonicalize(root)?;
+        #[cfg(unix)]
+        let directory = crate::directory_sync::DirectorySync::open(&root)?;
+        let workspace = Self::open_or_create(root)?;
+
+        // Another process may already be using this UUID. Never unlink the
+        // published marker. Sync on reuse too, so a retry can finish the job.
+        #[cfg(unix)]
+        directory.sync().map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("workspace marker is in place but directory sync failed: {error}"),
+            )
+        })?;
+        Ok(workspace)
+    }
+
+    fn open_or_create(root: PathBuf) -> Result<Self, Error> {
         let marker = root.join(MARKER);
         if marker.exists() {
             return Self::read(root);
@@ -114,34 +130,46 @@ impl Workspace {
         );
         let contents = format!("{HEADER}\nworkspace = \"{id}\"\n");
 
-        // `create_new` makes competing `init` calls resolve to the one marker
-        // that won, rather than silently replacing an existing attachment.
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&marker)
-        {
-            Ok(mut file) => {
-                if let Err(error) = (|| -> std::io::Result<()> {
-                    file.write_all(contents.as_bytes())?;
-                    file.sync_all()?;
-                    #[cfg(unix)]
-                    crate::directory_sync::DirectorySync::open(&root)?.sync()?;
-                    Ok(())
-                })() {
-                    let _ = std::fs::remove_file(&marker);
-                    return Err(error.into());
-                }
-                Ok(Self {
-                    root,
-                    id,
-                    run: RunConfig::default(),
-                })
-            }
+        match publish_marker(&marker, contents.as_bytes()) {
+            Ok(()) => Ok(Self {
+                root,
+                id,
+                run: RunConfig::default(),
+            }),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Self::read(root),
             Err(error) => Err(error.into()),
         }
     }
+}
+
+#[cfg(unix)]
+fn publish_marker(marker: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Readers must only see a complete, synced marker. Keep the original
+    // create_new mode (subject to umask) and let competing creators race
+    // only at the final no-clobber publication.
+    let mut staged = tempfile::Builder::new()
+        .prefix(".casita-tmp-")
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(marker.parent().expect("workspace marker has a parent"))?;
+    staged.write_all(contents)?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(marker).map_err(|e| e.error)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn publish_marker(marker: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker)?;
+    if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(marker);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Find the closest enclosing workspace marker, starting at `directory`.
@@ -216,20 +244,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn directory_sync_failure_removes_the_new_marker_and_allows_retry() {
+    fn losing_publisher_discards_its_staged_marker_without_replacing_the_winner() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let winner = Workspace::create_at(root).unwrap();
+        let error = publish_marker(&root.join(MARKER), b"losing marker").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(Workspace::read(winner.root.clone()).unwrap(), winner);
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_failure_preserves_the_marker_and_retry_syncs_again() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().canonicalize().unwrap();
-        crate::directory_sync::fail_next_sync(&root);
+        let init_with_sync_failure = || {
+            crate::directory_sync::fail_next_sync(&root);
+            let error = Workspace::create_at(&root).unwrap_err();
+            assert!(error.to_string().contains("directory sync failed"));
+            Workspace::read(root.clone()).unwrap()
+        };
+
+        let created = init_with_sync_failure();
+        assert_eq!(init_with_sync_failure(), created);
+        assert_eq!(Workspace::create_at(&root).unwrap(), created);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_creator_keeps_the_identity_returned_by_a_concurrent_init() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let other_root = root.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        crate::directory_sync::fail_next_sync_after(&root, move || {
+            // Complete another init while the creator's sync is outstanding.
+            let other = std::thread::spawn(move || Workspace::create_at(other_root).unwrap());
+            sender.send(other.join().unwrap()).unwrap();
+        });
+
         let error = Workspace::create_at(&root).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("injected directory sync failure")
         );
-        assert!(!root.join(MARKER).exists());
-
-        let created = Workspace::create_at(&root).unwrap();
-        assert_eq!(Workspace::read(root).unwrap(), created);
+        let observed = receiver.try_recv().unwrap();
+        assert_eq!(Workspace::read(root.clone()).unwrap(), observed);
+        assert_eq!(Workspace::create_at(&root).unwrap(), observed);
     }
 
     #[test]

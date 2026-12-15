@@ -22,8 +22,13 @@ impl DirectorySync {
 
     pub(crate) fn sync(self) -> io::Result<()> {
         #[cfg(test)]
-        if FAIL_SYNC.lock().unwrap().remove(&self.path) {
-            return Err(io::Error::other("injected directory sync failure"));
+        {
+            // Release the lock before the callback allows another sync.
+            let before_failure = FAIL_SYNC.lock().unwrap().remove(&self.path);
+            if let Some(callback) = before_failure {
+                callback();
+                return Err(io::Error::other("injected directory sync failure"));
+            }
         }
         self.handle.sync_all()
     }
@@ -31,10 +36,20 @@ impl DirectorySync {
 
 // Match by path so parallel tests and Tokio's blocking workers can share the hook.
 #[cfg(test)]
-static FAIL_SYNC: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+type SyncFailures = std::collections::BTreeMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>;
+
+#[cfg(test)]
+static FAIL_SYNC: std::sync::Mutex<SyncFailures> = std::sync::Mutex::new(SyncFailures::new());
 
 #[cfg(test)]
 pub(crate) fn fail_next_sync(directory: &Path) {
-    FAIL_SYNC.lock().unwrap().insert(directory.to_owned());
+    fail_next_sync_after(directory, || {});
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_sync_after(directory: &Path, callback: impl FnOnce() + Send + 'static) {
+    FAIL_SYNC
+        .lock()
+        .unwrap()
+        .insert(directory.to_owned(), Box::new(callback));
 }
