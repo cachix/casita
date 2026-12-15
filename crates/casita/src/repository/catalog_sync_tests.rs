@@ -185,3 +185,49 @@ async fn catalog_sync_during_repository_commit_preserves_retry_and_admission() {
         }
     }
 }
+
+#[tokio::test]
+async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("repo.db");
+    let state = crate::TursoMetadataStore::open(&database).await.unwrap();
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let empty = ChunkedBlobStore::empty_state_catalog().unwrap();
+    let repo = Repository::new(payloads(objects.clone(), &empty).await, state.clone());
+    let session = repo.mutation_session().await.unwrap();
+    let a = session.stage_blob(b"A").await.unwrap();
+    session.publish_unrooted(vec![a]).await.unwrap();
+    let (old, _old_pin) = session.pinned_snapshot().await.unwrap();
+    let old_catalog = old.payload_catalog().unwrap().to_vec();
+    drop(old);
+    let b = session.stage_blob(b"B").await.unwrap();
+    let key_b = b.record().key().clone();
+    session.publish_unrooted(vec![b]).await.unwrap();
+    let c = session.stage_blob(b"C").await.unwrap();
+    repo.payloads().publication().flush().await.unwrap();
+    // Publisher pins current revision, then a different caller completes the
+    // synchronization of its previously pinned catalog just before preparation.
+    let (latest, _new_pin) = session.pinned_snapshot().await.unwrap();
+    let expected = publication::PublicationBase::from_snapshot(latest.as_ref());
+    drop(latest);
+    repo.payloads()
+        .publication()
+        .synchronize_state_catalog(Some(&old_catalog))
+        .await
+        .unwrap();
+    repo.commit_payload_catalog_from(Some(expected), session.protection.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    drop(c);
+    drop(session);
+    let snap = state.snapshot().await.unwrap();
+    let catalog = snap.payload_catalog().unwrap().to_vec();
+    drop(snap);
+    let reopened = Repository::new(payloads(objects, &catalog).await, state);
+    let hold = reopened.retention_hold().await.unwrap();
+    let (_, mut reader) = hold.open_payload(&key_b).await.unwrap().unwrap();
+    let mut bytes = vec![];
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"B");
+}

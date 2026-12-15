@@ -29,6 +29,26 @@ type LockedCommit = (
 );
 pub(super) type Protection = Arc<dyn Send + Sync>;
 
+/// Keep the revision and the catalog it authenticates together after dropping
+/// the metadata snapshot. A concurrent reader can select another catalog
+/// between pinning this snapshot and sealing the publisher's last pack.
+#[derive(Clone, Copy)]
+pub(super) struct PublicationBase {
+    pub(super) revision: RepositoryRevision,
+    catalog: Option<crate::Digest>,
+}
+
+impl PublicationBase {
+    pub(super) fn from_snapshot(snapshot: &dyn MetadataSnapshot) -> Self {
+        Self {
+            revision: snapshot.revision(),
+            catalog: snapshot
+                .payload_catalog()
+                .map(|bytes| blake3::hash(bytes).into()),
+        }
+    }
+}
+
 /// One budget shared by stale-revision and pre-append maintenance retries.
 /// Check deadlines between attempts, never by cancelling a submitted commit.
 pub(super) struct PublicationRetry {
@@ -316,6 +336,37 @@ impl Publication {
         })
     }
 
+    /// Only submit candidates built from the pinned revision. PreparedCatalog
+    /// owns an immutable result, so a later synchronization cannot change the
+    /// parent we checked. Abort restores pending changes before reselecting it.
+    async fn prepare(
+        &self,
+        base: PublicationBase,
+    ) -> Result<crate::blob::PreparedCatalog, RepositoryError> {
+        let mut retry = PublicationRetry::new();
+        loop {
+            let prepared = self.payloads.publication().prepare_state_commit().await?;
+            match (base.catalog, prepared.parent) {
+                (Some(expected), Some(actual)) if expected != actual => prepared.abort()?,
+                _ => return Ok(prepared),
+            }
+            if !retry.wait().await {
+                return Err(RepositoryError::Busy(
+                    "payload catalog changed during preparation".into(),
+                ));
+            }
+            let snapshot = self.metadata.snapshot().await?;
+            if snapshot.revision() != base.revision {
+                return Err(crate::metadata::MetadataError::StaleRevision {
+                    expected: base.revision,
+                    actual: snapshot.revision(),
+                }
+                .into());
+            }
+            self.synchronize(&self.payloads, snapshot.as_ref()).await?;
+        }
+    }
+
     /// Once preparation starts, finish the operation even if its waiter goes
     /// away. Both the publication lock and collection protection belong to the
     /// task, including while an asynchronous backend is resolving its commit.
@@ -324,7 +375,7 @@ impl Publication {
         &self,
         guard: Option<OwnedMutexGuard<()>>,
         protection: Protection,
-        expected: RepositoryRevision,
+        base: PublicationBase,
         mutation: Option<MetadataMutation>,
         #[cfg(test)] profile: Arc<std::sync::Mutex<super::PublicationProfile>>,
     ) -> LockedCommit {
@@ -342,11 +393,7 @@ impl Publication {
                     started: std::time::Instant::now(),
                 };
                 let prepared = if publication.lock.is_some() {
-                    publication
-                        .payloads
-                        .publication()
-                        .prepare_state_commit()
-                        .await?
+                    publication.prepare(base).await?
                 } else {
                     publication.payloads.publication().flush().await?;
                     crate::blob::PreparedCatalog::unchanged()
@@ -367,7 +414,7 @@ impl Publication {
                     phase: 4,
                     started: std::time::Instant::now(),
                 };
-                let committed = publication.metadata.commit(&expected, mutation).await;
+                let committed = publication.metadata.commit(&base.revision, mutation).await;
                 #[cfg(test)]
                 drop(phase);
                 #[cfg(test)]
@@ -442,15 +489,15 @@ impl Publication {
                     .publication()
                     .synchronize_state_catalog(snapshot.payload_catalog())
                     .await?;
-                let expected = snapshot.revision();
+                let base = PublicationBase::from_snapshot(snapshot.as_ref());
                 drop(snapshot);
-                let prepared = self.payloads.publication().prepare_state_commit().await?;
+                let prepared = self.prepare(base).await?;
                 let Some(catalog) = prepared.catalog() else {
                     return Ok(());
                 };
                 let mut mutation = MetadataMutation::new();
                 mutation.set_payload_catalog(catalog.to_vec());
-                let committed = self.metadata.commit(&expected, mutation).await;
+                let committed = self.metadata.commit(&base.revision, mutation).await;
                 if committed.is_ok() {
                     prepared.commit()?;
                 } else {

@@ -1324,6 +1324,7 @@ impl Drop for RetirementCleanup<'_> {
 }
 
 struct PreparedIndexCatalog {
+    parent: Option<Digest>,
     sidecars: BTreeMap<BlobId, u64>,
     changes: CatalogChanges,
     witness: IndexCatalogWitness,
@@ -1331,18 +1332,19 @@ struct PreparedIndexCatalog {
     background_install: Option<PreparedCatalogRebaseInstall>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PreparedCatalogInstallState {
-    /// The prepared local state is still eligible for installation.
     Eligible,
-    /// Root synchronization has superseded the prepared local state.
     Superseded,
+    // Preserve the synchronized root before speculative replay. If the
+    // candidate committed, a later generation already incorporates it and
+    // may have reversed individual operations. Only newer local writes
+    // should survive on top of that root.
+    Successor(Box<(Index, LazyCatalogOverlay)>),
 }
 
-/// The delta encoded at preparation capture remains replayable through candidate
-/// resolution. Synchronizing another root invalidates that candidate's local
-/// installation, even if its metadata commit subsequently succeeds.
+/// The prepared delta is visible until metadata acknowledges the candidate.
 struct PreparedCatalogReplay {
+    generation: u64,
     delta: Option<Bytes>,
     install_state: PreparedCatalogInstallState,
 }
@@ -2633,21 +2635,16 @@ impl PackedChunks {
         let Some(catalog) = catalog else {
             return Ok(());
         };
-        if let Some(reference) = external::ExternalCatalog::decode(catalog)?
-            && self.index_catalog.lock().unwrap().external == Some(reference)
+        let external = external::ExternalCatalog::decode(catalog)?;
+        let digest = external.map_or_else(|| Digest::from(blake3::hash(catalog)), |r| r.digest);
         {
-            return Ok(());
-        }
-        if self
-            .index_catalog
-            .lock()
-            .unwrap()
-            .root
-            .as_ref()
-            .and_then(|root| encode_delta_catalog(root).ok())
-            .is_some_and(|current| current.as_ref() == catalog)
-        {
-            return Ok(());
+            let current = self.index_catalog.lock().unwrap();
+            if current.root.is_some()
+                && current.external == external
+                && current.pointer_digest == Some(digest)
+            {
+                return Ok(());
+            }
         }
 
         let _rebuild = self.rebuild_lock.lock().await;
@@ -2678,6 +2675,10 @@ impl PackedChunks {
         let mut transition = self.catalog_transition.lock().unwrap();
         let mut current = self.index.write().unwrap();
         let pending = self.pending_catalog.lock().unwrap();
+        let successor = transition.as_ref().and_then(|prepared| {
+            (prepared.delta.is_some() && loaded.witness.generation > prepared.generation)
+                .then(|| Box::new((index.clone(), lazy.clone())))
+        });
         if let Some(delta) = transition
             .as_ref()
             .and_then(|prepared| prepared.delta.as_ref())
@@ -2704,7 +2705,10 @@ impl PackedChunks {
         self.catalog_run_indexes.lock().unwrap().clear();
         *self.index_catalog.lock().unwrap() = loaded.witness;
         if let Some(prepared) = transition.as_mut() {
-            prepared.install_state = PreparedCatalogInstallState::Superseded;
+            prepared.install_state = match successor {
+                Some(view) => PreparedCatalogInstallState::Successor(view),
+                None => PreparedCatalogInstallState::Superseded,
+            };
         }
         // Invalidate a background result only when the new root is installed,
         // including jobs armed while this synchronization waited to decode.
@@ -2720,11 +2724,14 @@ impl PackedChunks {
             None => super::PreparedCatalog::unchanged(),
             Some((state, catalog)) => {
                 let packed = self.clone();
-                super::PreparedCatalog::new(Some(catalog), move |outcome| {
+                let parent = state.parent;
+                let mut prepared = super::PreparedCatalog::new(Some(catalog), move |outcome| {
                     packed
                         .resolve_prepared_catalog(state, outcome)
                         .map_err(Into::into)
-                })
+                });
+                prepared.parent = parent;
+                prepared
             }
         };
         Ok(prepared.with_protection(pins))
@@ -2865,6 +2872,8 @@ impl PackedChunks {
                     None
                 } else {
                     *transition = Some(PreparedCatalogReplay {
+                        // Builders reject generation overflow before releasing checkpoint.
+                        generation: previous.generation.saturating_add(1),
                         delta: delta.clone(),
                         install_state: PreparedCatalogInstallState::Eligible,
                     });
@@ -3017,6 +3026,10 @@ impl PackedChunks {
         };
         witness.version = None;
         let prepared = PreparedIndexCatalog {
+            parent: previous
+                .external
+                .map(|r| Digest::from(blake3::hash(&r.encode())))
+                .or(previous.pointer_digest),
             sidecars,
             changes: preparation
                 .changes
@@ -3032,23 +3045,11 @@ impl PackedChunks {
 
     fn finish_prepared_catalog(
         self: &Arc<Self>,
-        mut prepared: PreparedIndexCatalog,
+        prepared: PreparedIndexCatalog,
         outcome: CatalogOutcome,
         install_state: PreparedCatalogInstallState,
     ) -> io::Result<()> {
-        if outcome == CatalogOutcome::Aborted
-            || install_state == PreparedCatalogInstallState::Superseded
-        {
-            if outcome == CatalogOutcome::Committed {
-                self.published_retirements
-                    .lock()
-                    .unwrap()
-                    .extend(std::mem::take(&mut prepared.changes.retirements));
-            }
-            // The synchronized view already contains the replayed bytes.
-            // Retain their descriptors for a merged publication instead of
-            // installing the candidate's old witness/rebase over that root.
-            // Sidecars stay pending for the same merged publication.
+        if outcome == CatalogOutcome::Aborted {
             self.pending_catalog
                 .lock()
                 .unwrap()
@@ -3064,6 +3065,30 @@ impl PackedChunks {
                 }
             }
             self.index_dirty.store(true, Ordering::Release);
+            return Ok(());
+        }
+
+        if !matches!(install_state, PreparedCatalogInstallState::Eligible) {
+            // Metadata acknowledged this batch. Never put its changes back
+            // into pending, even when a reader observed the commit first.
+            self.finish_sidecars(prepared.sidecars);
+            self.published_retirements
+                .lock()
+                .unwrap()
+                .extend(prepared.changes.retirements);
+            if let PreparedCatalogInstallState::Successor(synchronized) = install_state {
+                let (mut index, mut lazy) = *synchronized;
+                let mut current = self.index.write().unwrap();
+                let pending = self.pending_catalog.lock().unwrap();
+                if !pending.is_empty() {
+                    let delta = encode_index_mutations(&current, &pending)?;
+                    let decoded = decode_index_delta(&delta)?;
+                    lazy.apply(&decoded);
+                    apply_decoded_index_delta(&mut index, decoded);
+                }
+                *current = index;
+                *self.lazy_catalog.write().unwrap() = lazy;
+            }
             return Ok(());
         }
 
@@ -4075,17 +4100,12 @@ impl PackedChunks {
             let reference = base.map.packs[at];
             #[cfg(test)]
             self.pause_catalog_read().await;
-            let bytes = self.load_catalog_shard(reference).await?;
-            let mut shard = decode_pack_shard(&bytes, prefix, reference.entries)?;
-            let Some(entries) = shard.packs.remove(&pack) else {
-                return Ok(());
-            };
-            let pack_len = shard
-                .pack_lengths
-                .remove(&pack)
-                .ok_or_else(|| io::Error::other("catalog pack shard has no pack length"))?;
-            let dead = shard.tombstoned.remove(&pack);
-            let records = shard.tombstone_records.remove(&pack);
+            // The old shard can disappear while the read is in flight. Validate
+            // the selection before accepting a miss or propagating an error.
+            let result = self
+                .load_catalog_shard(reference)
+                .await
+                .and_then(|bytes| decode_pack_shard(&bytes, prefix, reference.entries));
             let mut index = self.index.write().unwrap();
             let lazy = self.lazy_catalog.read().unwrap();
             if index.packs.contains_key(&pack) || lazy.changed_packs.contains(&pack) {
@@ -4099,6 +4119,16 @@ impl PackedChunks {
             {
                 continue;
             }
+            let mut shard = result?;
+            let Some(entries) = shard.packs.remove(&pack) else {
+                return Ok(());
+            };
+            let pack_len = shard
+                .pack_lengths
+                .remove(&pack)
+                .ok_or_else(|| io::Error::other("catalog pack shard has no pack length"))?;
+            let dead = shard.tombstoned.remove(&pack);
+            let records = shard.tombstone_records.remove(&pack);
             if let Some(dead) = dead {
                 index.tombstoned.insert(pack, dead);
             }

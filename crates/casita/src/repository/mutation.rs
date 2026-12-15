@@ -176,7 +176,7 @@ where
     #[tracing::instrument(name = "repository.commit_payload_catalog", skip_all)]
     pub(super) async fn commit_payload_catalog_from(
         &self,
-        mut expected: Option<crate::RepositoryRevision>,
+        mut expected: Option<publication::PublicationBase>,
         protection: publication::Protection,
     ) -> Result<Option<CommitResult>, RepositoryError> {
         let _phase = CollectionPhase::new("catalog_commit");
@@ -187,16 +187,18 @@ where
         let mut retry = publication::PublicationRetry::new();
         loop {
             let _attempt = CollectionPhase::new("catalog_commit_attempt");
-            let revision = match expected.take() {
-                Some(revision) => revision,
-                None => self.synchronized_snapshot().await?.revision(),
+            let base = match expected.take() {
+                Some(base) => base,
+                None => publication::PublicationBase::from_snapshot(
+                    self.synchronized_snapshot().await?.as_ref(),
+                ),
             };
             let (guard, committed) = self
                 .publication
                 .commit(
                     state_commit.take(),
                     protection.clone(),
-                    revision,
+                    base,
                     None,
                     #[cfg(test)]
                     self.publication_profile.clone(),
@@ -1254,7 +1256,7 @@ where
                     // Release the metadata connection before committing, but move
                     // its catalog pin into the cancellation-safe publication task.
                     // The task keeps it until its storage work has settled.
-                    let expected_revision = snapshot.revision();
+                    let base = publication::PublicationBase::from_snapshot(snapshot.as_ref());
                     drop(snapshot);
                     let protection = Arc::new((self.protection.clone(), _snapshot_pin));
                     #[cfg(test)]
@@ -1265,7 +1267,7 @@ where
                             .commit_existing(
                                 state_commit.take(),
                                 protection,
-                                expected_revision,
+                                base.revision,
                                 mutation,
                             )
                             .await
@@ -1275,7 +1277,7 @@ where
                             .commit(
                                 state_commit.take(),
                                 protection,
-                                expected_revision,
+                                base,
                                 Some(mutation),
                                 #[cfg(test)]
                                 self.repository.publication_profile.clone(),

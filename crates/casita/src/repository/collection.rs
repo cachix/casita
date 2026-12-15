@@ -559,11 +559,16 @@ where
         // No sweep operation reads the mark snapshot. Release it before
         // publication can checkpoint the WAL; pins, the expected revision,
         // and the frozen retained sets protect the collection protocol.
-        drop(plan.logical.snapshot.take());
+        let mut base = publication::PublicationBase::from_snapshot(
+            plan.logical
+                .snapshot
+                .take()
+                .expect("mark snapshot")
+                .as_ref(),
+        );
         if plan.preview.logical_objects == 0 && plan.logical.pins.logical_prune.is_none() {
-            let revision = plan.logical.snapshot_revision;
             let (catalog_commit, removed) = self
-                .sweep_and_publish_catalog(&mut plan, force_reclaim, revision, None)
+                .sweep_and_publish_catalog(&mut plan, force_reclaim, base, None)
                 .await?;
             self.finish_payload_collection(&plan, force_reclaim).await?;
             self.reclaim_payload_metadata(&plan, force_reclaim).await?;
@@ -672,8 +677,10 @@ where
             Err(error) => return Err(error),
         };
 
+        // Logical pruning advances the revision without replacing the catalog.
+        base.revision = commit.revision;
         let (catalog_commit, removed) = self
-            .sweep_and_publish_catalog(&mut plan, force_reclaim, commit.revision, swept)
+            .sweep_and_publish_catalog(&mut plan, force_reclaim, base, swept)
             .await?;
         self.finish_payload_collection(&plan, force_reclaim).await?;
         self.reclaim_payload_metadata(&plan, force_reclaim).await?;
@@ -696,7 +703,7 @@ where
         &self,
         plan: &mut CollectionPlan,
         force_reclaim: bool,
-        revision: crate::RepositoryRevision,
+        base: publication::PublicationBase,
         mut removed: Option<CollectionPreview>,
     ) -> Result<(Option<CommitResult>, CollectionPreview), RepositoryError> {
         let result = async {
@@ -710,7 +717,7 @@ where
                         .await?,
                 );
             }
-            self.commit_payload_catalog_from(Some(revision), plan.logical.protection.clone())
+            self.commit_payload_catalog_from(Some(base), plan.logical.protection.clone())
                 .await
         }
         .await;
@@ -755,7 +762,7 @@ where
                     ));
                 }
                 let commit = self
-                    .commit_payload_catalog_from(Some(revision), plan.logical.protection.clone())
+                    .commit_payload_catalog_from(Some(base), plan.logical.protection.clone())
                     .await?;
                 pins.finish_prune(&fence).await?;
                 plan.sweep_pins = pins;

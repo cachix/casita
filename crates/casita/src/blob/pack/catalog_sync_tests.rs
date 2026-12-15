@@ -392,15 +392,6 @@ async fn catalog_sync_preserves_owned_candidate_and_later_changes() {
             )
             .await
             .unwrap();
-            let remote = PackedChunks::open_with_state_catalog(
-                objects.clone(),
-                base.clone(),
-                u64::MAX,
-                0,
-                &seed,
-            )
-            .await
-            .unwrap();
             let (first, first_bytes) = chunk(b"prepared local chunk");
             local.put(first.clone(), first_bytes.clone()).await.unwrap();
             local.unregister_manifest(removed);
@@ -412,6 +403,21 @@ async fn catalog_sync_preserves_owned_candidate_and_later_changes() {
             local.flush().await.unwrap();
             local.register_manifest(removed);
             local.unregister_manifest(transient);
+            // A successful CAS must be visible to a subsequent successful
+            // publisher, even when the local completion callback is delayed.
+            let remote = PackedChunks::open_with_state_catalog(
+                objects.clone(),
+                base.clone(),
+                u64::MAX,
+                0,
+                if outcome == "commit" {
+                    candidate.catalog().unwrap()
+                } else {
+                    &seed
+                },
+            )
+            .await
+            .unwrap();
             let (other, other_bytes) = chunk(b"independently committed chunk");
             remote
                 .put(other.clone(), other_bytes.clone())
@@ -571,16 +577,20 @@ async fn catalog_sync_invalidates_a_prepared_background_rebase() {
     let (first, bytes) = chunk(b"local chunk triggering rebase");
     writer.put(first.clone(), bytes.clone()).await.unwrap();
     let candidate = writer.prepare_catalog().await.unwrap();
-    let before = candidate.catalog().unwrap().to_vec();
     candidate.commit().unwrap();
     let mut maintenance = writer.take_catalog_maintenance().unwrap();
     maintenance.run().await.unwrap();
     let rebase = writer.prepare_catalog().await.unwrap();
     assert!(rebase.catalog().is_some());
-    let remote =
-        PackedChunks::open_with_state_catalog(objects.clone(), base.clone(), u64::MAX, 0, &before)
-            .await
-            .unwrap();
+    let remote = PackedChunks::open_with_state_catalog(
+        objects.clone(),
+        base.clone(),
+        u64::MAX,
+        0,
+        rebase.catalog().unwrap(),
+    )
+    .await
+    .unwrap();
     let (other, other_bytes) = chunk(b"remote chunk newer than ready rebase");
     remote
         .put(other.clone(), other_bytes.clone())
@@ -604,7 +614,7 @@ async fn catalog_sync_invalidates_a_prepared_background_rebase() {
         Some(other_bytes.clone())
     );
     let merged = writer.prepare_catalog().await.unwrap();
-    let catalog = merged.catalog().unwrap().to_vec();
+    assert!(merged.catalog().is_none(), "committed rebase was requeued");
     merged.commit().unwrap();
     let reader = PackedChunks::open_with_state_catalog(objects, base, u64::MAX, 0, &catalog)
         .await
@@ -1661,4 +1671,218 @@ async fn catalog_sync_materialization_reports_replacement_run_failure() {
             BTreeSet::from([new, local])
         );
     }
+}
+
+#[tokio::test]
+async fn catalog_sync_committed_removals_do_not_mask_later_reintroduction() {
+    for sharded in [false, true] {
+        for observe_successor in [false, true] {
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let base = Path::from("late-commit");
+            let id = BlobId::new(Digest::hash(b"manifest"));
+            let seed = seed_catalog(&objects, &base, sharded, id).await;
+            let local = PackedChunks::open_with_state_catalog(
+                objects.clone(),
+                base.clone(),
+                u64::MAX,
+                0,
+                &seed,
+            )
+            .await
+            .unwrap();
+            let (meta, data) = chunk(b"seed payload");
+            local.unregister_manifest(id);
+            local.delete_many(&[meta.digest]).await.unwrap();
+            local.finish_deletions(true).await.unwrap();
+            local.remove_sidecars([id]).unwrap();
+            let deletion = local.prepare_catalog().await.unwrap();
+            let deleted = deletion.catalog().unwrap().to_vec();
+
+            let remote = PackedChunks::open_with_state_catalog(
+                objects.clone(),
+                base.clone(),
+                u64::MAX,
+                0,
+                &deleted,
+            )
+            .await
+            .unwrap();
+            assert!(!remote.catalog_contains_manifest(id).await.unwrap());
+            assert!(remote.location(&meta.digest).await.unwrap().is_none());
+            remote.register_manifest(id);
+            remote.put(meta.clone(), data.clone()).await.unwrap();
+            let sidecar = Bytes::from_static(b"new root");
+            remote.put_sidecar(id, sidecar.clone()).await.unwrap();
+            let readd = remote.prepare_catalog().await.unwrap();
+            let latest = readd.catalog().unwrap().to_vec();
+            readd.commit().unwrap();
+
+            // The local callback is delayed until either its own root or
+            // the next root has already become visible to another reader.
+            let observed = if observe_successor { &latest } else { &deleted };
+            local
+                .synchronize_state_catalog(Some(observed))
+                .await
+                .unwrap();
+            let later = BlobId::new(Digest::hash(b"later local write"));
+            local.register_manifest(later);
+            deletion.commit().unwrap();
+            assert!(!local.has_pending_sidecars());
+            local
+                .synchronize_state_catalog(Some(&latest))
+                .await
+                .unwrap();
+            assert!(local.catalog_contains_manifest(id).await.unwrap());
+            assert_eq!(local.get(&meta.digest).await.unwrap(), Some(data.clone()));
+
+            let next = local.prepare_catalog().await.unwrap();
+            let catalog = next.catalog().unwrap().to_vec();
+            next.commit().unwrap();
+            let reader =
+                PackedChunks::open_with_state_catalog(objects, base, u64::MAX, 0, &catalog)
+                    .await
+                    .unwrap();
+            assert!(reader.catalog_contains_manifest(id).await.unwrap());
+            assert!(reader.catalog_contains_manifest(later).await.unwrap());
+            assert_eq!(reader.get(&meta.digest).await.unwrap(), Some(data));
+            assert_eq!(reader.sidecar(id, None).await.unwrap(), Some(sidecar));
+        }
+    }
+}
+
+#[tokio::test]
+async fn catalog_sync_retries_obsolete_pack_shard_failure() {
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let base = Path::from("obsolete-pack-shard");
+    let old = seed_catalog(&objects, &base, true, BlobId::new(Digest::hash(b"old"))).await;
+    let writer =
+        PackedChunks::open_with_state_catalog(objects.clone(), base.clone(), u64::MAX, 0, &old)
+            .await
+            .unwrap();
+    let (meta, _) = chunk(b"seed payload");
+    let pack = writer.location(&meta.digest).await.unwrap().unwrap().pack;
+    let shard = writer
+        .lazy_catalog
+        .read()
+        .unwrap()
+        .base
+        .as_ref()
+        .unwrap()
+        .map
+        .packs[0];
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    *writer.catalog_read_hook.lock().unwrap() = Some(FlushHandoffHook {
+        reached: tx,
+        resume: wait,
+    });
+    let hydrate = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.ensure_pack_loaded(pack).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    writer
+        .synchronize_state_catalog(Some(&PackedChunks::empty_state_catalog().unwrap()))
+        .await
+        .unwrap();
+    objects
+        .delete(&sharded_path(&base, INDEXES_KIND, &shard.digest))
+        .await
+        .unwrap();
+    resume.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), hydrate)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Selecting the damaged shard again must surface the storage error.
+    writer.synchronize_state_catalog(Some(&old)).await.unwrap();
+    assert_eq!(
+        writer.ensure_pack_loaded(pack).await.unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[tokio::test]
+async fn catalog_sync_stale_snapshot_during_publication_flush() {
+    use crate::{ChunkedBlobStore, metadata::MetadataStore, repository::Repository};
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("repo.db");
+    let state = crate::TursoMetadataStore::open(&database).await.unwrap();
+    let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let open = |objects: Arc<dyn ObjectStore>, catalog: Vec<u8>| async move {
+        ChunkedBlobStore::packed_with_catalog(
+            objects,
+            Path::from("late"),
+            1024,
+            crate::PackOptions {
+                target_size: u64::MAX,
+                cache_capacity: 0,
+            },
+            &catalog,
+        )
+        .await
+        .unwrap()
+    };
+    let repo = Repository::new(
+        open(
+            objects.clone(),
+            PackedChunks::empty_state_catalog().unwrap(),
+        )
+        .await,
+        state.clone(),
+    );
+    let session = repo.mutation_session().await.unwrap();
+    let a = session.stage_blob(b"A").await.unwrap();
+    session.publish_unrooted(vec![a]).await.unwrap();
+    let old_catalog = state
+        .snapshot()
+        .await
+        .unwrap()
+        .payload_catalog()
+        .unwrap()
+        .to_vec();
+    let _hold = repo.retention_hold().await.unwrap();
+    let b = session.stage_blob(b"B").await.unwrap();
+    let key_b = b.record().key().clone();
+    session.publish_unrooted(vec![b]).await.unwrap();
+    let c = session.stage_blob(b"C").await.unwrap();
+    let writer = repo.payloads().benchmark_packed();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    *writer.flush_handoff_hook.lock().unwrap() = Some(FlushHandoffHook {
+        reached: tx,
+        resume: wait,
+    });
+    let race = async {
+        rx.await.unwrap();
+        writer
+            .synchronize_state_catalog(Some(&old_catalog))
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (result, _) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(session.publish_unrooted(vec![c]), race)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let catalog = state
+        .snapshot()
+        .await
+        .unwrap()
+        .payload_catalog()
+        .unwrap()
+        .to_vec();
+    let reopened = Repository::new(open(objects, catalog).await, state);
+    let hold = reopened.retention_hold().await.unwrap();
+    let (_, mut reader) = hold.open_payload(&key_b).await.unwrap().unwrap();
+    let mut bytes = vec![];
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"B");
 }

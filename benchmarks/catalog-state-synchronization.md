@@ -23,14 +23,25 @@ state from the same version.
    and retries the current catalog while preserving intervening local changes.
    Successful and failed loads are both checked against the selected catalog.
    Storage and decoding failures propagate only while that catalog is current.
+4. **An older pinned reader could change the publisher's base during flush.**
+   The publisher keeps the fingerprint of the catalog from the same snapshot
+   as the expected metadata revision. Each packed candidate identifies its
+   parent using the exact bytes stored in metadata, including external root
+   descriptors. A mismatch aborts the candidate before submission, restores
+   the pending changes and retries from the expected snapshot. A revision
+   change goes through the normal stale-revision handling. Logical pruning
+   keeps the catalog intact while advancing the revision.
+5. **An acknowledged deletion could mask a subsequent re-upload.** A reader
+   can observe a commit before its callback runs. Only an abort restores
+   captured changes to the pending queue. A successful callback consumes
+   those changes and their sidecar serials and releases their retirements.
+   If a successor generation arrived during preparation, the writer keeps a
+   copy-on-write view of that root before speculative replay. On success it
+   restores this view with just the newer local changes. This preserves
+   subsequent writes to the same content address.
 
-If root synchronization occurs while a candidate is outstanding, resolving the
-candidate must not reinstall its old witness, map, or rebase. Its mutation
-descriptors are restored ahead of newer pending work for a merged publication.
-A successful metadata commit may release committed retirements; an abort keeps
-those retirements unpublished. Sidecars remain pending until included in the
-merged publication. Protected scoped readers retain their immutable selected
-catalog, independently of the writer's mutable view.
+Synchronization supersedes any outstanding local installation of a witness,
+map or rebase. Protected readers retain their selected immutable catalog.
 
 ## Locking rules
 
@@ -80,6 +91,9 @@ and fresh-reader checks.
 | Newly selected deferred runs | `catalog_sync_readers_materialize_newly_selected_runs` |
 | Empty replacement, cancellation during retry, and storage failures | `catalog_sync_materialization_retries_an_empty_replacement`, `catalog_sync_cancelled_materialization_retry_preserves_pending`, `catalog_sync_materialization_propagates_run_failures` |
 | Failed load from a replaced catalog and errors in its replacement | `catalog_sync_materialization_retries_obsolete_run_failures`, `catalog_sync_materialization_reports_replacement_run_failure` |
+| Reintroduced pack, manifest and sidecar | `catalog_sync_committed_removals_do_not_mask_later_reintroduction` |
+| Stale snapshot before preparation or during flush | `catalog_sync_stale_snapshot_before_catalog_only_publication`, `catalog_sync_stale_snapshot_during_publication_flush` |
+| Obsolete pack shard failure | `catalog_sync_retries_obsolete_pack_shard_failure` |
 | Stale hydration | `catalog_sync_does_not_install_stale_pack_hydration`, `catalog_sync_retries_run_hydration_from_a_replaced_base` |
 
 Run from the repository's configured development environment:
