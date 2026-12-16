@@ -412,7 +412,7 @@ async fn logical_mark_ignores_physical_growth_but_tracks_generations_and_objects
         let writer = store
             .register(DataPin {
                 scope: PinScope::Staging,
-                catalog: Some(b"new physical catalog".to_vec()),
+                catalog: Some(b"new physical catalog".to_vec().into()),
                 resources: resources("physical"),
             })
             .await
@@ -533,7 +533,7 @@ async fn duplicate_pins_preserve_marks_but_new_protection_invalidates_them() {
     for store in stores {
         let pin = DataPin {
             scope: PinScope::Snapshot { generation: 1 },
-            catalog: Some(b"catalog".to_vec()),
+            catalog: Some(b"catalog".to_vec().into()),
             resources: resources("payload"),
         };
         let original = store.register(pin.clone()).await.unwrap().unwrap();
@@ -562,7 +562,7 @@ async fn duplicate_pins_preserve_marks_but_new_protection_invalidates_them() {
                 ..pin.clone()
             },
             DataPin {
-                catalog: Some(b"new catalog".to_vec()),
+                catalog: Some(b"new catalog".to_vec().into()),
                 ..pin.clone()
             },
             DataPin {
@@ -607,7 +607,7 @@ async fn empty_writer_churn_does_not_hide_first_protection_or_catalogs() {
         // GC must retain. Only an entirely empty staging pin is irrelevant.
         for pin in [
             DataPin {
-                catalog: Some(b"catalog".to_vec()),
+                catalog: Some(b"catalog".to_vec().into()),
                 ..idle.clone()
             },
             DataPin {
@@ -942,7 +942,7 @@ async fn post_prune_read_scopes_do_not_wait_for_unrelated_physical_deletion() {
     ] {
         let pin = DataPin {
             scope,
-            catalog: Some(b"post-prune catalog".to_vec()),
+            catalog: Some(b"post-prune catalog".to_vec().into()),
             resources: BTreeSet::new(),
         };
         let token = store.register(pin.clone()).await.unwrap().unwrap();
@@ -1177,7 +1177,7 @@ async fn codec_roundtrip_and_all_truncations_fail_closed() {
     memory
         .register(DataPin {
             scope: PinScope::Closures(BTreeSet::from([ObjectKey::blob(BlobId::new(digest))])),
-            catalog: Some(b"catalog".to_vec()),
+            catalog: Some(b"catalog".to_vec().into()),
             resources: BTreeSet::from([
                 PinResource::Blob(BlobId::new(digest)),
                 PinResource::Chunk(ChunkId::new(digest)),
@@ -1464,7 +1464,7 @@ async fn metadata_pins_enter_prune_without_admitting_payloads_or_claimed_files()
                 ..staging("payload")
             },
             DataPin {
-                catalog: Some(b"payload catalog".to_vec()),
+                catalog: Some(b"payload catalog".to_vec().into()),
                 ..metadata("checkpoint")
             },
         ] {

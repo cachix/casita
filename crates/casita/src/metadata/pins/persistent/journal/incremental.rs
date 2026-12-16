@@ -804,7 +804,7 @@ mod tests {
         let additions = BTreeSet::from([
             PinResource::StorageObject("retained/0".into()),
             PinResource::StorageObject("new".into()),
-            PinResource::Catalog(vec![1, 2, 3]),
+            PinResource::Catalog(vec![1, 2, 3].into()),
             PinResource::MetadataObject("new".into()),
         ]);
         for token in [&token_a, &token_b, &token_a] {

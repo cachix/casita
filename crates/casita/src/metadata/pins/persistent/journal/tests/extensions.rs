@@ -58,7 +58,7 @@ fn extension_frames_reject_truncation_invalid_targets_and_replacement_fields() {
         BTreeMap::from([(
             token.clone(),
             DataPin {
-                catalog: Some(vec![1]),
+                catalog: Some(vec![1].into()),
                 ..staging("new")
             },
         )]),
@@ -105,7 +105,7 @@ fn extension_frames_reject_truncation_invalid_targets_and_replacement_fields() {
     assert!(apply(&mut state.clone(), &invalid_globals, EXTENSION_FRAME).is_err());
 
     // One token cannot have both a replacement and an extension in one frame.
-    next.pins.get_mut(&token).unwrap().catalog = Some(vec![2]);
+    next.pins.get_mut(&token).unwrap().catalog = Some(vec![2].into());
     let mut changes = Changes::new(state.revision);
     changes.absorb(&Touched::diff(&state, &next));
     let mut conflicting = changes.encode(&next).unwrap();
@@ -143,7 +143,7 @@ fn grouped_full_records_subsume_earlier_and_later_additions() {
         let (touched, _) = apply(&mut state, &bytes, EXTENSION_FRAME).unwrap();
         changes.absorb(&touched);
         let prior = state.clone();
-        state.pins.get_mut(&token).unwrap().catalog = Some(vec![1, 2, 3]);
+        state.pins.get_mut(&token).unwrap().catalog = Some(vec![1, 2, 3].into());
         state.revision += 1;
         changes.absorb(&Touched::diff(&prior, &state));
         let bytes = extension_body(&state, BTreeMap::from([(token.clone(), staging("last"))]));

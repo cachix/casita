@@ -1958,7 +1958,7 @@ async fn benchmark_scoped_catalog() {
                     scope: PinScope::Snapshot {
                         generation: decode_delta_catalog(selected).unwrap().generation,
                     },
-                    catalog: Some(selected.clone()),
+                    catalog: Some(selected.clone().into()),
                     resources: BTreeSet::new(),
                 },
             )

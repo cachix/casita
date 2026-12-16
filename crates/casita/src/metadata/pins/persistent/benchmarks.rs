@@ -232,7 +232,9 @@ async fn benchmark_durable_ledger() {
                 let store = &store;
                 async move {
                     let resource = if publication {
-                        PinResource::Catalog(format!("catalog/{iteration}/{writer}").into_bytes())
+                        PinResource::Catalog(
+                            format!("catalog/{iteration}/{writer}").into_bytes().into(),
+                        )
                     } else {
                         PinResource::StorageObject(format!("pack/{iteration}/{writer}"))
                     };

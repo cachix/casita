@@ -152,7 +152,9 @@ impl Publication {
                 let snapshot = metadata.snapshot().await?;
                 let mut resources = snapshot.retention_resources();
                 if let Some(catalog) = snapshot.payload_catalog() {
-                    resources.insert(crate::metadata::PinResource::Catalog(catalog.to_vec()));
+                    resources.insert(crate::metadata::PinResource::Catalog(
+                        catalog.to_vec().into(),
+                    ));
                 }
                 pin.protect(resources).await?;
                 let current = metadata.snapshot().await?;

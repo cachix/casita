@@ -11,6 +11,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::MetadataError;
+use crate::blob::Catalog;
 use crate::{BlobId, ChunkId, ObjectKey};
 
 mod codec;
@@ -47,7 +48,7 @@ pub enum PinResource {
     /// A committed logical object and its closure used by a staging operation.
     Object(ObjectKey),
     /// An additional immutable catalog read during a long-running operation.
-    Catalog(Vec<u8>),
+    Catalog(Catalog),
     /// Immutable metadata-backend path used by a lazy logical snapshot.
     /// Distinct from payload paths even when the backends share a namespace.
     MetadataObject(String),
@@ -92,7 +93,7 @@ impl std::str::FromStr for PinToken {
 pub struct DataPin {
     pub scope: PinScope,
     /// The immutable physical catalog used by this operation, if any.
-    pub catalog: Option<Vec<u8>>,
+    pub catalog: Option<Catalog>,
     pub resources: BTreeSet<PinResource>,
 }
 

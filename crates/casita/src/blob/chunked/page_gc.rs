@@ -116,17 +116,17 @@ impl ChunkedBlobStore {
                     let mut catalogs = BTreeSet::new();
                     for pin in current.pins.values() {
                         if let Some(catalog) = &pin.catalog {
-                            catalogs.insert(catalog.as_slice());
+                            catalogs.insert(catalog);
                         }
                         for resource in &pin.resources {
                             if let PinResource::Catalog(catalog) = resource {
-                                catalogs.insert(catalog.as_slice());
+                                catalogs.insert(catalog);
                             }
                         }
                     }
                     for catalog in catalogs {
                         let mut roots =
-                            packed.sidecar_roots(Some(catalog), pages::DESCRIPTOR_BYTES);
+                            packed.sidecar_roots(Some(catalog.as_bytes()), pages::DESCRIPTOR_BYTES);
                         while let Some(bytes) = roots.try_next().await? {
                             if let Some(root) = Root::decode(&bytes)? {
                                 pages.mark(root, &mut live).await?;

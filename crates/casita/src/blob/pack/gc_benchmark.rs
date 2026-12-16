@@ -121,7 +121,7 @@ async fn benchmark_held_catalog_gc() {
     let catalogs: BTreeSet<_> = inventory
         .pins
         .values()
-        .filter_map(|pin| pin.catalog.as_deref())
+        .filter_map(|pin| pin.catalog.as_ref().map(Catalog::as_bytes))
         .collect();
     assert_eq!(
         catalogs.len(),

@@ -2031,12 +2031,12 @@ impl PackedChunks {
         let mut retained = HashSet::new();
         for pin in inventory.pins.values() {
             if let Some(catalog) = &pin.catalog {
-                catalogs.insert(catalog.as_slice());
+                catalogs.insert(catalog);
             }
             for resource in &pin.resources {
                 match resource {
                     crate::metadata::PinResource::Catalog(catalog) => {
-                        catalogs.insert(catalog.as_slice());
+                        catalogs.insert(catalog);
                     }
                     crate::metadata::PinResource::StorageObject(path) => {
                         retained.insert(Path::from(path.as_str()));
@@ -2154,13 +2154,13 @@ impl PackedChunks {
 
     async fn mark_catalog_payloads(
         &self,
-        catalog: &[u8],
+        catalog: &Catalog,
         retained: &mut HashSet<Path>,
         shards: &mut PayloadShardMarks,
     ) -> io::Result<()> {
         let loaded = self
             .decode_v1_index_catalog(
-                catalog,
+                catalog.as_bytes(),
                 UpdateVersion {
                     e_tag: None,
                     version: None,
@@ -4955,7 +4955,7 @@ impl PackedChunks {
     #[tracing::instrument(name = "blob.pack_index.reclaim", skip_all, fields(pinned_catalogs = pinned_catalogs.len()))]
     pub(crate) async fn reclaim_catalog_objects(
         &self,
-        pinned_catalogs: &[Bytes],
+        pinned_catalogs: &[Catalog],
     ) -> io::Result<CatalogReclaimStats> {
         self.reclaim_catalog_objects_inner(pinned_catalogs, None)
             .await
@@ -4993,11 +4993,11 @@ impl PackedChunks {
         let mut catalogs = BTreeSet::new();
         for pin in inventory.pins.values() {
             if let Some(catalog) = &pin.catalog {
-                catalogs.insert(Bytes::copy_from_slice(catalog));
+                catalogs.insert(catalog.clone());
             }
             for resource in &pin.resources {
                 if let crate::metadata::PinResource::Catalog(catalog) = resource {
-                    catalogs.insert(Bytes::copy_from_slice(catalog));
+                    catalogs.insert(catalog.clone());
                 }
             }
         }
@@ -5012,7 +5012,7 @@ impl PackedChunks {
 
     async fn reclaim_catalog_objects_inner(
         &self,
-        pinned_catalogs: &[Bytes],
+        pinned_catalogs: &[Catalog],
         pin_mark: Option<&CatalogPinMark>,
     ) -> io::Result<CatalogReclaimStats> {
         const DELETE_BATCH: usize = 1_000;
@@ -5040,7 +5040,8 @@ impl PackedChunks {
             self.mark_catalog_objects(current, &mut retained).await?;
         }
         for catalog in pinned_catalogs {
-            self.mark_catalog_objects(catalog, &mut retained).await?;
+            self.mark_catalog_objects(catalog.as_bytes(), &mut retained)
+                .await?;
         }
 
         let retained_paths: HashSet<_> = pin_mark
@@ -7474,7 +7475,7 @@ mod tests {
                     scope: PinScope::Snapshot {
                         generation: u64::MAX,
                     },
-                    catalog: Some(held_catalog),
+                    catalog: Some(held_catalog.into()),
                     resources: BTreeSet::new(),
                 })
                 .await
@@ -8730,7 +8731,7 @@ mod tests {
             ledger.clone(),
             DataPin {
                 scope: PinScope::Snapshot { generation: 0 },
-                catalog: Some(catalog.clone()),
+                catalog: Some(catalog.clone().into()),
                 resources: BTreeSet::new(),
             },
         )
@@ -8815,7 +8816,7 @@ mod tests {
             ledger.clone(),
             DataPin {
                 scope: PinScope::Snapshot { generation: 7 },
-                catalog: Some(catalog.to_vec()),
+                catalog: Some(catalog.to_vec().into()),
                 resources: BTreeSet::new(),
             },
         )
@@ -8827,7 +8828,7 @@ mod tests {
             ledger.clone(),
             DataPin {
                 scope: PinScope::Snapshot { generation: 7 },
-                catalog: Some(catalog.to_vec()),
+                catalog: Some(catalog.to_vec().into()),
                 resources: BTreeSet::new(),
             },
         )
@@ -8855,7 +8856,7 @@ mod tests {
             ledger.clone(),
             DataPin {
                 scope: PinScope::Snapshot { generation: 7 },
-                catalog: Some(empty.to_vec()),
+                catalog: Some(empty.to_vec().into()),
                 resources: BTreeSet::new(),
             },
         )
@@ -9033,7 +9034,7 @@ mod tests {
                 ledger,
                 crate::metadata::DataPin {
                     scope: crate::metadata::PinScope::Snapshot { generation: 3 },
-                    catalog: Some(selected.to_vec()),
+                    catalog: Some(selected.to_vec().into()),
                     resources: BTreeSet::new(),
                 },
             )
@@ -10065,7 +10066,7 @@ mod tests {
                     scope: PinScope::Snapshot {
                         generation: u64::MAX,
                     },
-                    catalog: Some(catalog),
+                    catalog: Some(catalog.into()),
                     resources: BTreeSet::new(),
                 })
                 .await
@@ -10295,7 +10296,7 @@ mod tests {
         let pin = ledger
             .register(DataPin {
                 scope: PinScope::Staging,
-                catalog: Some(catalog.clone()),
+                catalog: Some(catalog.clone().into()),
                 resources: BTreeSet::new(),
             })
             .await
@@ -10800,7 +10801,8 @@ mod tests {
                     runs: BTreeMap::new(),
                     deltas: vec![encode_index_mutations(&inline, &mutations).unwrap()],
                 })
-                .unwrap(),
+                .unwrap()
+                .into(),
             );
         }
         assert!(
@@ -10891,7 +10893,7 @@ mod tests {
             .unwrap();
             assert!(
                 writer
-                    .mark_catalog_payloads(&catalog, &mut retained, &mut shards)
+                    .mark_catalog_payloads(&Catalog::from(catalog), &mut retained, &mut shards)
                     .await
                     .is_err(),
                 "{fault}"
@@ -11010,7 +11012,7 @@ mod tests {
                     scope: PinScope::Snapshot {
                         generation: u64::MAX,
                     },
-                    catalog: Some(catalog.to_vec()),
+                    catalog: Some(catalog.to_vec().into()),
                     resources: BTreeSet::new(),
                 })
                 .await
@@ -11323,7 +11325,7 @@ mod tests {
         let invalid_pin = Bytes::from_static(b"truncated pinned catalog");
         assert!(
             writer
-                .reclaim_catalog_objects(&[invalid_pin])
+                .reclaim_catalog_objects(&[invalid_pin.into()])
                 .await
                 .is_err()
         );
@@ -11344,7 +11346,7 @@ mod tests {
         let pin = ledger
             .register(DataPin {
                 scope: PinScope::Staging,
-                catalog: Some(old_catalog.clone()),
+                catalog: Some(old_catalog.clone().into()),
                 resources: BTreeSet::from([PinResource::StorageObject(candidate_path.to_string())]),
             })
             .await
@@ -11387,7 +11389,7 @@ mod tests {
                 scope: PinScope::Staging,
                 catalog: None,
                 resources: BTreeSet::from([
-                    PinResource::Catalog(old_catalog.clone()),
+                    PinResource::Catalog(old_catalog.clone().into()),
                     PinResource::StorageObject(candidate_path.to_string()),
                 ]),
             })
