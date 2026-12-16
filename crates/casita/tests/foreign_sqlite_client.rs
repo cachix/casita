@@ -474,3 +474,40 @@ fn assert_restart_required(error: &RepositoryError) {
     );
     assert_eq!(error.retry_disposition(), RetryDisposition::Never);
 }
+
+/// Exercise the real object-store wrapper around a refused loose deletion.
+#[tokio::test]
+async fn a_refused_loose_blob_deletion_reports_the_metadata_error() {
+    use casita::experimental::{BlobGc as _, ChunkedBlobStore, TursoMetadataStore};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let blobs = path.join("blobs");
+    std::fs::create_dir(&blobs).unwrap();
+    let repository = Repository::new(
+        ChunkedBlobStore::local(blobs).unwrap(),
+        TursoMetadataStore::open(path.join("casita.sqlite"))
+            .await
+            .unwrap(),
+    );
+    let mutation = repository.mutation_session().await.unwrap();
+    let object = mutation.stage_blob(FIRST).await.unwrap();
+    let payload = object.record().payload();
+    std::fs::remove_file(wal(path)).unwrap();
+
+    let error = RepositoryError::from(
+        repository
+            .payloads()
+            .delete_blob(&payload)
+            .await
+            .unwrap_err(),
+    );
+    assert_restart_required(&error);
+    assert!(
+        matches!(&error, RepositoryError::Metadata(MetadataError::DatabaseReplaced { path: replaced })
+        if *replaced == wal(path)),
+        "{error:?}"
+    );
+    drop(mutation);
+    close(repository).await;
+}

@@ -300,7 +300,7 @@ pub struct CommitResult {
 }
 
 /// Failures at the revisioned logical-state boundary.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MetadataError {
     /// Active database readers or writers prevent maintenance from completing.
