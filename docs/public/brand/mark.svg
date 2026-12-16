@@ -1,1 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" role="img" aria-label="Casita root house"><defs><mask id="tree-cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="120" height="120"><rect width="120" height="120" fill="white"/><g fill="none" stroke="black" stroke-width="5.5" stroke-linecap="round"><path d="M60 48V60C60 71 39 66 39 79V85M60 60C60 71 81 66 81 79V85"/></g><g fill="black"><circle cx="60" cy="48" r="8.5"/><circle cx="39" cy="85" r="8.5"/><circle cx="81" cy="85" r="8.5"/></g></mask></defs><path mask="url(#tree-cutout)" d="M12 47 60 9 108 47V108H12Z"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 16 16" role="img" aria-label="Casita root house">
+  <defs>
+    <mask id="tree" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+      <rect width="16" height="16" fill="white"/>
+      <path d="M8 5.5V8.7L4.5 11.5M8 8.7L11.5 11.5" fill="none" stroke="black" stroke-width="1.4" stroke-linejoin="round"/>
+      <circle cx="8" cy="5.5" r="1.6" fill="black"/>
+      <circle cx="4.5" cy="11.5" r="1.5" fill="black"/>
+      <circle cx="11.5" cy="11.5" r="1.5" fill="black"/>
+    </mask>
+  </defs>
+  <path fill="#CE422B" mask="url(#tree)" d="M1 7.03Q1 6.52 1.41 6.2L7.35 1.45Q8 .93 8.65 1.45L14.59 6.2Q15 6.52 15 7.03V14Q15 15 14 15H2Q1 15 1 14Z"/>
+</svg>

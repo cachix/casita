@@ -1,33 +1,28 @@
 # Casita branding
 
-Approved direction: **Root House with the lowercase Casita companion wordmark**
-from Obrador, with Rust-orange accents (September 2026). Use this identity for
-the docs and future Casita surfaces.
+Use the **Rust-orange Root House with the custom lowercase Casita wordmark**
+for the docs and future Casita surfaces.
 
 ## Logo
 
-The Rust-orange house contains a transparent Merkle tree: one circular root,
-two circular children, and smooth symmetric branches. The wordmark reads
-**casita** in lowercase charcoal lettering (near-white on dark backgrounds).
-The horizontal logo uses the compact house artwork so its tree remains clear
-at small sizes. Preserve the exported proportions, spacing, and cutouts.
+The house has softly rounded corners and a transparent Merkle tree with one
+circular root and two circular children. The straight branches and the angled
+top of the **t** echo the pitch of the roof.
 
-The wordmark uses outlined Righteous Regular lettering, matching the Casita
-companion logo in Obrador's build diagram. The SVGs come from the Obrador
-repository's `docs/public/brand/casita-logo.svg` and `casita-logo-dark.svg`.
-Righteous Regular is by Astigmatic; Obrador bundles its SIL Open Font License
-at `design/brand/fonts/Righteous-OFL.txt`.
-Use the outlined SVGs rather than approximating the wordmark with a font.
+The wordmark reads **casita** in custom charcoal lettering (near-white on dark
+backgrounds). Use the outlined SVGs to preserve the letterforms, tree cutouts,
+and 18-unit gap between the house and wordmark in the 354 × 120 artwork.
 
 Canonical assets live in `docs/public/brand/`:
 
 - `logo.svg`: primary horizontal logo.
 - `logo-dark.svg`: reversed logo for dark backgrounds.
 - `logo-mono.svg` and `logo-mono-dark.svg`: single-color horizontal logos.
-- `mark.svg` and `mark-dark.svg`: standalone detailed house.
+- `mark.svg` and `mark-dark.svg`: standalone house for light and dark backgrounds.
 
-`docs/public/favicon.svg` uses the compact house from the horizontal logo,
-with the matching Rust-orange color for light and dark browser themes.
+All variants share the same house outline and tree cutout. The slightly
+larger root and thick branches keep the tree legible at 16 px.
+`docs/public/favicon.svg` switches Rust-orange shades with the browser theme.
 
 Preserve the SVGs' clear space and intrinsic aspect ratio. Do not crop,
 stretch, add shadows, or place them inside another badge. Use the standalone
