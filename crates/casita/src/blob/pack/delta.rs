@@ -20,6 +20,7 @@ pub(super) const DELTA_INVENTORY: &[u8] = b"casita index delta patch v1\0";
 const MAX_INLINE_DELTAS: usize = 1024;
 pub(super) const MAX_INLINE_DELTA_BYTES: usize = 1024 * 1024;
 const MAX_SHARD_BITS: u8 = 24;
+const CATALOG_HEADER_LEN: usize = 8 + 8 + DIGEST_LEN;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CatalogBase<C = Bytes> {
@@ -527,68 +528,64 @@ impl EncodedCatalogBase<'_> {
     }
 }
 
-fn delta_catalog_checksum(
+/// The v1 checksum includes the run count but excludes the delta count.
+struct CatalogChecksumInput<'a> {
     generation: u64,
-    base: EncodedCatalogBase<'_>,
-    runs: &BTreeMap<u8, CatalogRunRef>,
-    deltas: &[Bytes],
-) -> Digest {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"casita pack catalog root v1\0");
-    hasher.update(&generation.to_le_bytes());
-    base.update_checksum(&mut hasher);
-    let mut encoded_runs = Vec::new();
-    append_run_refs(&mut encoded_runs, runs);
-    hasher.update(&encoded_runs);
-    for delta in deltas {
-        hasher.update(&(delta.len() as u64).to_le_bytes());
-        hasher.update(delta);
+    base: EncodedCatalogBase<'a>,
+    runs: &'a [u8],
+    deltas: &'a [u8],
+}
+
+impl CatalogChecksumInput<'_> {
+    fn checksum(self) -> Digest {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"casita pack catalog root v1\0");
+        hasher.update(&self.generation.to_le_bytes());
+        self.base.update_checksum(&mut hasher);
+        hasher.update(self.runs);
+        hasher.update(self.deltas);
+        Digest::from(hasher.finalize())
     }
-    Digest::from(hasher.finalize())
 }
 
 pub(super) fn encode_delta_catalog(catalog: &DeltaCatalog) -> io::Result<Bytes> {
     if catalog.generation == 0 {
         return Err(io::Error::other("invalid delta catalog generation"));
     }
-    if catalog.deltas.len() > MAX_INLINE_DELTAS
-        || catalog
-            .deltas
-            .iter()
-            .map(|delta| 8 + delta.len())
-            .fold(0_usize, usize::saturating_add)
-            > MAX_INLINE_DELTA_BYTES
-    {
+    let delta_bytes = catalog
+        .deltas
+        .iter()
+        .map(|delta| 8 + delta.len())
+        .fold(0_usize, usize::saturating_add);
+    if catalog.deltas.len() > MAX_INLINE_DELTAS || delta_bytes > MAX_INLINE_DELTA_BYTES {
         return Err(io::Error::other("pack catalog delta chain is too large"));
     }
     validate_run_refs(catalog.generation, &catalog.runs, catalog.deltas.len())?;
-    let mut encoded_base = Vec::new();
-    encode_catalog_base(&catalog.base, &mut encoded_base)?;
-    let checksum = delta_catalog_checksum(
-        catalog.generation,
-        EncodedCatalogBase(&encoded_base),
-        &catalog.runs,
-        &catalog.deltas,
-    );
-    let checksum = sidecar_checksum(checksum, catalog.sidecars);
-    let capacity = 8
+    let base_bytes = match &catalog.base {
+        CatalogBase::Inline(checkpoint) => 1 + 8 + checkpoint.len(),
+        CatalogBase::Checkpoint(_) => 1 + DIGEST_LEN,
+        CatalogBase::Sharded { .. } => 1 + DIGEST_LEN + 1,
+    };
+    const RUN_HEADER_LEN: usize = 1 + DIGEST_LEN + 8 + 8 + 8 + 1;
+    const QUERY_HEADER_LEN: usize = 8 + 8 + DIGEST_LEN + 8;
+    let run_bytes = catalog
+        .runs
+        .values()
+        .map(|run| {
+            RUN_HEADER_LEN
+                + run
+                    .query
+                    .as_ref()
+                    .map_or(0, |query| QUERY_HEADER_LEN + query.routing.len())
+        })
+        .sum::<usize>();
+    let capacity = CATALOG_HEADER_LEN
+        + base_bytes
         + 8
-        + DIGEST_LEN
-        + encoded_base.len()
+        + run_bytes
         + 8
-        + catalog.runs.len() * (1 + DIGEST_LEN + 8 + 8 + 8 + 1 + 8 + 8 + DIGEST_LEN + 8)
-        + catalog
-            .runs
-            .values()
-            .filter_map(|run| run.query.as_ref())
-            .map(|query| query.routing.len())
-            .sum::<usize>()
-        + 8
-        + catalog
-            .deltas
-            .iter()
-            .map(|delta| 8 + delta.len())
-            .sum::<usize>();
+        + delta_bytes
+        + catalog.sidecars.map_or(0, |_| DIGEST_LEN);
     let mut bytes = Vec::with_capacity(capacity);
     bytes.extend_from_slice(if catalog.sidecars.is_some() {
         &INDEX_CATALOG_MAGIC_V2
@@ -596,17 +593,30 @@ pub(super) fn encode_delta_catalog(catalog: &DeltaCatalog) -> io::Result<Bytes> 
         &INDEX_CATALOG_MAGIC_V1
     });
     bytes.extend_from_slice(&catalog.generation.to_le_bytes());
-    bytes.extend_from_slice(checksum.as_bytes());
-    bytes.extend_from_slice(&encoded_base);
+    bytes.resize(CATALOG_HEADER_LEN, 0);
+    encode_catalog_base(&catalog.base, &mut bytes)?;
+    let runs_start = bytes.len();
     append_run_refs(&mut bytes, &catalog.runs);
+    let runs_end = bytes.len();
     bytes.extend_from_slice(&(catalog.deltas.len() as u64).to_le_bytes());
+    let deltas_start = bytes.len();
     for delta in &catalog.deltas {
         bytes.extend_from_slice(&(delta.len() as u64).to_le_bytes());
         bytes.extend_from_slice(delta);
     }
+    let checksum = CatalogChecksumInput {
+        generation: catalog.generation,
+        base: EncodedCatalogBase(&bytes[CATALOG_HEADER_LEN..runs_start]),
+        runs: &bytes[runs_start..runs_end],
+        deltas: &bytes[deltas_start..],
+    }
+    .checksum();
+    let checksum = sidecar_checksum(checksum, catalog.sidecars);
+    bytes[16..CATALOG_HEADER_LEN].copy_from_slice(checksum.as_bytes());
     if let Some(root) = catalog.sidecars {
         bytes.extend_from_slice(root.as_bytes());
     }
+    debug_assert_eq!(bytes.len(), capacity);
     Ok(bytes.into())
 }
 
@@ -643,8 +653,7 @@ fn decode_catalog_with_checkpoint<C>(
     bytes: &[u8],
     checkpoint: impl FnOnce(&[u8]) -> C,
 ) -> io::Result<DeltaCatalog<C>> {
-    const HEADER_LEN: usize = 8 + 8 + DIGEST_LEN;
-    if bytes.len() < HEADER_LEN
+    if bytes.len() < CATALOG_HEADER_LEN
         || (bytes[..8] != INDEX_CATALOG_MAGIC_V1 && bytes[..8] != INDEX_CATALOG_MAGIC_V2)
     {
         return Err(io::Error::other("invalid delta catalog"));
@@ -653,16 +662,19 @@ fn decode_catalog_with_checkpoint<C>(
     if generation == 0 {
         return Err(io::Error::other("invalid delta catalog generation"));
     }
-    let expected = Digest::try_from(&bytes[16..HEADER_LEN]).map_err(io::Error::other)?;
-    let mut at = HEADER_LEN;
+    let expected = Digest::try_from(&bytes[16..CATALOG_HEADER_LEN]).map_err(io::Error::other)?;
+    let mut at = CATALOG_HEADER_LEN;
     let base = decode_catalog_base(bytes, &mut at, checkpoint)?;
     // Every base tag has one canonical wire encoding. Hash that slice in place.
-    let encoded_base = EncodedCatalogBase(&bytes[HEADER_LEN..at]);
+    let encoded_base = EncodedCatalogBase(&bytes[CATALOG_HEADER_LEN..at]);
+    let runs_start = at;
     let run_count = take_index_count(bytes, &mut at, 1 + DIGEST_LEN + 8 + 8 + 8)?;
     if run_count > 32 {
         return Err(io::Error::other("pack catalog has too many run references"));
     }
     let mut runs = BTreeMap::new();
+    let mut ordered = true;
+    let mut previous_level = None;
     for _ in 0..run_count {
         let level = take_index_bytes(bytes, &mut at, 1)?[0];
         let run = CatalogRunRef {
@@ -690,11 +702,15 @@ fn decode_catalog_with_checkpoint<C>(
                 _ => return Err(io::Error::other("invalid catalog run query flag")),
             },
         };
+        ordered &= previous_level.is_none_or(|last| last < level);
+        previous_level = Some(level);
         if runs.insert(level, run).is_some() {
             return Err(io::Error::other("duplicate catalog run level"));
         }
     }
+    let runs_end = at;
     let count = take_index_count(bytes, &mut at, 8 + 8)?;
+    let deltas_start = at;
     if count > MAX_INLINE_DELTAS {
         return Err(io::Error::other("pack catalog has too many deltas"));
     }
@@ -711,6 +727,7 @@ fn decode_catalog_with_checkpoint<C>(
             bytes, &mut at, len,
         )?));
     }
+    let encoded_deltas = &bytes[deltas_start..at];
     let sidecars = if bytes[..8] == INDEX_CATALOG_MAGIC_V2 {
         Some(
             Digest::try_from(take_index_bytes(bytes, &mut at, DIGEST_LEN)?)
@@ -723,11 +740,22 @@ fn decode_catalog_with_checkpoint<C>(
         return Err(io::Error::other("trailing bytes in delta catalog"));
     }
     validate_run_refs(generation, &runs, deltas.len())?;
-    if sidecar_checksum(
-        delta_catalog_checksum(generation, encoded_base, &runs, &deltas),
-        sidecars,
-    ) != expected
-    {
+    // Legacy readers checksum runs in level order even if stored out of order.
+    let mut canonical_runs = Vec::new();
+    let encoded_runs = if ordered {
+        &bytes[runs_start..runs_end]
+    } else {
+        append_run_refs(&mut canonical_runs, &runs);
+        &canonical_runs
+    };
+    let checksum = CatalogChecksumInput {
+        generation,
+        base: encoded_base,
+        runs: encoded_runs,
+        deltas: encoded_deltas,
+    }
+    .checksum();
+    if sidecar_checksum(checksum, sidecars) != expected {
         return Err(io::Error::other("delta catalog checksum mismatch"));
     }
     Ok(DeltaCatalog {
@@ -973,6 +1001,49 @@ mod tests {
         };
 
         assert!(encode_delta_catalog(&catalog).is_err());
+    }
+
+    #[test]
+    fn legacy_unordered_runs_use_the_canonical_checksum() {
+        let run = |generation: u64| CatalogRunRef {
+            digest: Digest::from(blake3::hash(&generation.to_le_bytes())),
+            first_generation: generation,
+            last_generation: generation,
+            encoded_bytes: 1,
+            query: None,
+        };
+        let catalog = DeltaCatalog {
+            sidecars: None,
+            generation: 3,
+            base: CatalogBase::Inline(Bytes::new()),
+            runs: BTreeMap::from([(0, run(2)), (1, run(1))]),
+            deltas: vec![
+                encode_index_mutations(&Index::default(), &IndexMutations::default()).unwrap(),
+            ],
+        };
+        let mut bytes = encode_delta_catalog(&catalog).unwrap().to_vec();
+        let mut base = Vec::new();
+        encode_catalog_base(&catalog.base, &mut base).unwrap();
+        let mut runs = Vec::new();
+        append_run_refs(&mut runs, &catalog.runs);
+        let mut expected = blake3::Hasher::new();
+        expected.update(b"casita pack catalog root v1\0");
+        expected.update(&catalog.generation.to_le_bytes());
+        expected.update(&(base.len() as u64).to_le_bytes());
+        expected.update(&base);
+        expected.update(&runs);
+        expected.update(&(catalog.deltas[0].len() as u64).to_le_bytes());
+        expected.update(&catalog.deltas[0]);
+        assert_eq!(
+            &bytes[16..CATALOG_HEADER_LEN],
+            expected.finalize().as_bytes()
+        );
+        let start = CATALOG_HEADER_LEN + base.len() + 8;
+        let row = (runs.len() - 8) / 2;
+        bytes[start..start + 2 * row].rotate_left(row);
+        assert_eq!(decode_delta_catalog(&bytes).unwrap(), catalog);
+        bytes[start + 1] ^= 1;
+        assert!(decode_delta_catalog(&bytes).is_err());
     }
 
     #[test]
