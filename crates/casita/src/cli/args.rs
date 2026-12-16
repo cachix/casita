@@ -630,11 +630,17 @@ pub(super) enum TreeCommand {
         key: String,
     },
     /// Recursively compare two canonical directory objects without checkout.
+    ///
+    /// By default, trust previously verified closures and compare files by
+    /// their stored digests. Use --audit to check the stored bytes as well.
     Diff {
         /// Old directory key, or its short `blake3-...` digest.
         old: String,
         /// New directory key, or its short `blake3-...` digest.
         new: String,
+        /// Read and verify every reachable payload first, even for identical trees.
+        #[arg(long)]
+        audit: bool,
         /// Emit one JSON object per changed entry (NDJSON).
         #[arg(long)]
         json: bool,

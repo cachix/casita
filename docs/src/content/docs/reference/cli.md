@@ -183,13 +183,20 @@ files (`x`), and symlinks (`l`).
 ### `tree diff`
 
 ```text
-casita [--repository PATH] tree diff OLD NEW [--json]
+casita [--repository PATH] tree diff OLD NEW [--audit] [--json]
 ```
 
 Recursively compares two complete canonical filesystem trees without checking
 them out. Both arguments accept a full `casita.directory.v1` key or a short
 `blake3-...` directory digest. The comparison retains one repository snapshot
-until it finishes and validates both closures before emitting changes.
+until it finishes and checks both closures for completeness before emitting
+changes.
+
+By default, Casita trusts previously verified closures and compares files by
+their stored digests. It verifies directory payloads as it reads them, but can
+miss corruption in files or subtrees it skips. Use `--audit` to reread and
+hash every reachable payload before comparing, including files in shared
+subtrees. This reads the entire tree even when both keys are identical.
 
 Each text line contains a status, a tab, and a quoted, byte-escaped relative
 path. Statuses are `A` (added), `D` (deleted), `M` (file contents, executable
@@ -212,7 +219,9 @@ descendants, while file `size` counts bytes. Symlinks include `target` and
 A successful comparison exits zero, including when differences exist. Equal
 trees emit no output. Errors exit nonzero; because output is streamed, discard
 any preceding rows on failure. Recursive expansion is bounded by the
-repository's traversal entry limit, including repeated paths to shared objects.
+repository's traversal entry limit. Each name in a directory pair counts once
+as soon as it is queued, including pending siblings. Separate paths to a shared
+directory count separately when expanded.
 
 ### `run`
 

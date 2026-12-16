@@ -419,10 +419,18 @@ async fn run_inner(cli: Cli) -> Result<(), Error> {
         Command::Git { command } => on_heap(|| run_native_git(&repository, command)).await?,
         Command::Tree { command } => match command {
             TreeCommand::List { key } => on_heap(|| tree_list(&repository, &key)).await?,
-            TreeCommand::Diff { old, new, json } => {
+            TreeCommand::Diff {
+                old,
+                new,
+                audit,
+                json,
+            } => {
                 let mut stdout = tokio::io::BufWriter::new(tokio::io::stdout());
-                on_heap(|| tree_diff::write_diff(&repository, &old, &new, json, &mut stdout))
-                    .await?;
+                // Keep pack statistics out of the change stream, including an empty diff.
+                return on_heap(|| {
+                    tree_diff::write_diff(&repository, &old, &new, audit, json, &mut stdout)
+                })
+                .await;
             }
         },
         Command::Checkout { key, dir, no_root } => {

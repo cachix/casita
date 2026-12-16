@@ -57,17 +57,23 @@ $ casita --repository ./cache cat casita.blob.v1:...
 and closure status. `tree list` interprets a canonical directory; `cat` writes
 a blob's bytes to standard output.
 
-To compare two imports, keep both directory keys and run:
+To compare two imports, save their directory keys in the shell variables
+`old` and `new`, then choose an output format or request a full audit.
 
 ```console
-$ casita --repository ./cache tree diff casita.directory.v1:OLD casita.directory.v1:NEW
-$ casita --repository ./cache tree diff casita.directory.v1:OLD casita.directory.v1:NEW --json
+$ casita --repository ./cache tree diff "$old" "$new"
+$ casita --repository ./cache tree diff "$old" "$new" --json
+$ casita --repository ./cache tree diff "$old" "$new" --audit
 ```
 
 The recursive diff reports added and removed paths, changed file contents or
 executable bits, symlink targets, and entry-kind changes without materializing
-either tree. `--json` emits one change per line for scripts. Keep both snapshots
-under named roots if they must remain available across garbage collection.
+either tree. `--json` emits one change per line for scripts.
+
+By default, Casita compares stored file digests and trusts previously verified
+trees. Add `--audit` to reread and verify every reachable payload before the
+comparison, even when the keys match. Keep both snapshots under named roots
+if they must remain available across garbage collection.
 
 ## Restore safely
 

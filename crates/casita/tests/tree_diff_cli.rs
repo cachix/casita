@@ -133,12 +133,17 @@ async fn fixture() -> (tempfile::TempDir, ObjectKey, ObjectKey) {
     (temp, old_key, new_key)
 }
 
-fn diff(repository: &std::path::Path, old: &str, new: &str, json: bool) -> Output {
+fn diff_command(repository: &std::path::Path, old: &str, new: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_casita"));
     command
         .arg("--repository")
         .arg(repository)
         .args(["tree", "diff", old, new]);
+    command
+}
+
+fn diff(repository: &std::path::Path, old: &str, new: &str, json: bool) -> Output {
+    let mut command = diff_command(repository, old, new);
     if json {
         command.arg("--json");
     }
@@ -165,6 +170,12 @@ async fn recursive_diff_reports_content_modes_links_and_type_changes_without_mut
     let repository = Repository::local(temp.path()).await.unwrap();
     let revision = repository.metadata().snapshot().await.unwrap().revision();
     let changes = rows(&diff(temp.path(), &old.to_string(), &new.to_string(), true));
+    let audited = diff_command(temp.path(), &old.to_string(), &new.to_string())
+        .env("CASITA_PACK_STATS", "1")
+        .args(["--audit", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(rows(&audited), changes);
     let actual: Vec<_> = changes
         .iter()
         .map(|row| (row["status"].as_str().unwrap(), row["path"].as_str()))
@@ -266,6 +277,13 @@ async fn text_diff_escapes_names_and_reverse_diff_reverses_changes() {
 async fn identical_short_and_full_keys_are_empty_and_bad_inputs_fail() {
     let (temp, old, new) = fixture().await;
     let short = old.native_digest().unwrap().to_string();
+    let audited = diff_command(temp.path(), &short, &old.to_string())
+        .env("CASITA_PACK_STATS", "1")
+        .arg("--audit")
+        .output()
+        .unwrap();
+    assert!(audited.status.success());
+    assert!(audited.stdout.is_empty());
     for json in [false, true] {
         let identical = diff(temp.path(), &short, &old.to_string(), json);
         assert!(identical.status.success());
@@ -291,8 +309,8 @@ async fn identical_short_and_full_keys_are_empty_and_bad_inputs_fail() {
 }
 
 #[tokio::test]
-async fn identical_corrupt_tree_is_rejected_before_output() {
-    let (temp, old, _) = fixture().await;
+async fn corrupt_packs_fail_audits_and_reads_of_changed_directories() {
+    let (temp, old, new) = fixture().await;
     let packs = temp.path().join("blobs/packs/b3");
     let mut corrupted = 0;
     for shard in std::fs::read_dir(packs).unwrap() {
@@ -306,7 +324,17 @@ async fn identical_corrupt_tree_is_rejected_before_output() {
         corrupted > 0,
         "fixture must corrupt at least one chunk pack"
     );
-    let output = diff(temp.path(), &old.to_string(), &old.to_string(), true);
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    let old = old.to_string();
+    let identical = diff(temp.path(), &old, &old, true);
+    assert!(rows(&identical).is_empty());
+    let audit = diff_command(temp.path(), &old, &old)
+        .arg("--audit")
+        .output()
+        .unwrap();
+    let changed = diff(temp.path(), &old, &new.to_string(), false);
+    for output in [audit, changed] {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
 }
