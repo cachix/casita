@@ -56,7 +56,7 @@ impl PackedChunks {
         if catalog.len() as u64 > MAX_ROOT_BYTES {
             return Err(io::Error::other("external catalog root is too large"));
         }
-        let root = decode_delta_catalog(catalog.as_bytes())?;
+        let root = delta::decode_catalog_metadata(catalog.as_bytes())?;
         let reference = self
             .publish_external_catalog(
                 catalog.shared_bytes().clone(),
@@ -91,13 +91,19 @@ impl PackedChunks {
     }
 }
 
+pub(super) struct ResolvedCatalog<C = Bytes> {
+    pub(super) root: DeltaCatalog<C>,
+    pub(super) external: Option<ExternalCatalog>,
+}
+
 impl PackReader {
     /// Resolve one level only. A missing, corrupt, oversized or nested root is
     /// fatal: inventory discovery must never substitute unpublished objects.
-    pub(super) async fn resolve_state_catalog(&self, catalog: &[u8]) -> io::Result<Bytes> {
-        let Some(reference) = ExternalCatalog::decode(catalog)? else {
-            return Ok(Bytes::copy_from_slice(catalog));
-        };
+    pub(super) async fn resolve_external<C>(
+        &self,
+        reference: ExternalCatalog,
+        decode: impl FnOnce(&Bytes) -> io::Result<DeltaCatalog<C>>,
+    ) -> io::Result<ResolvedCatalog<C>> {
         let path = sharded_path(&self.base, INDEXES_KIND, &reference.digest);
         self.read_counters
             .index_requests
@@ -111,6 +117,10 @@ impl PackReader {
             return Err(io::Error::other("external catalog object length mismatch"));
         }
         let bytes = result.bytes().await.map_err(io::Error::other)?;
+        self.read_counters
+            .index_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let started = Instant::now();
         if bytes.len() as u64 != reference.length
             || Digest::from(blake3::hash(&bytes)) != reference.digest
         {
@@ -118,11 +128,36 @@ impl PackReader {
                 "external catalog object identity mismatch",
             ));
         }
-        let root = decode_delta_catalog(&bytes)?;
+        let root = decode(&bytes)?;
+        self.read_counters.index_hash_nanos.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         if root.generation != reference.generation {
             return Err(io::Error::other("external catalog generation mismatch"));
         }
-        Ok(bytes)
+        Ok(ResolvedCatalog {
+            root,
+            external: Some(reference),
+        })
+    }
+
+    /// Sidecar and object marking only need references from the authenticated root.
+    pub(super) async fn resolve_state_catalog(
+        &self,
+        catalog: CatalogRef<'_>,
+    ) -> io::Result<ResolvedCatalog<()>> {
+        let catalog = catalog.as_bytes();
+        match ExternalCatalog::decode(catalog)? {
+            Some(reference) => {
+                self.resolve_external(reference, |bytes| delta::decode_catalog_metadata(bytes))
+                    .await
+            }
+            None => Ok(ResolvedCatalog {
+                root: delta::decode_catalog_metadata(catalog)?,
+                external: None,
+            }),
+        }
     }
 }
 
@@ -171,7 +206,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            Digest::from(blake3::hash(&resolved)),
+            resolved.external.unwrap().digest,
             Digest::from(blake3::hash(empty.as_bytes()))
         );
         assert!(
@@ -223,6 +258,47 @@ mod tests {
             .resolve_state_catalog(CatalogRef::from_bytes(&next))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_external_objects_still_require_a_valid_inline_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let empty = PackedChunks::empty_catalog().unwrap();
+        let packed = local(directory.path(), empty.as_bytes()).await;
+        let nested = packed.externalize_state_catalog(&empty).await.unwrap();
+        let mut corrupt = empty.into_vec();
+        corrupt[16] ^= 1;
+        for bytes in [nested.into_vec(), corrupt] {
+            // The outer descriptor matches the object exactly. The inner
+            // encoding must independently pass the catalog checksum and format.
+            let reference = ExternalCatalog {
+                generation: 1,
+                length: bytes.len() as u64,
+                digest: blake3::hash(&bytes).into(),
+            };
+            packed
+                .object_store
+                .put(
+                    &sharded_path(&packed.base, INDEXES_KIND, &reference.digest),
+                    Bytes::from(bytes).into(),
+                )
+                .await
+                .unwrap();
+            let descriptor = Catalog::from(reference.encode());
+            assert!(
+                packed
+                    .resolve_state_catalog(descriptor.as_catalog_ref())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                packed
+                    .reader()
+                    .decode_state_index_catalog(&descriptor)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

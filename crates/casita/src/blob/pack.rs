@@ -95,10 +95,12 @@ use catalog::{
     CatalogCandidate, CatalogChanges, CatalogRebaseSnapshot, PreparedCatalogInstallState,
     PreparedCatalogRebaseInstall, PreparedCatalogReplay, PreparedIndexCatalog,
 };
+#[cfg(test)]
+use delta::decode_delta_catalog;
 use delta::{
-    CatalogBase, CatalogRunRef, DecodedIndexDelta, DeltaCatalog, INDEX_CATALOG_MAGIC_V1,
-    IndexMutations, apply_decoded_index_delta, decode_delta_catalog, decode_index_delta,
-    delta_catalog_needs_compaction, encode_delta_catalog, encode_index_mutations,
+    CatalogBase, CatalogRunRef, DecodedIndexDelta, DeltaCatalog, IndexMutations,
+    apply_decoded_index_delta, decode_index_delta, delta_catalog_needs_compaction,
+    encode_delta_catalog, encode_index_mutations,
 };
 use run::{
     CatalogRun, CatalogRunQueryIndex, catalog_run_query_ref, decode_catalog_run,
@@ -1833,12 +1835,11 @@ impl PackedChunks {
             .map(|location| location.uncompressed_len))
     }
 
-    /// A private catalog view cannot be advanced by writers/readers sharing this
-    /// backend. It is used only during admission, while the exact catalog is pinned.
-    async fn resolve_state_catalog(&self, catalog: CatalogRef<'_>) -> io::Result<Bytes> {
-        self.reader()
-            .resolve_state_catalog(catalog.as_bytes())
-            .await
+    async fn resolve_state_catalog(
+        &self,
+        catalog: CatalogRef<'_>,
+    ) -> io::Result<external::ResolvedCatalog<()>> {
+        self.reader().resolve_state_catalog(catalog).await
     }
 
     fn reader(&self) -> PackReader {
@@ -2169,15 +2170,7 @@ impl PackedChunks {
         retained: &mut HashSet<Path>,
         shards: &mut PayloadShardMarks,
     ) -> io::Result<()> {
-        let loaded = self
-            .decode_v1_index_catalog(
-                catalog.as_bytes(),
-                UpdateVersion {
-                    e_tag: None,
-                    version: None,
-                },
-            )
-            .await?;
+        let loaded = self.reader().decode_state_index_catalog(catalog).await?;
         let index = loaded
             .index
             .ok_or_else(|| io::Error::other("invalid pinned payload catalog"))?;
@@ -2574,12 +2567,9 @@ impl PackedChunks {
 
         let _rebuild = self.rebuild_lock.lock().await;
         let _checkpoint = self.checkpoint_lock.lock().await;
-        let version = UpdateVersion {
-            e_tag: None,
-            version: None,
-        };
-        let mut loaded = self.decode_v1_index_catalog(catalog, version).await?;
-        loaded.witness.version = None;
+        let witness = CatalogRef::from_bytes(catalog).into_owned();
+        let mut loaded = self.reader().decode_state_index_catalog(&witness).await?;
+        loaded.witness.pointer_digest = Some(digest);
         let Some(mut index) = loaded.index else {
             return Err(io::Error::other(
                 "state-committed pack catalog could not be reconstructed",
@@ -4369,13 +4359,13 @@ impl PackedChunks {
             version: pointer.meta.version.clone(),
         };
         let catalog = pointer.bytes().await.map_err(io::Error::other)?;
+        let started = Instant::now();
+        let digest = Digest::from(blake3::hash(&catalog));
+        self.read_counters.index_hash_nanos.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         if reuse_unchanged {
-            let started = Instant::now();
-            let digest = Digest::from(blake3::hash(&catalog));
-            self.read_counters.index_hash_nanos.fetch_add(
-                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
             let mut witness = self.index_catalog.lock().unwrap();
             if witness.root.is_some() && witness.pointer_digest == Some(digest) {
                 // The pointer was still read from storage: independent writers
@@ -4387,33 +4377,10 @@ impl PackedChunks {
                 return Ok(None);
             }
         }
-        if catalog.starts_with(&INDEX_CATALOG_MAGIC_V1)
-            || catalog.starts_with(&delta::INDEX_CATALOG_MAGIC_V2)
-        {
-            return self
-                .decode_v1_index_catalog(&catalog, version)
-                .await
-                .map(Some);
-        }
-        Ok(Some(LoadedIndexCatalog {
-            index: None,
-            witness: IndexCatalogWitness {
-                version: Some(version),
-                pointer_digest: Some(blake3::hash(&catalog).into()),
-                ..IndexCatalogWitness::default()
-            },
-            lazy: LazyCatalogOverlay::default(),
-        }))
-    }
-
-    async fn decode_v1_index_catalog(
-        &self,
-        catalog: &[u8],
-        version: UpdateVersion,
-    ) -> io::Result<LoadedIndexCatalog> {
         self.reader()
-            .decode_v1_index_catalog(catalog, version)
+            .decode_standalone_catalog(&catalog, version, digest)
             .await
+            .map(Some)
     }
 
     #[cfg(test)]
@@ -5125,14 +5092,11 @@ impl PackedChunks {
         catalog: CatalogRef<'_>,
         retained: &mut HashSet<Digest>,
     ) -> io::Result<()> {
-        let resolved =
-            if let Some(reference) = external::ExternalCatalog::decode(catalog.as_bytes())? {
-                retained.insert(reference.digest);
-                Some(self.resolve_state_catalog(catalog).await?)
-            } else {
-                None
-            };
-        let root = decode_delta_catalog(resolved.as_deref().unwrap_or(catalog.as_bytes()))?;
+        let resolved = self.resolve_state_catalog(catalog).await?;
+        if let Some(reference) = resolved.external {
+            retained.insert(reference.digest);
+        }
+        let root = resolved.root;
         for run in root.runs.values() {
             retained.insert(run.digest);
         }

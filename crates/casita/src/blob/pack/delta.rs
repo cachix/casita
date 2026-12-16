@@ -22,10 +22,10 @@ pub(super) const MAX_INLINE_DELTA_BYTES: usize = 1024 * 1024;
 const MAX_SHARD_BITS: u8 = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum CatalogBase {
+pub(super) enum CatalogBase<C = Bytes> {
     /// The complete checkpoint is carried in `pack-index-current`; open costs
     /// one GET and is preferred while the checkpoint remains small.
-    Inline(Bytes),
+    Inline(C),
     /// A complete immutable checkpoint stored under its BLAKE3 digest.
     Checkpoint(Digest),
     /// An immutable shard-map object stored under its BLAKE3 digest. The map
@@ -54,10 +54,10 @@ pub(super) struct CatalogRunRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DeltaCatalog {
+pub(super) struct DeltaCatalog<C = Bytes> {
     pub(super) sidecars: Option<Digest>,
     pub(super) generation: u64,
-    pub(super) base: CatalogBase,
+    pub(super) base: CatalogBase<C>,
     /// Immutable binary-leveled deltas keyed by level.
     pub(super) runs: BTreeMap<u8, CatalogRunRef>,
     /// The newest small deltas, retained inline until they form one run.
@@ -420,15 +420,19 @@ fn encode_catalog_base(base: &CatalogBase, bytes: &mut Vec<u8>) -> io::Result<()
     Ok(())
 }
 
-fn decode_catalog_base(bytes: &[u8], at: &mut usize) -> io::Result<CatalogBase> {
+fn decode_catalog_base<C>(
+    bytes: &[u8],
+    at: &mut usize,
+    checkpoint: impl FnOnce(&[u8]) -> C,
+) -> io::Result<CatalogBase<C>> {
     let tag = take_index_bytes(bytes, at, 1)?[0];
     match tag {
         0 => {
             let len = usize::try_from(take_index_u64(bytes, at)?)
                 .map_err(|_| io::Error::other("inline catalog length overflow"))?;
-            Ok(CatalogBase::Inline(Bytes::copy_from_slice(
-                take_index_bytes(bytes, at, len)?,
-            )))
+            Ok(CatalogBase::Inline(checkpoint(take_index_bytes(
+                bytes, at, len,
+            )?)))
         }
         1 => Ok(CatalogBase::Checkpoint(
             Digest::try_from(take_index_bytes(bytes, at, DIGEST_LEN)?).map_err(io::Error::other)?,
@@ -512,19 +516,27 @@ fn validate_run_refs(
     Ok(())
 }
 
+/// Canonical wire encoding of a catalog base, including its variant tag.
+#[derive(Clone, Copy)]
+struct EncodedCatalogBase<'a>(&'a [u8]);
+
+impl EncodedCatalogBase<'_> {
+    fn update_checksum(self, hasher: &mut blake3::Hasher) {
+        hasher.update(&(self.0.len() as u64).to_le_bytes());
+        hasher.update(self.0);
+    }
+}
+
 fn delta_catalog_checksum(
     generation: u64,
-    base: &CatalogBase,
+    base: EncodedCatalogBase<'_>,
     runs: &BTreeMap<u8, CatalogRunRef>,
     deltas: &[Bytes],
 ) -> Digest {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"casita pack catalog root v1\0");
     hasher.update(&generation.to_le_bytes());
-    let mut encoded_base = Vec::new();
-    encode_catalog_base(base, &mut encoded_base).expect("validated catalog base");
-    hasher.update(&(encoded_base.len() as u64).to_le_bytes());
-    hasher.update(&encoded_base);
+    base.update_checksum(&mut hasher);
     let mut encoded_runs = Vec::new();
     append_run_refs(&mut encoded_runs, runs);
     hasher.update(&encoded_runs);
@@ -554,7 +566,7 @@ pub(super) fn encode_delta_catalog(catalog: &DeltaCatalog) -> io::Result<Bytes> 
     encode_catalog_base(&catalog.base, &mut encoded_base)?;
     let checksum = delta_catalog_checksum(
         catalog.generation,
-        &catalog.base,
+        EncodedCatalogBase(&encoded_base),
         &catalog.runs,
         &catalog.deltas,
     );
@@ -622,7 +634,15 @@ pub(super) fn delta_catalog_needs_compaction(catalog: &DeltaCatalog, next: &[u8]
             > MAX_INLINE_DELTA_BYTES
 }
 
-pub(super) fn decode_delta_catalog(bytes: &[u8]) -> io::Result<DeltaCatalog> {
+/// Validate the complete root without retaining the inline checkpoint.
+pub(super) fn decode_catalog_metadata(bytes: &[u8]) -> io::Result<DeltaCatalog<()>> {
+    decode_catalog_with_checkpoint(bytes, |_| ())
+}
+
+fn decode_catalog_with_checkpoint<C>(
+    bytes: &[u8],
+    checkpoint: impl FnOnce(&[u8]) -> C,
+) -> io::Result<DeltaCatalog<C>> {
     const HEADER_LEN: usize = 8 + 8 + DIGEST_LEN;
     if bytes.len() < HEADER_LEN
         || (bytes[..8] != INDEX_CATALOG_MAGIC_V1 && bytes[..8] != INDEX_CATALOG_MAGIC_V2)
@@ -635,7 +655,9 @@ pub(super) fn decode_delta_catalog(bytes: &[u8]) -> io::Result<DeltaCatalog> {
     }
     let expected = Digest::try_from(&bytes[16..HEADER_LEN]).map_err(io::Error::other)?;
     let mut at = HEADER_LEN;
-    let base = decode_catalog_base(bytes, &mut at)?;
+    let base = decode_catalog_base(bytes, &mut at, checkpoint)?;
+    // Every base tag has one canonical wire encoding. Hash that slice in place.
+    let encoded_base = EncodedCatalogBase(&bytes[HEADER_LEN..at]);
     let run_count = take_index_count(bytes, &mut at, 1 + DIGEST_LEN + 8 + 8 + 8)?;
     if run_count > 32 {
         return Err(io::Error::other("pack catalog has too many run references"));
@@ -702,7 +724,7 @@ pub(super) fn decode_delta_catalog(bytes: &[u8]) -> io::Result<DeltaCatalog> {
     }
     validate_run_refs(generation, &runs, deltas.len())?;
     if sidecar_checksum(
-        delta_catalog_checksum(generation, &base, &runs, &deltas),
+        delta_catalog_checksum(generation, encoded_base, &runs, &deltas),
         sidecars,
     ) != expected
     {
@@ -715,6 +737,18 @@ pub(super) fn decode_delta_catalog(bytes: &[u8]) -> io::Result<DeltaCatalog> {
         runs,
         deltas,
     })
+}
+
+#[cfg(test)]
+pub(super) fn decode_delta_catalog(bytes: &[u8]) -> io::Result<DeltaCatalog> {
+    decode_catalog_with_checkpoint(bytes, Bytes::copy_from_slice)
+}
+
+/// Reuse the installed encoding for the inline checkpoint. Small routing
+/// entries and deltas can outlive this root independently, so they keep
+/// their own bounded allocations.
+pub(super) fn decode_shared_delta_catalog(bytes: &Bytes) -> io::Result<DeltaCatalog> {
+    decode_catalog_with_checkpoint(bytes, |checkpoint| bytes.slice_ref(checkpoint))
 }
 
 #[cfg(test)]
@@ -996,6 +1030,34 @@ mod tests {
     }
 
     #[test]
+    fn metadata_validates_the_original_inline_checkpoint_checksum() {
+        let catalog = DeltaCatalog {
+            generation: 1,
+            base: CatalogBase::Inline(Bytes::from_static(b"checkpoint")),
+            runs: BTreeMap::new(),
+            deltas: Vec::new(),
+            sidecars: None,
+        };
+        let mut encoded = encode_delta_catalog(&catalog).unwrap().to_vec();
+        // Original v1 checksum covers domain, generation, length-prefixed base and runs.
+        let mut expected = blake3::Hasher::new();
+        expected.update(b"casita pack catalog root v1\0");
+        expected.update(&1_u64.to_le_bytes());
+        expected.update(&19_u64.to_le_bytes());
+        expected.update(&[0]);
+        expected.update(&10_u64.to_le_bytes());
+        expected.update(b"checkpoint");
+        expected.update(&0_u64.to_le_bytes());
+        assert_eq!(&encoded[16..48], expected.finalize().as_bytes());
+        assert!(matches!(
+            decode_catalog_metadata(&encoded).unwrap().base,
+            CatalogBase::Inline(())
+        ));
+        encoded[48 + 9] ^= 1;
+        assert!(decode_catalog_metadata(&encoded).is_err());
+    }
+
+    #[test]
     fn v1_root_round_trips_inline_checkpoint_and_shard_map() {
         let checkpoint = encode_index_checkpoint(
             &Index::default(),
@@ -1011,6 +1073,12 @@ mod tests {
         };
         let encoded = encode_delta_catalog(&inline).unwrap();
         assert_eq!(decode_delta_catalog(&encoded).unwrap(), inline);
+        let shared = decode_shared_delta_catalog(&encoded).unwrap();
+        assert_eq!(shared, inline);
+        let CatalogBase::Inline(bytes) = shared.base else {
+            panic!("expected an inline checkpoint");
+        };
+        assert!(encoded.as_ptr_range().contains(&bytes.as_ptr()));
         assert!(reopen_delta_catalog(&encoded, None).is_ok());
 
         let sharded = DeltaCatalog {

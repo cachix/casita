@@ -272,7 +272,7 @@ async fn benchmark_catalog_wal() {
             .await
             .unwrap();
         assert_eq!(
-            Digest::from(blake3::hash(&resolved)),
+            resolved.external.unwrap().digest,
             Digest::from(blake3::hash(catalog.as_bytes()))
         );
     }

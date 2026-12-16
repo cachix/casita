@@ -398,6 +398,7 @@ async fn catalog_sync_preserves_owned_candidate_and_later_changes() {
             local.unregister_manifest(removed);
             local.register_manifest(transient);
             let candidate = local.prepare_catalog().await.unwrap();
+            assert_eq!(candidate.parent, Some(blake3::hash(&seed).into()));
             assert!(candidate.catalog().is_some());
             let (later, later_bytes) = chunk(b"later local chunk");
             local.put(later.clone(), later_bytes.clone()).await.unwrap();

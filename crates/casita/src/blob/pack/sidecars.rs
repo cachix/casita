@@ -741,7 +741,7 @@ impl PackedChunks {
     ) -> io::Result<Option<Bytes>> {
         let root = match view {
             SidecarView::Snapshot(catalog) => {
-                decode_delta_catalog(&self.resolve_state_catalog(catalog).await?)?.sidecars
+                self.resolve_state_catalog(catalog).await?.root.sidecars
             }
             SidecarView::Current => {
                 let pending = {
@@ -861,7 +861,7 @@ impl PackedChunks {
     ) -> futures::stream::BoxStream<'a, io::Result<Bytes>> {
         Box::pin(async_stream::try_stream! {
             let root = match view {
-                SidecarView::Snapshot(catalog) => decode_delta_catalog(&self.resolve_state_catalog(catalog).await?)?.sidecars,
+                SidecarView::Snapshot(catalog) => self.resolve_state_catalog(catalog).await?.root.sidecars,
                 SidecarView::Current => self.sidecar_root(),
             };
             let storage = self.sidecar_storage();
