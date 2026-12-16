@@ -2709,6 +2709,9 @@ cargo bench -p casita --features native,experimental --bench verified_manifest_r
 cargo bench -p casita --features native,experimental --bench verified_manifest_reads -- --test
 ```
 
+The [paired results](reports/2026-12-17-verified-manifest-requests/README.md)
+include per-layout request counts, timings and the build inputs for both versions.
+
 ## Native Git import phase profiling
 
 `git-import-profile` runs the permanent `git-scale` many-object, delta-heavy,

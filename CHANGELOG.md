@@ -291,6 +291,11 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Fixed
 
+- Retained verified reads now invalidate cached NAR associations when they
+  detect malformed flat manifests, including zero-byte objects, inconsistent
+  row counts and invalid stored chunk sizes. Backend failures that leave
+  manifest damage unconfirmed preserve cached associations.
+
 - Catalog synchronization preserves flushed and prepared payload changes across
   concurrent publication, retries, and cancellation. Readers capture a coherent
   catalog view and retry deferred-run loading when synchronization replaces it.

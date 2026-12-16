@@ -825,12 +825,9 @@ impl ChunkedBlobStore {
                     let cursor = pages::Cursor::new(self, root).await?;
                     return Ok(Some(cursor.pages.collect_chunks(root).await?));
                 }
-                Ok(Some(decode_manifest(&bytes).map_err(|error| {
-                    io::Error::other(BlobIntegrityError::Manifest {
-                        blob: *digest,
-                        reason: error.to_string(),
-                    })
-                })?))
+                Ok(Some(
+                    decode_manifest(&bytes).map_err(|error| manifest::invalid(*digest, error))?,
+                ))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(io::Error::other(e)),

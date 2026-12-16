@@ -1,7 +1,7 @@
 //! Immutable, content-addressed metadata trees. References carry subtree byte
 //! spans, so chunk lookup and copy-on-write edits visit only the affected paths.
 
-use super::{ChunkedBlobStore, put_object, sharded_path};
+use super::{ChunkedBlobStore, manifest, put_object, sharded_path};
 use crate::{
     ChunkId, Digest,
     blob::{ChunkMeta, MAX_CHUNK_SIZE},
@@ -619,7 +619,7 @@ pub(super) async fn loose_descriptor(
     kind: PageKind,
 ) -> io::Result<Option<Root>> {
     Ok(
-        match probe_loose_descriptor(store, path, kind, DESCRIPTOR_BYTES + 1).await? {
+        match probe_loose_descriptor(store, path, Probe::Descriptor(kind)).await? {
             LooseDescriptor::Paged(root) => Some(root),
             LooseDescriptor::Missing | LooseDescriptor::Flat { .. } => None,
         },
@@ -632,32 +632,59 @@ pub(super) async fn loose_descriptor(
 pub(super) const FLAT_MANIFEST_BYTES: usize =
     crate::wire::MANIFEST_HEADER_BYTES + crate::wire::MANIFEST_ROW_BYTES * FANOUT;
 
+pub(super) enum Probe<'a> {
+    Descriptor(PageKind),
+    VerifiedManifest(&'a crate::BlobId),
+}
+
+/// Identity from the GET, retained only until the flat header is checked.
+pub(super) struct ProbeMetadata {
+    pub length: u64,
+    pub version: Option<String>,
+    pub e_tag: Option<String>,
+}
+
 /// One bounded observation of loose metadata. Only an actual NotFound permits
 /// a bare-chunk fallback; flat metadata is still unvalidated.
 pub(super) enum LooseDescriptor {
     Missing,
-    /// Not a page descriptor: the object's length and its first bytes, up to
-    /// `max_bytes`, from the same response.
+    /// The object's metadata and bounded prefix from the same response.
     Flat {
-        length: u64,
+        observation: ProbeMetadata,
         prefix: Bytes,
     },
     Paged(Root),
 }
 
-/// Read at most `max_bytes` leading bytes of `path` in one request. The response
-/// also carries the object's length, so flat metadata needs no separate HEAD.
+/// One byte beyond a descriptor rules out a longer object. Verified reads
+/// request enough for the largest flat manifest the writer produces.
 pub(super) async fn probe_loose_descriptor(
     store: &ChunkedBlobStore,
     path: &Path,
-    kind: PageKind,
-    max_bytes: usize,
+    probe: Probe<'_>,
 ) -> io::Result<LooseDescriptor> {
-    debug_assert!(max_bytes > DESCRIPTOR_BYTES);
+    let (kind, max_bytes) = match probe {
+        Probe::Descriptor(kind) => (kind, DESCRIPTOR_BYTES + 1),
+        Probe::VerifiedManifest(_) => (PageKind::Chunks, FLAT_MANIFEST_BYTES),
+    };
     let options = object_store::GetOptions::new().with_range(Some(0..max_bytes as u64));
-    let result = match store.object_store.get_opts(path, options).await {
+    let mut result = match store.object_store.get_opts(path, options).await {
         Ok(result) => result,
         Err(object_store::Error::NotFound { .. }) => return Ok(LooseDescriptor::Missing),
+        Err(error @ object_store::Error::Generic { .. }) => {
+            // Some stores reject every range on a zero-byte object. Only a
+            // confirmed empty manifest establishes damage. A failed HEAD,
+            // including NotFound, must never turn this GET into a miss.
+            if let Probe::VerifiedManifest(blob) = probe
+                && manifest::may_be_empty(&error)
+                && manifest::diagnostic_head(store, path)
+                    .await
+                    .is_ok_and(|meta| meta.size == 0)
+            {
+                return Err(manifest::invalid(*blob, "empty manifest object"));
+            }
+            return Err(io::Error::other(error));
+        }
         Err(e) => return Err(io::Error::other(e)),
     };
     let length = result.meta.size;
@@ -667,6 +694,11 @@ pub(super) async fn probe_loose_descriptor(
     if result.range != expected {
         return Err(io::Error::other("unexpected metadata probe range"));
     }
+    let observation = ProbeMetadata {
+        length,
+        version: result.meta.version.take(),
+        e_tag: result.meta.e_tag.take(),
+    };
     let prefix = result.bytes().await.map_err(io::Error::other)?;
     if prefix.len() as u64 != expected.end {
         return Err(io::Error::other("unexpected metadata probe length"));
@@ -677,7 +709,10 @@ pub(super) async fn probe_loose_descriptor(
     }
     Ok(match root {
         Some(root) => LooseDescriptor::Paged(root),
-        None => LooseDescriptor::Flat { length, prefix },
+        None => LooseDescriptor::Flat {
+            observation,
+            prefix,
+        },
     })
 }
 

@@ -316,11 +316,20 @@ async fn verified_reads_reject_substitution_and_repair_missing_outboards() {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChaosFault {
     ReadChunk,
-    ReadManifest,
+    FailManifestGet,
+    FailManifestHead,
+    FailManifestGetAndHead,
+    TransientManifestGet,
+    StallManifestHead,
+    ChangedManifestVersion,
+    ChangedManifestEtag,
     PauseMissingManifest,
     RemoveManifestAfterRead,
     MisreportManifestLength,
     ShortManifestBody,
+    WrongManifestBatchRange,
+    MisreportManifestBatchLength,
+    ShortManifestBatch,
     WriteManifest,
     WriteOutboard,
     PauseManifest,
@@ -700,19 +709,26 @@ impl ChaosObjectStore {
         }
         match self.fault {
             ChaosFault::ReadChunk => operation == "get" && location.as_ref().starts_with("chunks/"),
-            ChaosFault::ReadManifest => {
-                operation == "get" && location.as_ref().starts_with("blobs/")
-            }
             ChaosFault::WriteManifest => {
                 operation == "put" && location.as_ref().starts_with("blobs/")
             }
             ChaosFault::WriteOutboard => {
                 operation == "put" && location.as_ref().starts_with("bao/")
             }
-            ChaosFault::PauseMissingManifest
+            ChaosFault::FailManifestGet
+            | ChaosFault::FailManifestHead
+            | ChaosFault::FailManifestGetAndHead
+            | ChaosFault::TransientManifestGet
+            | ChaosFault::StallManifestHead
+            | ChaosFault::ChangedManifestVersion
+            | ChaosFault::ChangedManifestEtag
+            | ChaosFault::PauseMissingManifest
             | ChaosFault::RemoveManifestAfterRead
             | ChaosFault::MisreportManifestLength
             | ChaosFault::ShortManifestBody
+            | ChaosFault::WrongManifestBatchRange
+            | ChaosFault::MisreportManifestBatchLength
+            | ChaosFault::ShortManifestBatch
             | ChaosFault::PauseManifest
             | ChaosFault::PauseChunk
             | ChaosFault::PauseChunkUploads
@@ -830,6 +846,26 @@ impl ObjectStore for ChaosObjectStore {
                 &self.manifest_reads
             };
             counter.fetch_add(1, Ordering::SeqCst);
+            if self.armed.load(Ordering::SeqCst) {
+                match (self.fault, options.head) {
+                    (ChaosFault::FailManifestGet | ChaosFault::FailManifestGetAndHead, false) => {
+                        return Err(self.injected_error("get"));
+                    }
+                    (ChaosFault::FailManifestHead | ChaosFault::FailManifestGetAndHead, true) => {
+                        return Err(self.injected_error("head"));
+                    }
+                    (ChaosFault::TransientManifestGet, false) => {
+                        return Err(object_store::Error::Generic {
+                            store: "fsck-repair-chaos",
+                            source: io::Error::from(io::ErrorKind::ConnectionReset).into(),
+                        });
+                    }
+                    (ChaosFault::StallManifestHead, true) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    }
+                    _ => {}
+                }
+            }
         }
         self.pause_before_chunk_get(location).await;
         if self.should_fail("get", location) {
@@ -842,16 +878,22 @@ impl ObjectStore for ChaosObjectStore {
         let mut result = self.inner.get_opts(location, options).await;
         let armed_manifest_read = !head && target_manifest && self.armed.load(Ordering::SeqCst);
         if armed_manifest_read && let Ok(response) = &mut result {
-            match self.fault {
+            use ChaosFault::*;
+            match (self.fault, response.range.start) {
                 // The response is already in hand; the object goes before the
                 // reader can issue another request for it.
-                ChaosFault::RemoveManifestAfterRead => self.inner.delete(location).await?,
+                (RemoveManifestAfterRead, _) => self.inner.delete(location).await?,
+                (WrongManifestBatchRange, start @ 1..) => {
+                    response.range = 0..response.range.end - start;
+                }
                 // One row more than the bytes hold: still a valid manifest length.
-                ChaosFault::MisreportManifestLength => {
+                (MisreportManifestLength, _) | (MisreportManifestBatchLength, 1..) => {
                     response.meta.size += crate::wire::MANIFEST_ROW_BYTES as u64;
                 }
+                (ChangedManifestVersion, _) => response.meta.version = Some("old".into()),
+                (ChangedManifestEtag, _) => response.meta.e_tag = Some("old".into()),
                 // The range is as requested, but the body ends prematurely.
-                ChaosFault::ShortManifestBody => {
+                (ShortManifestBody, _) | (ShortManifestBatch, 1..) => {
                     response.payload =
                         object_store::GetResultPayload::Stream(futures::stream::empty().boxed());
                 }
@@ -4132,6 +4174,9 @@ fn cancelled_chunk_hash_keeps_chunk_budget_until_cpu_completion() {
     check_cancelled_upload_budget(64 * 1024, 16 * 1024);
 }
 
+#[cfg(feature = "s3")]
+mod manifest_s3;
+
 mod manifest_probe {
     use super::*;
 
@@ -4200,18 +4245,95 @@ mod manifest_probe {
     }
 
     #[tokio::test]
-    async fn prefix_errors_cannot_fall_back_to_a_valid_bare_chunk() {
-        let objects = Arc::new(ChaosObjectStore::new(ChaosFault::ReadManifest));
+    async fn diagnostic_head_never_masks_a_failed_manifest_get() {
+        for (present, fault) in [
+            (false, ChaosFault::FailManifestGet),
+            (true, ChaosFault::FailManifestGet),
+            (true, ChaosFault::FailManifestGetAndHead),
+        ] {
+            let objects = Arc::new(ChaosObjectStore::new(fault));
+            let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
+            let id = store.put_slice(b"valid bare payload").await.unwrap();
+            let path = store.blob_path(&id);
+            if present {
+                let bytes = encode_manifest(&[ChunkMeta {
+                    digest: single_chunk_id(id),
+                    size: 18,
+                }]);
+                objects.inner.put(&path, bytes.into()).await.unwrap();
+            }
+            reset_manifest_counts(&objects, path);
+            objects.arm();
+            let Err(error) = store.open_verified(&id, 18).await else {
+                panic!("a failed GET must never select the bare chunk");
+            };
+            assert!(!crate::blob::is_damaged_payload_error(&error));
+            assert!(error.to_string().contains("injected get failure"));
+            assert_eq!(objects.manifest_reads.load(Ordering::SeqCst), 1);
+            assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 1);
+            objects.disarm();
+            read(&store, &id, b"valid bare payload").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_failure_skips_diagnostic_head() {
+        let objects = Arc::new(ChaosObjectStore::new(ChaosFault::TransientManifestGet));
         let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
         let id = store.put_slice(b"valid bare payload").await.unwrap();
-        *objects.manifest_target.lock().unwrap() = Some(store.blob_path(&id));
+        reset_manifest_counts(&objects, store.blob_path(&id));
         objects.arm();
         let Err(error) = store.open_verified(&id, 18).await else {
-            panic!("a failed probe must fail the open");
+            panic!("transport failure must fail the open");
         };
+        assert_eq!(
+            error.retry_disposition(),
+            crate::error::RetryDisposition::Retry
+        );
         assert!(!crate::blob::is_damaged_payload_error(&error));
-        objects.disarm();
-        read(&store, &id, b"valid bare payload").await;
+        assert_eq!(objects.manifest_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_manifest_diagnostics_are_bounded_and_do_not_prove_damage() {
+        use std::time::Duration;
+        use tokio::time::{Instant, timeout};
+
+        let objects = Arc::new(ChaosObjectStore::new(ChaosFault::StallManifestHead));
+        let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
+        let id = store.put_slice(b"valid bare payload").await.unwrap();
+        let path = store.blob_path(&id);
+        // A rejected range on an empty object and a bad count in a full
+        // prefix exercise the two independent reasons to consult HEAD.
+        for bytes in [Vec::new(), vec![0; pages::FLAT_MANIFEST_BYTES]] {
+            let empty = bytes.is_empty();
+            objects.inner.put(&path, bytes.into()).await.unwrap();
+            reset_manifest_counts(&objects, path.clone());
+            objects.arm();
+            let start = Instant::now();
+            let result = timeout(Duration::from_secs(2), store.open_verified(&id, 18))
+                .await
+                .expect("diagnostic HEAD exceeded its budget");
+            let Err(Error::Io(error)) = result else {
+                panic!("expected an inconclusive diagnostic");
+            };
+            assert!((Duration::from_secs(1)..Duration::from_secs(2)).contains(&start.elapsed()));
+            assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 1);
+            assert!(!crate::blob::is_damaged_payload_io_error(&error));
+            if empty {
+                // Keep the range GET error, even when HEAD times out.
+                assert!(matches!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<object_store::Error>()),
+                    Some(object_store::Error::Generic { .. })
+                ));
+            } else {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+            objects.disarm();
+        }
     }
 
     #[tokio::test]
@@ -4331,6 +4453,42 @@ mod manifest_probe {
         }
     }
 
+    #[tokio::test]
+    async fn inconsistent_legacy_batches_do_not_establish_manifest_damage() {
+        for fault in [
+            ChaosFault::WrongManifestBatchRange,
+            ChaosFault::MisreportManifestBatchLength,
+            ChaosFault::ShortManifestBatch,
+        ] {
+            let objects = Arc::new(ChaosObjectStore::new(fault));
+            let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
+            let (id, payload, manifest) = chunks(&store, pages::FANOUT + 1, 64).await;
+            let path = store.blob_path(&id);
+            objects
+                .inner
+                .put(&path, encode_manifest(&manifest).into())
+                .await
+                .unwrap();
+            store.build_outboard(&id).await.unwrap();
+            reset_manifest_counts(&objects, path);
+            objects.arm();
+            let mut reader = store
+                .open_verified(&id, payload.len() as u64)
+                .await
+                .unwrap()
+                .unwrap();
+            let error = reader.read_to_end(&mut Vec::new()).await.unwrap_err();
+            assert!(
+                !crate::blob::is_damaged_payload_io_error(&error),
+                "{fault:?}: {error}"
+            );
+            assert_eq!(objects.manifest_reads.load(Ordering::SeqCst), 2);
+            assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 0);
+            objects.disarm();
+            read(&store, &id, &payload).await;
+        }
+    }
+
     /// The probe's response is a consistent snapshot of a flat manifest: once
     /// read, the object's removal cannot affect the open.
     #[tokio::test]
@@ -4386,8 +4544,203 @@ mod manifest_probe {
                 !crate::blob::is_damaged_payload_error(&error),
                 "{fault:?} for {count} chunks"
             );
+            // Only a full flat prefix leaves the object's length ambiguous.
+            assert_eq!(
+                objects.manifest_heads.load(Ordering::SeqCst),
+                usize::from(count == pages::FANOUT)
+            );
             objects.disarm();
             read(&store, &id, &payload).await;
+        }
+    }
+
+    async fn assert_manifest_damage(store: &ChunkedBlobStore, id: BlobId) {
+        let Err(Error::Io(error)) = store.open_verified(&id, 18).await else {
+            panic!("expected a manifest error opening {id}");
+        };
+        assert!(matches!(
+            error.get_ref().and_then(|e| e.downcast_ref::<BlobIntegrityError>()),
+            Some(BlobIntegrityError::Manifest { blob, .. }) if *blob == id
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_flat_headers_identify_the_damaged_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap();
+        let stores: [Arc<dyn ObjectStore>; 2] = [
+            Arc::new(object_store::memory::InMemory::new()),
+            Arc::new(local),
+        ];
+        for objects in stores {
+            let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
+            let id = store.put_slice(b"valid bare payload").await.unwrap();
+            let path = store.blob_path(&id);
+            for bytes in [vec![], vec![0; 7], vec![0; 9], 1u64.to_le_bytes().to_vec()] {
+                objects.put(&path, bytes.into()).await.unwrap();
+                assert_manifest_damage(&store, id).await;
+            }
+            // A real empty blob has an eight-byte zero count.
+            let empty = store.put_slice(b"").await.unwrap();
+            read(&store, &empty, b"").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn only_verified_manifest_probes_diagnose_empty_objects() {
+        let objects = Arc::new(ChaosObjectStore::new(ChaosFault::ReadChunk));
+        let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
+        let id = store.put_slice(b"valid bare payload").await.unwrap();
+        let path = store.blob_path(&id);
+        objects.inner.put(&path, Bytes::new().into()).await.unwrap();
+        reset_manifest_counts(&objects, path.clone());
+        for kind in [pages::PageKind::Chunks, pages::PageKind::Outboard] {
+            let error = pages::loose_descriptor(&store, &path, kind)
+                .await
+                .unwrap_err();
+            assert!(!crate::blob::is_damaged_payload_io_error(&error));
+        }
+        assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 0);
+        assert_manifest_damage(&store, id).await;
+        assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 1);
+    }
+
+    // Header checks run before any chunk is fetched.
+    fn flat_rows(id: BlobId, count: usize) -> Vec<u8> {
+        let row = ChunkMeta {
+            digest: single_chunk_id(id),
+            size: 1,
+        };
+        encode_manifest(&vec![row; count])
+    }
+
+    #[tokio::test]
+    async fn full_probe_does_not_infer_damage_from_inconsistent_metadata() {
+        for count in [pages::FANOUT, pages::FANOUT + 1] {
+            for fault in [
+                ChaosFault::MisreportManifestLength,
+                ChaosFault::RemoveManifestAfterRead,
+                ChaosFault::FailManifestHead,
+                ChaosFault::ChangedManifestVersion,
+                ChaosFault::ChangedManifestEtag,
+            ] {
+                let objects = Arc::new(ChaosObjectStore::new(fault));
+                let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
+                let id = store.put_slice(b"valid bare payload").await.unwrap();
+                let path = store.blob_path(&id);
+                let mut bytes = flat_rows(id, count);
+                if fault != ChaosFault::MisreportManifestLength {
+                    bytes[..crate::wire::MANIFEST_HEADER_BYTES].fill(0);
+                }
+                objects.inner.put(&path, bytes.into()).await.unwrap();
+                reset_manifest_counts(&objects, path);
+                objects.arm();
+                let Err(error) = store.open_verified(&id, 18).await else {
+                    panic!("accepted {fault:?} for {count} flat rows");
+                };
+                assert!(!crate::blob::is_damaged_payload_error(&error), "{fault:?}");
+                assert_eq!(objects.manifest_reads.load(Ordering::SeqCst), 1);
+                assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn full_probe_reports_confirmed_length_and_count_corruption() {
+        let objects = Arc::new(ChaosObjectStore::new(ChaosFault::ReadChunk));
+        let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
+        let id = store.put_slice(b"valid bare payload").await.unwrap();
+        let path = store.blob_path(&id);
+        for count in [pages::FANOUT, pages::FANOUT + 1] {
+            let mut bad_count = flat_rows(id, count);
+            bad_count[..crate::wire::MANIFEST_HEADER_BYTES].fill(0);
+            let mut bad_length = flat_rows(id, count);
+            bad_length.push(0);
+            for malformed in [bad_count, bad_length] {
+                objects.inner.put(&path, malformed.into()).await.unwrap();
+                reset_manifest_counts(&objects, path.clone());
+                assert_manifest_damage(&store, id).await;
+                assert_eq!(objects.manifest_reads.load(Ordering::SeqCst), 1);
+                assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retained_reads_invalidate_nar_associations_only_for_damaged_manifests() {
+        use crate::{NarRequirements, Node, ObjectKey, import::NarImport, lookup_nar};
+
+        const HELLO: &[u8] = include_bytes!("../../../tests/fixtures/nar/hello.nar");
+        enum Damage {
+            Empty,
+            WrongCount,
+            FullWindow,
+            RowSize(u64),
+        }
+        for damage in [
+            Damage::Empty,
+            Damage::WrongCount,
+            Damage::FullWindow,
+            Damage::RowSize(0),
+            Damage::RowSize(MAX_CHUNK_SIZE + 1),
+        ] {
+            let fault = match damage {
+                Damage::FullWindow => ChaosFault::MisreportManifestLength,
+                Damage::Empty => ChaosFault::StallManifestHead,
+                _ => ChaosFault::FailManifestGet,
+            };
+            let objects = Arc::new(ChaosObjectStore::new(fault));
+            let store = ChunkedBlobStore::new(objects.clone(), Path::default(), 16384);
+            let repo = crate::Repository {
+                inner: Repository::new(store.clone(), MemoryMetadataStore::new().unwrap())
+                    .into_builtin(),
+            };
+            let report = repo.import(NarImport::new(HELLO)).await.unwrap();
+            let Node::File { digest, .. } = report.root() else {
+                panic!("expected a regular file");
+            };
+            let key = ObjectKey::blob(*digest);
+            let path = store.blob_path(digest);
+            let reader = report.reader();
+            let requirements = NarRequirements::default();
+            let lookup = || lookup_nar(reader, report.root(), &requirements);
+            assert!(lookup().await.unwrap().is_some());
+
+            // Restore the bare chunk before each lookup so only the verified
+            // read can observe the bad manifest and invalidate the association.
+            let control = match damage {
+                Damage::Empty => Vec::new(),
+                Damage::FullWindow => flat_rows(*digest, pages::FANOUT),
+                _ => flat_rows(*digest, 1),
+            };
+            objects.inner.put(&path, control.into()).await.unwrap();
+            reset_manifest_counts(&objects, path.clone());
+            objects.arm();
+            assert!(reader.open_verified(&key).await.is_err());
+            assert_eq!(objects.manifest_heads.load(Ordering::SeqCst), 1);
+            objects.disarm();
+            objects.inner.delete(&path).await.unwrap();
+            assert!(lookup().await.unwrap().is_some());
+
+            let bytes = match damage {
+                Damage::Empty => Vec::new(),
+                Damage::WrongCount => 1u64.to_le_bytes().to_vec(),
+                Damage::FullWindow => vec![0; pages::FLAT_MANIFEST_BYTES],
+                Damage::RowSize(size) => encode_manifest(&[ChunkMeta {
+                    digest: single_chunk_id(*digest),
+                    size,
+                }]),
+            };
+            objects.inner.put(&path, bytes.into()).await.unwrap();
+            if matches!(damage, Damage::RowSize(_)) {
+                let mut stream = reader.open_verified(&key).await.unwrap().unwrap();
+                let error = stream.read(&mut [0; 1]).await.unwrap_err();
+                assert!(crate::blob::is_damaged_payload_io_error(&error));
+            } else {
+                assert!(reader.open_verified(&key).await.is_err());
+            }
+            objects.inner.delete(&path).await.unwrap();
+            assert!(lookup().await.unwrap().is_none());
         }
     }
 
@@ -4405,15 +4758,7 @@ mod manifest_probe {
         let mut wrong_span = root;
         wrong_span.kind = pages::PageKind::Chunks;
         wrong_span.span = 19;
-        for bytes in [
-            vec![],
-            vec![0; 7],
-            vec![0; 9],
-            1u64.to_le_bytes().to_vec(),
-            b"CASPAGE1".to_vec(),
-            root.encode(),
-            wrong_span.encode(),
-        ] {
+        for bytes in [b"CASPAGE1".to_vec(), root.encode(), wrong_span.encode()] {
             objects
                 .put(&store.blob_path(&id), bytes.into())
                 .await
