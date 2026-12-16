@@ -17,7 +17,7 @@ use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock};
 use super::{
     BlobBatchGuard, BlobGc, BlobIntegrityError, BlobReader, BlobStore, BlobStreamReader,
     BlobWriter, CatalogMaintenance, CatalogPublication, CatalogRef, ChunkMeta, ChunkedBlobStore,
-    PayloadPublication, PreparedCatalog, is_integrity_error,
+    CommittedCatalog, PayloadPublication, PreparedCatalog, is_integrity_error,
 };
 use crate::digest::{BlobId, ChunkId};
 use crate::error::Error;
@@ -285,12 +285,9 @@ impl CatalogPublication for RepairingBlobStore {
         self.near.publication().flush().await
     }
 
-    async fn synchronize_state_catalog(&self, catalog: Option<&[u8]>) -> Result<(), Error> {
+    async fn synchronize_catalog(&self, catalog: CommittedCatalog<'_>) -> Result<(), Error> {
         let _guard = self.gate.read().await;
-        self.near
-            .publication()
-            .synchronize_state_catalog(catalog)
-            .await
+        self.near.publication().synchronize_catalog(catalog).await
     }
 
     fn enable_state_catalog(&self) {

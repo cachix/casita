@@ -81,7 +81,7 @@ impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
         let payloads = crate::ChunkedBlobStore::local_packed_with_catalog(
             payload_root,
             options,
-            Some(catalog.as_catalog_ref()),
+            catalog.as_catalog_ref(),
         )
         .await?;
         // Schema 6 fences old publication SQL before this migration begins.
@@ -99,14 +99,20 @@ impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
                         #[cfg(test)]
                         crate::blob::crash_tests::checkpoint("before-catalog-migration");
                         let mut mutation = MetadataMutation::new();
-                        mutation.set_payload_catalog(external.clone());
+                        mutation.set_payload_catalog(external);
                         state.commit(&revision, mutation).await?;
                         #[cfg(test)]
                         crate::blob::crash_tests::checkpoint("after-catalog-migration");
-                        payloads
-                            .publication()
-                            .synchronize_state_catalog(Some(external.as_bytes()))
-                            .await?;
+                        // The exclusive lease admits no other commit, so the
+                        // current snapshot is the migration's own revision.
+                        let migrated = state.snapshot().await?;
+                        let Some(catalog) = migrated.committed_catalog()? else {
+                            return Err(MetadataError::Corruption(
+                                "local catalog missing after migration".into(),
+                            )
+                            .into());
+                        };
+                        payloads.publication().synchronize_catalog(catalog).await?;
                     }
                     Ok::<_, RepositoryError>((payloads, state))
                 }

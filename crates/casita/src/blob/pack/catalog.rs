@@ -2,6 +2,19 @@
 
 use super::*;
 
+/// Only standalone stores may discover a catalog from storage.
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogSource<'a> {
+    Standalone,
+    Metadata(CatalogRef<'a>),
+}
+
+impl CatalogSource<'_> {
+    pub(super) fn is_metadata(self) -> bool {
+        matches!(self, Self::Metadata(_))
+    }
+}
+
 /// One publication owns both its delta and the paths that delta retires.
 #[derive(Default)]
 pub(super) struct CatalogChanges {

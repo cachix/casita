@@ -12,7 +12,7 @@ use futures::TryStreamExt;
 use futures::stream::{self, BoxStream};
 use imbl::{OrdMap, OrdSet};
 
-use crate::blob::{Catalog, CatalogRef};
+use crate::blob::{Catalog, CatalogRef, CommittedCatalog};
 use crate::format::VerifiedObject;
 use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootRecord};
 
@@ -397,6 +397,9 @@ pub trait MetadataSnapshot: Send + Sync {
     /// Monotonic metadata generation at this revision. Object birth generations
     /// remain unchanged by idempotent insertion and checkpoint rewrites.
     /// Backends must persist the counter atomically with each successful commit.
+    /// Stores that coordinate the payload catalog must implement this
+    /// method and advance the generation on every successful commit.
+    /// Payload stores can use it to order snapshots of one repository.
     fn generation(&self) -> Result<u64, MetadataError> {
         Err(MetadataError::UnsupportedMetadata)
     }
@@ -415,6 +418,8 @@ pub trait MetadataSnapshot: Send + Sync {
 
     /// Physical payload catalog committed with this exact logical revision.
     /// Backends that do not coordinate payload discovery return `None`.
+    /// A coordinating store may have no witness before its first publication.
+    /// An encoded empty catalog is present and requires a generation.
     fn payload_catalog(&self) -> Option<CatalogRef<'_>> {
         None
     }
@@ -523,6 +528,21 @@ pub trait MetadataSnapshot: Send + Sync {
                 }
             }
         })
+    }
+}
+
+impl dyn MetadataSnapshot + '_ {
+    /// Pair the catalog with its generation from this exact revision.
+    /// An absent witness needs no generation. For any present witness,
+    /// propagate generation failures, including unsupported metadata.
+    pub(crate) fn committed_catalog(&self) -> Result<Option<CommittedCatalog<'_>>, MetadataError> {
+        let Some(catalog) = self.payload_catalog() else {
+            return Ok(None);
+        };
+        Ok(Some(CommittedCatalog {
+            catalog,
+            metadata_generation: self.generation()?,
+        }))
     }
 }
 
@@ -714,6 +734,9 @@ pub trait MetadataStore: Send + Sync {
     /// publication strategy; it must remain stable for the backend's lifetime.
     /// Wrappers must forward it: answering `false` for a coordinating store
     /// would publish records without their payload catalog.
+    /// A coordinating store's snapshots must also report
+    /// [`MetadataSnapshot::generation`] so payload stores can compare
+    /// catalogs from different revisions of the same repository.
     fn coordinates_payload_catalog(&self) -> bool;
 
     /// Open one immutable, internally consistent snapshot.
@@ -1388,8 +1411,10 @@ mod tests {
             .await
             .unwrap();
         let held = store.snapshot().await.unwrap();
+        let published = held.committed_catalog().unwrap().unwrap();
+        assert_eq!(published.metadata_generation, held.generation().unwrap());
         assert!(std::ptr::eq(
-            held.payload_catalog().unwrap().into_owned().as_bytes(),
+            published.catalog.into_owned().as_bytes(),
             catalog.as_bytes()
         ));
 

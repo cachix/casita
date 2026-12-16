@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 
-use super::{Catalog, CatalogRef};
+use super::{Catalog, CatalogRef, CommittedCatalog};
 use crate::error::Error;
 
 /// The durability contract a [`BlobStore`](super::BlobStore) offers repository publication.
@@ -31,8 +31,10 @@ pub trait CatalogPublication: Send + Sync {
     async fn flush(&self) -> Result<(), Error>;
 
     /// Synchronize physical discovery metadata to one exact state snapshot.
+    /// The repository skips this call for a permitted missing witness.
+    /// An encoded empty catalog is a present, authoritative witness.
     #[doc(hidden)]
-    async fn synchronize_state_catalog(&self, catalog: Option<&[u8]>) -> Result<(), Error>;
+    async fn synchronize_catalog(&self, catalog: CommittedCatalog<'_>) -> Result<(), Error>;
 
     /// Select state-coordinated catalog publication for this store handle.
     /// Repository construction calls this before admitting payload writes;
@@ -77,10 +79,10 @@ impl PayloadPublication<'_> {
     }
 
     #[doc(hidden)]
-    pub async fn synchronize_state_catalog(self, catalog: Option<&[u8]>) -> Result<(), Error> {
+    pub async fn synchronize_catalog(self, catalog: CommittedCatalog<'_>) -> Result<(), Error> {
         match self {
             Self::Immediate => Ok(()),
-            Self::Cataloged(store) => store.synchronize_state_catalog(catalog).await,
+            Self::Cataloged(store) => store.synchronize_catalog(catalog).await,
         }
     }
 

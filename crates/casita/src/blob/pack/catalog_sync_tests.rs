@@ -158,13 +158,16 @@ async fn benchmark_catalog_synchronization() {
                     if iteration % 2 == 0 {
                         let start = Instant::now();
                         writer
-                            .synchronize_state_catalog(Some(current))
+                            .synchronize_catalog(CommittedCatalog::next_test_snapshot(current))
                             .await
                             .unwrap();
                         unchanged_nanos += start.elapsed().as_nanos();
                     }
                     let start = Instant::now();
-                    writer.synchronize_state_catalog(Some(next)).await.unwrap();
+                    writer
+                        .synchronize_catalog(CommittedCatalog::next_test_snapshot(next))
+                        .await
+                        .unwrap();
                     changed_nanos += start.elapsed().as_nanos();
                     if deferred {
                         assert!(!writer.lazy_catalog.read().unwrap().run_refs.is_empty());
@@ -180,7 +183,10 @@ async fn benchmark_catalog_synchronization() {
                     }
                     if iteration % 2 != 0 {
                         let start = Instant::now();
-                        writer.synchronize_state_catalog(Some(next)).await.unwrap();
+                        writer
+                            .synchronize_catalog(CommittedCatalog::next_test_snapshot(next))
+                            .await
+                            .unwrap();
                         unchanged_nanos += start.elapsed().as_nanos();
                     }
                 }
@@ -295,6 +301,58 @@ async fn sharded_fixture(objects: &Arc<dyn ObjectStore>, base: &Path, index: &In
     .to_vec()
 }
 
+#[tokio::test]
+async fn catalog_installation_shares_inline_checkpoints() {
+    use crate::{BlobStore, ChunkedBlobStore};
+
+    fn assert_shared(packed: &PackedChunks, catalog: &Catalog) {
+        let witness = packed.index_catalog.lock().unwrap();
+        let CatalogBase::Inline(checkpoint) = &witness.root.as_ref().unwrap().base else {
+            panic!("expected an inline checkpoint");
+        };
+        assert!(!checkpoint.is_empty());
+        assert!(
+            catalog
+                .as_bytes()
+                .as_ptr_range()
+                .contains(&checkpoint.as_ptr())
+        );
+        assert_eq!(
+            witness.pointer_digest,
+            Some(blake3::hash(catalog.as_bytes()).into())
+        );
+    }
+
+    let initial = PackedChunks::empty_catalog().unwrap();
+    let store = ChunkedBlobStore::packed_with_catalog(
+        Arc::new(InMemory::new()),
+        Path::from("shared-checkpoints"),
+        1024,
+        PackOptions {
+            target_size: u64::MAX,
+            cache_capacity: 0,
+        },
+        initial.as_catalog_ref(),
+    )
+    .await
+    .unwrap();
+    let packed = store.benchmark_packed();
+    assert_shared(&packed, &initial);
+
+    let mut root = decode_delta_catalog(initial.as_bytes()).unwrap();
+    root.generation += 1;
+    let next = Catalog::from(encode_delta_catalog(&root).unwrap());
+    store
+        .publication()
+        .synchronize_catalog(CommittedCatalog {
+            catalog: next.as_catalog_ref(),
+            metadata_generation: 2,
+        })
+        .await
+        .unwrap();
+    assert_shared(&packed, &next);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_sync_installs_index_and_overlay_together() {
     for sharded in [false, true] {
@@ -343,7 +401,7 @@ async fn catalog_sync_installs_index_and_overlay_together() {
         });
         tokio::time::timeout(
             Duration::from_secs(20),
-            writer.synchronize_state_catalog(Some(&catalog)),
+            writer.synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog)),
         )
         .await
         .unwrap()
@@ -430,7 +488,7 @@ async fn catalog_sync_preserves_owned_candidate_and_later_changes() {
             let catalog = other_candidate.catalog().unwrap().to_vec();
             other_candidate.commit().unwrap();
             local
-                .synchronize_state_catalog(Some(&catalog))
+                .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog))
                 .await
                 .unwrap();
             assert_eq!(
@@ -495,13 +553,11 @@ async fn catalog_sync_preserves_owned_candidate_and_later_changes() {
             ] {
                 assert_eq!(reader.get(&meta.digest).await.unwrap(), Some(bytes));
             }
-            // The merged publication consumed all work; same-catalog sync and
-            // absent-catalog sync must not manufacture another publication.
+            // Synchronizing the same catalog must not create new work.
             local
-                .synchronize_state_catalog(Some(&merged))
+                .synchronize_catalog(CommittedCatalog::next_test_snapshot(&merged))
                 .await
                 .unwrap();
-            local.synchronize_state_catalog(None).await.unwrap();
             assert!(local.prepare_catalog().await.unwrap().catalog().is_none());
         }
     }
@@ -547,7 +603,7 @@ async fn catalog_sync_preserves_pack_removals() {
             let catalog = publication.catalog().unwrap().to_vec();
             publication.commit().unwrap();
             local
-                .synchronize_state_catalog(Some(&catalog))
+                .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog))
                 .await
                 .unwrap();
             assert_eq!(local.get(&removed.digest).await.unwrap(), None);
@@ -602,7 +658,7 @@ async fn catalog_sync_invalidates_a_prepared_background_rebase() {
     let catalog = advance.catalog().unwrap().to_vec();
     advance.commit().unwrap();
     writer
-        .synchronize_state_catalog(Some(&catalog))
+        .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog))
         .await
         .unwrap();
     rebase.commit().unwrap();
@@ -744,7 +800,10 @@ async fn assert_read_uses_one_catalog(operation: &'static str) {
         .unwrap()
         .unwrap();
     assert!(capture_checked.load(Ordering::SeqCst));
-    writer.synchronize_state_catalog(Some(after)).await.unwrap();
+    writer
+        .synchronize_catalog(CommittedCatalog::next_test_snapshot(after))
+        .await
+        .unwrap();
     resume.send(()).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_secs(10), read)
@@ -804,7 +863,9 @@ async fn catalog_sync_does_not_install_stale_pack_hydration() {
         .unwrap()
         .unwrap();
     writer
-        .synchronize_state_catalog(Some(&PackedChunks::empty_state_catalog().unwrap()))
+        .synchronize_catalog(CommittedCatalog::next_test_snapshot(
+            &PackedChunks::empty_state_catalog().unwrap(),
+        ))
         .await
         .unwrap();
     resume.send(()).unwrap();
@@ -850,7 +911,7 @@ async fn catalog_sync_preserves_concurrent_flush_into_sharded_catalog() {
         let writer = writer.clone();
         async move {
             writer
-                .synchronize_state_catalog(Some(&incoming))
+                .synchronize_catalog(CommittedCatalog::next_test_snapshot(&incoming))
                 .await
                 .unwrap();
         }
@@ -948,7 +1009,7 @@ async fn catalog_sync_preserves_resolution_during_decode() {
             let incoming = incoming.clone();
             async move {
                 local
-                    .synchronize_state_catalog(Some(&incoming))
+                    .synchronize_catalog(CommittedCatalog::next_test_snapshot(&incoming))
                     .await
                     .unwrap();
             }
@@ -1087,7 +1148,7 @@ async fn catalog_sync_readers_materialize_newly_selected_runs() {
             .unwrap()
             .unwrap();
         writer
-            .synchronize_state_catalog(Some(&deferred))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(&deferred))
             .await
             .unwrap();
         resume.send(()).unwrap();
@@ -1163,7 +1224,7 @@ async fn catalog_sync_retries_run_hydration_from_a_replaced_base() {
         .unwrap()
         .unwrap();
     writer
-        .synchronize_state_catalog(Some(&catalogs[1]))
+        .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalogs[1]))
         .await
         .unwrap();
     resume.send(()).unwrap();
@@ -1380,7 +1441,9 @@ async fn catalog_sync_materialization_retries_an_empty_replacement() {
         .unwrap()
         .unwrap();
     writer
-        .synchronize_state_catalog(Some(&PackedChunks::empty_state_catalog().unwrap()))
+        .synchronize_catalog(CommittedCatalog::next_test_snapshot(
+            &PackedChunks::empty_state_catalog().unwrap(),
+        ))
         .await
         .unwrap();
     resume.send(()).unwrap();
@@ -1432,7 +1495,7 @@ async fn cancelled_materialization_retry_preserves_pending(corrupt: Option<bool>
         .unwrap()
         .unwrap();
     writer
-        .synchronize_state_catalog(Some(&after))
+        .synchronize_catalog(CommittedCatalog::next_test_snapshot(&after))
         .await
         .unwrap();
     let (retry_tx, retry_reached) = tokio::sync::oneshot::channel();
@@ -1569,7 +1632,7 @@ async fn catalog_sync_materialization_retries_obsolete_run_failures() {
                 .unwrap()
                 .unwrap();
             writer
-                .synchronize_state_catalog(Some(&after))
+                .synchronize_catalog(CommittedCatalog::next_test_snapshot(&after))
                 .await
                 .unwrap();
             resume.send(()).unwrap();
@@ -1643,7 +1706,7 @@ async fn catalog_sync_materialization_reports_replacement_run_failure() {
             .unwrap()
             .unwrap();
         writer
-            .synchronize_state_catalog(Some(&after))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(&after))
             .await
             .unwrap();
         remove_or_corrupt_run(&objects, &base, &after, corrupt).await;
@@ -1726,7 +1789,7 @@ async fn catalog_sync_committed_removals_do_not_mask_later_reintroduction() {
             // the next root has already become visible to another reader.
             let observed = if observe_successor { &latest } else { &deleted };
             local
-                .synchronize_state_catalog(Some(observed))
+                .synchronize_catalog(CommittedCatalog::next_test_snapshot(observed))
                 .await
                 .unwrap();
             let later = BlobId::new(Digest::hash(b"later local write"));
@@ -1734,7 +1797,7 @@ async fn catalog_sync_committed_removals_do_not_mask_later_reintroduction() {
             deletion.commit().unwrap();
             assert!(!local.has_pending_sidecars());
             local
-                .synchronize_state_catalog(Some(&latest))
+                .synchronize_catalog(CommittedCatalog::next_test_snapshot(&latest))
                 .await
                 .unwrap();
             assert!(local.catalog_contains_manifest(id).await.unwrap());
@@ -1793,7 +1856,9 @@ async fn catalog_sync_retries_obsolete_pack_shard_failure() {
         .unwrap()
         .unwrap();
     writer
-        .synchronize_state_catalog(Some(&PackedChunks::empty_state_catalog().unwrap()))
+        .synchronize_catalog(CommittedCatalog::next_test_snapshot(
+            &PackedChunks::empty_state_catalog().unwrap(),
+        ))
         .await
         .unwrap();
     objects
@@ -1808,7 +1873,10 @@ async fn catalog_sync_retries_obsolete_pack_shard_failure() {
         .unwrap();
 
     // Selecting the damaged shard again must surface the storage error.
-    writer.synchronize_state_catalog(Some(&old)).await.unwrap();
+    writer
+        .synchronize_catalog(CommittedCatalog::next_test_snapshot(&old))
+        .await
+        .unwrap();
     assert_eq!(
         writer.ensure_pack_loaded(pack).await.unwrap_err().kind(),
         io::ErrorKind::NotFound
@@ -1843,13 +1911,10 @@ async fn catalog_sync_stale_snapshot_during_publication_flush() {
     let session = repo.mutation_session().await.unwrap();
     let a = session.stage_blob(b"A").await.unwrap();
     session.publish_unrooted(vec![a]).await.unwrap();
-    let old_catalog = state
-        .snapshot()
-        .await
-        .unwrap()
-        .payload_catalog()
-        .unwrap()
-        .to_vec();
+    let old = state.snapshot().await.unwrap();
+    let generation = old.generation().unwrap();
+    let old_catalog = old.payload_catalog().unwrap().into_owned();
+    drop(old);
     let _hold = repo.retention_hold().await.unwrap();
     let b = session.stage_blob(b"B").await.unwrap();
     let key_b = b.record().key().clone();
@@ -1865,7 +1930,10 @@ async fn catalog_sync_stale_snapshot_during_publication_flush() {
     let race = async {
         rx.await.unwrap();
         writer
-            .synchronize_state_catalog(Some(&old_catalog))
+            .synchronize_catalog(CommittedCatalog {
+                catalog: old_catalog.as_catalog_ref(),
+                metadata_generation: generation,
+            })
             .await
             .unwrap();
         resume.send(()).unwrap();

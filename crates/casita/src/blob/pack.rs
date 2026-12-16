@@ -72,7 +72,10 @@ use tokio::sync::Mutex;
 
 use super::chunked::{delete_object, digest_from_location, kind_prefix, put_object, sharded_path};
 use super::local_durability::{LocalCatalogLock, LocalDurability, PreparedLocalPut};
-use super::{Catalog, CatalogMaintenance, CatalogOutcome, CatalogRef, ChunkMeta, PreparedCatalog};
+use super::{
+    Catalog, CatalogMaintenance, CatalogOutcome, CatalogRef, ChunkMeta, CommittedCatalog,
+    PreparedCatalog,
+};
 use crate::digest::{BlobId, ChunkId, DIGEST_LEN, Digest, PackId};
 
 mod catalog;
@@ -90,6 +93,7 @@ mod run_stream;
 #[path = "pack/shard.rs"]
 mod shard;
 
+pub(crate) use catalog::CatalogSource;
 use catalog::{
     CatalogBackgroundRebase, CatalogBackgroundRebasePhase, CatalogBackgroundRebaseState,
     CatalogCandidate, CatalogChanges, CatalogRebaseSnapshot, PreparedCatalogInstallState,
@@ -1540,7 +1544,6 @@ impl PackedChunks {
         base: Path,
         target_size: u64,
         cache_capacity: u64,
-
         local_durability: Option<LocalDurability>,
     ) -> io::Result<Arc<Self>> {
         Self::open_with_initial_catalog(
@@ -1548,7 +1551,7 @@ impl PackedChunks {
             base,
             target_size,
             cache_capacity,
-            None,
+            CatalogSource::Standalone,
             local_durability,
         )
         .await
@@ -1560,7 +1563,6 @@ impl PackedChunks {
         base: Path,
         target_size: u64,
         cache_capacity: u64,
-
         catalog: &[u8],
     ) -> io::Result<Arc<Self>> {
         Self::open_with_initial_catalog(
@@ -1568,7 +1570,7 @@ impl PackedChunks {
             base,
             target_size,
             cache_capacity,
-            Some(CatalogRef::from_bytes(catalog)),
+            CatalogSource::Metadata(CatalogRef::from_bytes(catalog)),
             None,
         )
         .await
@@ -1577,15 +1579,14 @@ impl PackedChunks {
     #[tracing::instrument(
         name = "blob.pack_index.open",
         skip_all,
-        fields(target_bytes = target_size, cache_bytes = cache_capacity, state_catalog = catalog.is_some())
+        fields(target_bytes = target_size, cache_bytes = cache_capacity, state_catalog = source.is_metadata())
     )]
     pub(crate) async fn open_with_initial_catalog(
         object_store: Arc<dyn ObjectStore>,
         base: Path,
         target_size: u64,
         cache_capacity: u64,
-
-        catalog: Option<CatalogRef<'_>>,
+        source: CatalogSource<'_>,
         local_durability: Option<LocalDurability>,
     ) -> io::Result<Arc<Self>> {
         let this = Arc::new(Self::new_unopened(
@@ -1593,15 +1594,12 @@ impl PackedChunks {
             base,
             target_size,
             cache_capacity,
-            catalog.is_some(),
+            source,
             local_durability,
         )?);
-        match catalog {
-            Some(catalog) => {
-                this.synchronize_state_catalog(Some(catalog.as_bytes()))
-                    .await?
-            }
-            None => this.rebuild().await?,
+        match source {
+            CatalogSource::Standalone => this.rebuild().await?,
+            CatalogSource::Metadata(catalog) => this.install_catalog(catalog).await?,
         }
         Ok(this)
     }
@@ -1611,7 +1609,7 @@ impl PackedChunks {
         base: Path,
         target_size: u64,
         cache_capacity: u64,
-        state_catalog_mode: bool,
+        source: CatalogSource<'_>,
         local_durability: Option<LocalDurability>,
     ) -> io::Result<Self> {
         if target_size == 0 {
@@ -1652,7 +1650,7 @@ impl PackedChunks {
             #[cfg(test)]
             sync_install_hook: StdMutex::new(None),
             index_dirty: AtomicBool::new(false),
-            state_catalog_mode: AtomicBool::new(state_catalog_mode),
+            state_catalog_mode: AtomicBool::new(source.is_metadata()),
             dirty_packs: Mutex::new(HashSet::new()),
             deleted: Mutex::new(HashSet::new()),
             published_retirements: StdMutex::new(HashSet::new()),
@@ -2287,7 +2285,7 @@ impl PackedChunks {
                         self.base.clone(),
                         u64::MAX,
                         0,
-                        Some(catalog.as_catalog_ref()),
+                        CatalogSource::Metadata(catalog.as_catalog_ref()),
                         None,
                     )
                     .await?;
@@ -2547,14 +2545,13 @@ impl PackedChunks {
             .contains_key(&pack))
     }
 
-    /// Reconstruct the exact catalog committed beside one logical state
-    /// revision. Local unpublished mutations are replayed over that base.
-    pub(crate) async fn synchronize_state_catalog(&self, catalog: Option<&[u8]>) -> io::Result<()> {
-        let Some(catalog) = catalog else {
-            return Ok(());
-        };
-        let external = external::ExternalCatalog::decode(catalog)?;
-        let digest = external.map_or_else(|| Digest::from(blake3::hash(catalog)), |r| r.digest);
+    /// Replay prepared and pending changes over the incoming catalog.
+    async fn install_catalog(&self, catalog: CatalogRef<'_>) -> io::Result<()> {
+        let external = external::ExternalCatalog::decode(catalog.as_bytes())?;
+        let digest = external.map_or_else(
+            || Digest::from(blake3::hash(catalog.as_bytes())),
+            |r| r.digest,
+        );
         {
             let current = self.index_catalog.lock().unwrap();
             if current.root.is_some()
@@ -2567,7 +2564,7 @@ impl PackedChunks {
 
         let _rebuild = self.rebuild_lock.lock().await;
         let _checkpoint = self.checkpoint_lock.lock().await;
-        let witness = CatalogRef::from_bytes(catalog).into_owned();
+        let witness = catalog.into_owned();
         let mut loaded = self.reader().decode_state_index_catalog(&witness).await?;
         loaded.witness.pointer_digest = Some(digest);
         let Some(mut index) = loaded.index else {
@@ -2629,6 +2626,13 @@ impl PackedChunks {
         // including jobs armed while this synchronization waited to decode.
         self.background_catalog_rebase.lock().unwrap().job = None;
         Ok(())
+    }
+
+    pub(crate) async fn synchronize_catalog(
+        &self,
+        catalog: CommittedCatalog<'_>,
+    ) -> io::Result<()> {
+        self.install_catalog(catalog.catalog).await
     }
 
     /// Prepare an owned durable candidate. Its completion owns both the exact
@@ -7118,7 +7122,11 @@ mod tests {
         });
         let sync = tokio::spawn({
             let writer = writer.clone();
-            async move { writer.synchronize_state_catalog(Some(&catalog)).await }
+            async move {
+                writer
+                    .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog))
+                    .await
+            }
         });
         tokio::time::timeout(std::time::Duration::from_secs(10), reached)
             .await
@@ -7181,7 +7189,7 @@ mod tests {
             .finish_state_catalog(CatalogOutcome::Committed)
             .unwrap();
         local
-            .synchronize_state_catalog(Some(&catalog))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog))
             .await
             .unwrap();
         local.finish_state_catalog(CatalogOutcome::Aborted).unwrap();
@@ -7331,7 +7339,7 @@ mod tests {
             Path::default(),
             u64::MAX,
             0,
-            Some(CatalogRef::from_bytes(
+            CatalogSource::Metadata(CatalogRef::from_bytes(
                 &PackedChunks::empty_state_catalog().unwrap(),
             )),
             Some(durability),
@@ -7400,7 +7408,7 @@ mod tests {
                 Path::default(),
                 u64::MAX,
                 0,
-                Some(CatalogRef::from_bytes(
+                CatalogSource::Metadata(CatalogRef::from_bytes(
                     &PackedChunks::empty_state_catalog().unwrap(),
                 )),
                 Some(durability),
@@ -7547,7 +7555,7 @@ mod tests {
             Path::default(),
             u64::MAX,
             0,
-            Some(CatalogRef::from_bytes(&empty)),
+            CatalogSource::Metadata(CatalogRef::from_bytes(&empty)),
             Some(durability.clone()),
         )
         .await
@@ -7567,7 +7575,7 @@ mod tests {
             Path::default(),
             u64::MAX,
             0,
-            Some(CatalogRef::from_bytes(&before)),
+            CatalogSource::Metadata(CatalogRef::from_bytes(&before)),
             Some(durability),
         )
         .await
@@ -7679,7 +7687,7 @@ mod tests {
                     base.clone(),
                     u64::MAX,
                     0,
-                    Some(CatalogRef::from_bytes(
+                    CatalogSource::Metadata(CatalogRef::from_bytes(
                         &PackedChunks::empty_state_catalog().unwrap(),
                     )),
                     durability,
@@ -7877,7 +7885,7 @@ mod tests {
                 base.clone(),
                 u64::MAX,
                 0,
-                Some(CatalogRef::from_bytes(&initial)),
+                CatalogSource::Metadata(CatalogRef::from_bytes(&initial)),
                 durability.clone(),
             )
             .await
@@ -7907,7 +7915,7 @@ mod tests {
                 base.clone(),
                 u64::MAX,
                 0,
-                Some(CatalogRef::from_bytes(&before)),
+                CatalogSource::Metadata(CatalogRef::from_bytes(&before)),
                 durability.clone(),
             )
             .await
@@ -7935,7 +7943,7 @@ mod tests {
                 base,
                 u64::MAX,
                 0,
-                Some(CatalogRef::from_bytes(&after)),
+                CatalogSource::Metadata(CatalogRef::from_bytes(&after)),
                 durability,
             )
             .await
@@ -8335,7 +8343,7 @@ mod tests {
         let reader = PackedChunks::open(objects, base, u64::MAX).await.unwrap();
         assert!(reader.manifest_definitely_absent(&manifest));
         reader
-            .synchronize_state_catalog(Some(&catalog))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog))
             .await
             .unwrap();
         assert!(!reader.manifest_definitely_absent(&manifest));
@@ -8889,7 +8897,9 @@ mod tests {
             .await
             .unwrap();
         reader
-            .synchronize_state_catalog(Some(&PackedChunks::empty_state_catalog().unwrap()))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(
+                &PackedChunks::empty_state_catalog().unwrap(),
+            ))
             .await
             .unwrap();
         assert!(reader.get(&meta.digest).await.unwrap().is_none());
@@ -10257,7 +10267,7 @@ mod tests {
             .await
             .unwrap();
         writer
-            .synchronize_state_catalog(Some(catalog.as_bytes()))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(catalog.as_bytes()))
             .await
             .unwrap();
         for index in 0..1001usize {
@@ -11139,7 +11149,7 @@ mod tests {
             base.clone(),
             u64::MAX,
             0,
-            Some(CatalogRef::from_bytes(
+            CatalogSource::Metadata(CatalogRef::from_bytes(
                 &PackedChunks::empty_state_catalog().unwrap(),
             )),
             Some(durability),
@@ -11646,7 +11656,7 @@ mod tests {
         .unwrap();
         collector.reclaim_catalog_objects(&[]).await.unwrap();
         writer
-            .synchronize_state_catalog(Some(&catalog))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog))
             .await
             .unwrap();
         let (third, third_bytes) = chunk(b"retry maintenance");
@@ -11978,7 +11988,7 @@ mod tests {
             let catalog = advance.catalog().unwrap().to_vec();
             advance.commit().unwrap();
             local
-                .synchronize_state_catalog(Some(&catalog))
+                .synchronize_catalog(CommittedCatalog::next_test_snapshot(&catalog))
                 .await
                 .unwrap();
             assert_eq!(
@@ -12140,7 +12150,7 @@ mod tests {
 
         let reader = PackedChunks::open(objects, base, u64::MAX).await.unwrap();
         reader
-            .synchronize_state_catalog(Some(&first_catalog))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(&first_catalog))
             .await
             .unwrap();
         assert!(!reader.manifest_definitely_absent(&first));
@@ -12156,7 +12166,7 @@ mod tests {
             .unwrap();
 
         reader
-            .synchronize_state_catalog(Some(&retry_catalog))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(&retry_catalog))
             .await
             .unwrap();
         assert!(!reader.manifest_definitely_absent(&first));
@@ -12191,7 +12201,7 @@ mod tests {
 
         let reader = PackedChunks::open(objects, base, u64::MAX).await.unwrap();
         reader
-            .synchronize_state_catalog(Some(&collected))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(&collected))
             .await
             .unwrap();
         assert_eq!(reader.get(&meta.digest).await.unwrap(), None);

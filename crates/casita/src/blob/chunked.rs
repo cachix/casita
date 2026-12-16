@@ -40,11 +40,11 @@ use object_store::{
 use super::chunk_index::ChunkIndex;
 use super::chunked_reader::{ChunkSource, ChunkedReader};
 use super::local_durability::LocalDurability;
-use super::pack::{PackReadStats, PackedChunks};
+use super::pack::{CatalogSource, PackReadStats, PackedChunks};
 use super::{
     BlobBatchGuard, BlobChunkSource, BlobIntegrityError, BlobReader, BlobStore, BlobStreamReader,
     BlobSync, BlobWriter, Catalog, CatalogMaintenance, CatalogPublication, CatalogRef, ChunkMeta,
-    MAX_CHUNK_SIZE, PayloadPublication, PreparedCatalog,
+    CommittedCatalog, MAX_CHUNK_SIZE, PayloadPublication, PreparedCatalog,
 };
 use crate::digest::{BlobId, ChunkId, Digest};
 use crate::error::Error;
@@ -405,7 +405,15 @@ impl ChunkedBlobStore {
         avg_chunk_size: u32,
         options: crate::PackOptions,
     ) -> Result<Self, Error> {
-        Self::open_packed(object_store, base_path, avg_chunk_size, options, None, None).await
+        Self::open_packed(
+            object_store,
+            base_path,
+            avg_chunk_size,
+            options,
+            None,
+            CatalogSource::Standalone,
+        )
+        .await
     }
 
     #[tracing::instrument(
@@ -419,7 +427,7 @@ impl ChunkedBlobStore {
         avg_chunk_size: u32,
         options: crate::PackOptions,
         local_durability: Option<LocalDurability>,
-        catalog: Option<CatalogRef<'_>>,
+        source: CatalogSource<'_>,
     ) -> Result<Self, Error> {
         let crate::PackOptions {
             target_size: pack_target_size,
@@ -442,7 +450,7 @@ impl ChunkedBlobStore {
             base_path.clone(),
             pack_target_size,
             pack_cache_capacity,
-            catalog,
+            source,
             local_durability,
         )
         .await?;
@@ -479,7 +487,7 @@ impl ChunkedBlobStore {
             avg_chunk_size,
             options,
             None,
-            Some(catalog),
+            CatalogSource::Metadata(catalog),
         )
         .await
     }
@@ -525,15 +533,22 @@ impl ChunkedBlobStore {
         root: impl AsRef<std::path::Path>,
         options: crate::PackOptions,
     ) -> Result<Self, Error> {
-        Self::local_packed_with_catalog(root, options, None).await
+        Self::open_local_packed(root.as_ref(), options, CatalogSource::Standalone).await
     }
 
     pub(crate) async fn local_packed_with_catalog(
         root: impl AsRef<std::path::Path>,
         options: crate::PackOptions,
-        catalog: Option<CatalogRef<'_>>,
+        catalog: CatalogRef<'_>,
     ) -> Result<Self, Error> {
-        let root = root.as_ref();
+        Self::open_local_packed(root.as_ref(), options, CatalogSource::Metadata(catalog)).await
+    }
+
+    async fn open_local_packed(
+        root: &std::path::Path,
+        options: crate::PackOptions,
+        source: CatalogSource<'_>,
+    ) -> Result<Self, Error> {
         let fs = object_store::local::LocalFileSystem::new_with_prefix(root)
             .map_err(io::Error::other)?
             .with_fsync(true);
@@ -544,7 +559,7 @@ impl ChunkedBlobStore {
             DEFAULT_AVG_CHUNK_SIZE,
             options,
             Some(local_durability),
-            catalog,
+            source,
         )
         .await
     }
@@ -939,10 +954,10 @@ impl CatalogPublication for Arc<PackedChunks> {
         name = "blob.catalog.synchronize",
         level = "debug",
         skip_all,
-        fields(catalog_bytes = catalog.map_or(0, <[u8]>::len))
+        fields(catalog_bytes = snapshot.catalog.len())
     )]
-    async fn synchronize_state_catalog(&self, catalog: Option<&[u8]>) -> Result<(), Error> {
-        Ok(PackedChunks::synchronize_state_catalog(self, catalog).await?)
+    async fn synchronize_catalog(&self, snapshot: CommittedCatalog<'_>) -> Result<(), Error> {
+        Ok(PackedChunks::synchronize_catalog(self, snapshot).await?)
     }
 
     fn enable_state_catalog(&self) {

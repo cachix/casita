@@ -180,7 +180,7 @@ async fn benchmark_catalog_wal() {
                 Path::from("wal-catalog"),
                 u64::MAX,
                 0,
-                Some(catalog.as_catalog_ref()),
+                CatalogSource::Metadata(catalog.as_catalog_ref()),
                 Some(durability),
             )
             .await

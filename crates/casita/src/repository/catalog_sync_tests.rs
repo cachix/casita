@@ -1,7 +1,7 @@
 //! Exercise candidate/synchronization overlap through repository callers.
 
 use super::*;
-use crate::blob::Catalog;
+use crate::blob::{Catalog, CommittedCatalog};
 use crate::metadata::{CommitResult, MetadataSnapshot};
 use crate::object_store::{ObjectStore, memory::InMemory, path::Path};
 use crate::{ChunkedBlobStore, PackOptions, TursoMetadataStore};
@@ -199,6 +199,7 @@ async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
     let a = session.stage_blob(b"A").await.unwrap();
     session.publish_unrooted(vec![a]).await.unwrap();
     let (old, _old_pin) = session.pinned_snapshot().await.unwrap();
+    let generation = old.generation().unwrap();
     let old_catalog = old.payload_catalog().unwrap().into_owned();
     drop(old);
     let b = session.stage_blob(b"B").await.unwrap();
@@ -213,7 +214,10 @@ async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
     drop(latest);
     repo.payloads()
         .publication()
-        .synchronize_state_catalog(Some(old_catalog.as_bytes()))
+        .synchronize_catalog(CommittedCatalog {
+            catalog: old_catalog.as_catalog_ref(),
+            metadata_generation: generation,
+        })
         .await
         .unwrap();
     repo.commit_payload_catalog_from(Some(expected), session.protection.clone())

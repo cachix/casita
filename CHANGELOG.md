@@ -137,17 +137,25 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   The experimental `TarImportError::UnsupportedEntry` now carries
   `tar_codec::SpecialKind`.
 
-- Experimental metadata snapshots, scoped reads and packed store opening
-  use `CatalogRef` for catalog witnesses. Use `CatalogRef::from_bytes` to
-  borrow a slice or `Catalog::as_catalog_ref` to share owned storage.
-  `DataPin` and `PinResource::Catalog` now retain an owned `Catalog`.
+- In the experimental Rust API, `MetadataSnapshot::payload_catalog`,
+  scoped reads and `ChunkedBlobStore::packed_with_catalog` now use
+  `CatalogRef`. Use `CatalogRef::from_bytes` to borrow a slice or
+  `Catalog::as_catalog_ref` to share owned storage. `DataPin::catalog` and
+  `PinResource::Catalog` now retain an owned `Catalog`.
 
-- Experimental `PreparedCatalog::catalog` now exposes
+- Experimental `CommittedCatalog` and `PreparedCatalog::catalog` now expose
   a `CatalogRef` with access to the encoded witness through `as_bytes()`.
   `PreparedCatalog::new` accepts an owned `Catalog`, `Bytes` or `Vec<u8>`.
   Use `PreparedCatalog::unchanged_with_completion` to receive the
   metadata outcome without replacing the catalog, or `unchanged` for a flush
   without a callback.
+
+- Experimental `CatalogPublication::synchronize_state_catalog` is now
+  `synchronize_catalog` and takes a `CommittedCatalog` directly. The repository
+  skips the call when a snapshot may omit its catalog. Coordinating backends
+  must implement `MetadataSnapshot::generation` for the same revision and
+  advance it atomically on each successful commit. The default returns
+  `UnsupportedMetadata` when a catalog is present.
 
 - Native Git imports release pack mappings and caches sooner by lowering the
   source reopening threshold from 128 MiB to 32 MiB of decoded objects.

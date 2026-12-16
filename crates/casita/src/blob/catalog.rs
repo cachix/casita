@@ -127,6 +127,36 @@ impl fmt::Debug for CatalogRef<'_> {
     }
 }
 
+/// A payload catalog exactly as one metadata revision committed it.
+///
+/// Every successful metadata commit advances `metadata_generation`.
+/// Payload stores can use it to order snapshots of the same repository.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct CommittedCatalog<'a> {
+    pub catalog: CatalogRef<'a>,
+    pub metadata_generation: u64,
+}
+
+#[cfg(test)]
+impl<'a> CommittedCatalog<'a> {
+    pub(crate) fn at_generation(bytes: &'a [u8], metadata_generation: u64) -> Self {
+        Self {
+            catalog: CatalogRef::from_bytes(bytes),
+            metadata_generation,
+        }
+    }
+
+    /// Assign a fresh generation in call order. Use explicit generations
+    /// throughout a test when the ordering itself matters.
+    pub(crate) fn next_test_snapshot(bytes: &'a [u8]) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static GENERATION: AtomicU64 = AtomicU64::new(1);
+        Self::at_generation(bytes, GENERATION.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

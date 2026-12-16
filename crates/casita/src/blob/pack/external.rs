@@ -173,7 +173,7 @@ mod tests {
             Path::default(),
             u64::MAX,
             0,
-            Some(CatalogRef::from_bytes(catalog)),
+            CatalogSource::Metadata(CatalogRef::from_bytes(catalog)),
             Some(durability),
         )
         .await
@@ -187,7 +187,7 @@ mod tests {
         let packed = local(directory.path(), empty.as_bytes()).await;
         let original = packed.externalize_state_catalog(&empty).await.unwrap();
         packed
-            .synchronize_state_catalog(Some(original.as_bytes()))
+            .synchronize_catalog(CommittedCatalog::next_test_snapshot(original.as_bytes()))
             .await
             .unwrap();
         let original_ref = ExternalCatalog::decode(original.as_bytes())

@@ -1,4 +1,5 @@
 //! Object-scoped read correctness and permanent local lifecycle benchmark.
+use crate::blob::CommittedCatalog;
 use std::{collections::BTreeSet, path::Path, time::Instant};
 
 use serde_json::{Value, json};
@@ -503,12 +504,24 @@ async fn physical_plan_uses_protected_catalog_even_if_shared_catalog_changes() {
     )
     .await
     .unwrap();
-    // Simulate another reader synchronizing an older snapshot on the same
-    // physical handle between logical admission and physical resolution.
+    // Simulate a newer snapshot whose catalog no longer names the held
+    // payload, synchronized between logical admission and physical resolution.
+    let next_generation = repo
+        .inner
+        .metadata()
+        .snapshot()
+        .await
+        .unwrap()
+        .generation()
+        .unwrap()
+        + 1;
     repo.inner
         .payloads()
         .publication()
-        .synchronize_state_catalog(Some(&empty_catalog))
+        .synchronize_catalog(CommittedCatalog::at_generation(
+            &empty_catalog,
+            next_generation,
+        ))
         .await
         .unwrap();
     drop(empty);

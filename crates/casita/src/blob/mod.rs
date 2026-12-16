@@ -15,7 +15,7 @@ use crate::digest::{BlobId, ChunkId};
 use crate::error::Error;
 
 mod catalog;
-pub use catalog::{Catalog, CatalogRef};
+pub use catalog::{Catalog, CatalogRef, CommittedCatalog};
 mod chunk_index;
 mod chunked;
 mod chunked_reader;
