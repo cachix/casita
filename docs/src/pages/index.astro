@@ -52,26 +52,55 @@ const latestPostDate = latestPost?.data.date
           </ButtonGroup>
         </div>
 
-        <div class="hero-demo" aria-label="Casita command sequence">
-          <TerminalFrame class="terminal terminal-hero" title="terminal" status="casita">
-            <Fragment slot="body">
-            <pre is:raw class="csk-terminal__body"><code><span class="comment"># Attach this project to Casita</span>
+        <div class="hero-demo">
+          <TerminalFrame class="terminal">
+            <div slot="header-start" class="example-switch" role="radiogroup" aria-label="Casita example">
+              <label>
+                <input type="radio" name="example" value="cli" aria-controls="cli-example" checked />
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="m4 5 7 7-7 7m9 0h7" />
+                </svg>
+                CLI
+              </label>
+              <label>
+                <input type="radio" name="example" value="rust" aria-controls="rust-example" />
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16" />
+                </svg>
+                Rust SDK
+              </label>
+            </div>
+            <div slot="body" class="terminal-examples">
+              <pre is:raw class="csk-terminal__body" id="cli-example"><code><span class="comment"># Attach this project to Casita</span>
 <span class="prompt">$</span> casita init
+initialized workspace ...
 
 <span class="comment"># Import and name a directory</span>
 <span class="prompt">$</span> casita import ./project --root demo
 <span class="digest">casita.directory.v1:...</span>
-root demo
+root workspaces/.../demo
 
 <span class="comment"># Audit stored content</span>
-<span class="prompt">$</span> casita fsck --audit-only</code></pre>
-            </Fragment>
+<span class="prompt">$</span> casita fsck --audit-only
+... checked 1 root(s), ...</code></pre>
+              <pre is:raw class="csk-terminal__body" id="rust-example"><code><span class="kw">use</span> casita::import::FilesystemImport;
+<span class="kw">use</span> casita::{Repository, RootName};
+
+<span class="kw">let</span> repo = Repository::local(<span class="str">"./data"</span>).await?;
+<span class="kw">let</span> path = <span class="str">"./project"</span>;
+<span class="kw">let</span> name = RootName::try_from(<span class="str">"demo"</span>)?;
+<span class="kw">let</span> tree = <span class="constructor">FilesystemImport::new(path, name);</span>
+repo.import(tree).await?;
+
+<span class="kw">let</span> report = repo.fsck().await?;
+assert!(report.is_healthy());
+repo.flush().await?;</code></pre>
+            </div>
           </TerminalFrame>
           <div class="platform-support" aria-label="Supported operating systems">
             <span class="platform-label">Supported platforms</span>
             <strong>Linux</strong><strong>macOS</strong><strong>Windows</strong>
           </div>
-          <div class="demo-shadow" aria-hidden="true"></div>
         </div>
       </div>
     </LandingHero>
@@ -158,42 +187,6 @@ root demo
             <div class="capability-head"><h3>Shared S3 storage</h3></div>
             <p>Let multiple runners share a repository in an S3 bucket, with coordinated writes and collection. Requires the experimental <code>s3</code> feature.</p>
             <span class="capability-link">S3 operations <span aria-hidden="true">→</span></span>
-          </a>
-        </div>
-      </div>
-    </section>
-
-    <section class="paths-section" aria-labelledby="paths-title">
-      <div class="landing-container">
-        <div class="section-heading centered narrow">
-          <span class="section-kicker">Two ways to use it</span>
-          <h2 id="paths-title">Use the CLI or embed it in Rust.</h2>
-          <p>Both share the same deduplication, content verification, and sync workflows.</p>
-        </div>
-
-        <div class="path-grid">
-          <a class="path-card csk-interactive-surface" href="/getting-started/">
-            <div class="path-card-head"><span class="path-icon">$</span><div><span class="path-label">Command line</span><h3>Import, inspect, sync, restore</h3></div></div>
-            <pre is:raw><code><span class="prompt">$</span> casita init
-<span class="prompt">$</span> casita import ./src --root app/source
-<span class="prompt">$</span> casita fsck</code></pre>
-            <p>Start with the filesystem workflow, then add only the features required for SSH or native Git.</p>
-            <span class="arrow-link">Follow the Quick Start <span aria-hidden="true">→</span></span>
-          </a>
-
-          <a class="path-card path-card-rust csk-interactive-surface" href="/library/">
-            <div class="path-card-head"><span class="path-icon">rs</span><div><span class="path-label">Rust library</span><h3>Embed the repository</h3></div></div>
-            <pre is:raw><code><span class="kw">use</span> casita::{Repository, RootName};
-
-<span class="kw">let</span> repository = Repository::local(<span class="str">"./data"</span>).await?;
-repository.import(casita::import::FilesystemImport::new(<span class="str">"./src"</span>, RootName::try_from(<span class="str">"app/source"</span>)?)).await?;
-
-<span class="kw">for</span> root <span class="kw">in</span> repository.roots().await? {
-    println!(<span class="str">"{} -&gt; {}"</span>, root.name(), root.target());
-}
-repository.flush().await?;</code></pre>
-            <p>One concrete handle supports memory, local disk, and optional S3 storage. Custom backend composition lives in <code>casita::experimental</code>; the S3 storage profile remains experimental.</p>
-            <span class="arrow-link">Read the Library guide <span aria-hidden="true">→</span></span>
           </a>
         </div>
       </div>
