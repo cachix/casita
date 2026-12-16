@@ -653,7 +653,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
 
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::io::{AsyncRead, ReadBuf};
 
     use super::*;
     use crate::{
@@ -661,28 +661,6 @@ mod tests {
         MemoryBlobStore, MemoryMetadataStore, Node, ObjectRecord, PathComponent, RootChange,
         SpillLimits,
     };
-
-    #[derive(Debug, Default)]
-    struct VecWriter(Vec<u8>);
-
-    impl AsyncWrite for VecWriter {
-        fn poll_write(
-            mut self: Pin<&mut Self>,
-            _context: &mut Context<'_>,
-            buffer: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            self.0.extend_from_slice(buffer);
-            Poll::Ready(Ok(buffer.len()))
-        }
-
-        fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
 
     struct BlockingAfterPrefix {
         prefix: std::io::Cursor<Vec<u8>>,
@@ -745,12 +723,12 @@ mod tests {
         let (writer, _) = source
             .export_casitar(
                 roots.iter().cloned().map(CasitarExportTarget::ExactObject),
-                VecWriter::default(),
+                Vec::new(),
                 CasitarStreamLimits::default(),
             )
             .await
             .unwrap();
-        (writer.0, roots)
+        (writer, roots)
     }
 
     #[tokio::test]
@@ -883,10 +861,9 @@ mod tests {
         .unwrap();
 
         let header = CasitarHeader::new(vec![directory_key.clone()]).unwrap();
-        let mut writer =
-            CasitarWriter::new(VecWriter::default(), header, CasitarStreamLimits::default())
-                .await
-                .unwrap();
+        let mut writer = CasitarWriter::new(Vec::new(), header, CasitarStreamLimits::default())
+            .await
+            .unwrap();
         let mut source = std::io::Cursor::new(directory_bytes);
         writer
             .write_payload(
@@ -906,7 +883,7 @@ mod tests {
         drop(mutation);
         let name = RootName::try_from("imports/incomplete").unwrap();
         let reader = CasitarReader::open(
-            std::io::Cursor::new(archive.0),
+            std::io::Cursor::new(archive),
             CasitarStreamLimits::default(),
         )
         .await
@@ -951,10 +928,9 @@ mod tests {
         entries.sort_by_key(|(payload, _, _)| *payload);
         let selected = entries[0].2.key().clone();
         let header = CasitarHeader::new(vec![selected]).unwrap();
-        let mut writer =
-            CasitarWriter::new(VecWriter::default(), header, CasitarStreamLimits::default())
-                .await
-                .unwrap();
+        let mut writer = CasitarWriter::new(Vec::new(), header, CasitarStreamLimits::default())
+            .await
+            .unwrap();
         for (payload, body, _) in &entries {
             let mut source = std::io::Cursor::new(*body);
             writer
@@ -970,7 +946,7 @@ mod tests {
         let destination = Repository::memory().unwrap();
         let name = RootName::try_from("imports/extra").unwrap();
         let reader = CasitarReader::open(
-            std::io::Cursor::new(archive.0),
+            std::io::Cursor::new(archive),
             CasitarStreamLimits::default(),
         )
         .await

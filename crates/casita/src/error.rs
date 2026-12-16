@@ -219,17 +219,7 @@ backend_errors!(
 );
 
 #[cfg(feature = "git")]
-backend_errors!(
-    gix::config::file::init::Error,
-    gix::objs::decode::Error,
-    gix::objs::find::existing::Error,
-    gix::refspec::parse::Error,
-    gix::object::find::existing::with_conversion::Error,
-    gix::object::peel::to_kind::Error,
-    gix::open::Error,
-    gix::remote::find::existing::Error,
-    gix::revision::spec::parse::single::Error,
-);
+backend_errors!(gix::Error);
 
 /// Errors constructing or mutating a [`crate::Directory`].
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

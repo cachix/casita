@@ -155,6 +155,8 @@ mod conformance;
 mod coordination;
 mod digest;
 mod directory;
+#[cfg(all(unix, feature = "native"))]
+mod directory_sync;
 #[cfg(feature = "native")]
 mod durable_rename;
 mod encode;
@@ -258,6 +260,8 @@ pub use casitar::{
 };
 #[cfg(feature = "git")]
 pub use git::repository::NativeGitImportOutcome;
+#[cfg(feature = "git")]
+pub use importers::{GitClosureImportOutcome, GitClosureImportReport};
 #[cfg(feature = "native")]
 pub use spill::SpillMetrics;
 #[cfg(feature = "native")]

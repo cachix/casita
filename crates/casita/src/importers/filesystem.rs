@@ -4,6 +4,7 @@ use async_trait::async_trait;
 
 use super::{BackendImporter, Importer};
 use crate::blob::BlobStore;
+use crate::filesystem::root::Exclusion;
 use crate::metadata::MetadataStore;
 use crate::repository::Repository;
 use crate::repository::RepositoryError;
@@ -21,8 +22,7 @@ pub struct FilesystemImport {
     reread: bool,
     /// Maximum regular files staged at once (default 16), bounded by the walk page.
     file_concurrency: std::num::NonZeroUsize,
-    /// One exact relative path to omit from the imported directory.
-    excluded: Option<PathBuf>,
+    excluded: Option<Exclusion>,
     /// Retention to publish atomically with the root, when requested.
     retention: Option<RootRetention>,
 }
@@ -138,7 +138,15 @@ impl FilesystemImport {
 
     /// Omit one exact relative path, such as a workspace control file.
     pub fn exclude(mut self, name: impl Into<PathBuf>) -> Self {
-        self.excluded = Some(name.into());
+        self.excluded = Some(Exclusion::Exact(name.into()));
+        self
+    }
+
+    /// CLI-only filter for workspace control files at the root of the walk.
+    #[cfg(all(feature = "cli", unix))]
+    #[doc(hidden)]
+    pub fn exclude_root_entries(mut self, skip: fn(&std::ffi::OsStr, bool) -> bool) -> Self {
+        self.excluded = Some(Exclusion::RootEntry(skip));
         self
     }
 
@@ -179,7 +187,7 @@ where
                 self.path,
                 Some(self.root),
                 !self.reread,
-                self.excluded.as_deref(),
+                self.excluded,
                 self.file_concurrency,
                 self.retention,
             )

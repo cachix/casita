@@ -1,8 +1,14 @@
 //! Staging, conditional publication, and mutation lifetimes.
 
 use super::*;
+use crate::linked::LinkedObject;
 
+#[cfg(feature = "git")]
+mod proven_closures;
 mod verified_stream;
+
+#[cfg(feature = "git")]
+pub(crate) use proven_closures::PendingGitWitnesses;
 
 /// Private construction evidence and public requests for normal verification
 /// must remain distinct, even when they share the publication transaction.
@@ -10,13 +16,16 @@ mod verified_stream;
 pub(super) struct ClosurePublication {
     pub(super) constructed: BTreeSet<ObjectKey>,
     pub(super) requested: BTreeSet<ObjectKey>,
+    /// Closures this session already proved complete against an earlier
+    /// snapshot, under protection it still holds. They gain witnesses as is.
+    pub(super) proven: BTreeSet<ObjectKey>,
 }
 
 impl ClosurePublication {
     fn constructed(constructed: BTreeSet<ObjectKey>) -> Self {
         Self {
             constructed,
-            requested: BTreeSet::new(),
+            ..Default::default()
         }
     }
 }
@@ -168,7 +177,7 @@ where
     #[tracing::instrument(name = "repository.commit_payload_catalog", skip_all)]
     pub(super) async fn commit_payload_catalog_from(
         &self,
-        mut expected: Option<crate::RepositoryRevision>,
+        mut expected: Option<publication::PublicationBase>,
         protection: publication::Protection,
     ) -> Result<Option<CommitResult>, RepositoryError> {
         let _phase = CollectionPhase::new("catalog_commit");
@@ -179,16 +188,18 @@ where
         let mut retry = publication::PublicationRetry::new();
         loop {
             let _attempt = CollectionPhase::new("catalog_commit_attempt");
-            let revision = match expected.take() {
-                Some(revision) => revision,
-                None => self.synchronized_snapshot().await?.revision(),
+            let base = match expected.take() {
+                Some(base) => base,
+                None => publication::PublicationBase::from_snapshot(
+                    self.synchronized_snapshot().await?.as_ref(),
+                ),
             };
             let (guard, committed) = self
                 .publication
                 .commit(
                     state_commit.take(),
                     protection.clone(),
-                    revision,
+                    base,
                     None,
                     #[cfg(test)]
                     self.publication_profile.clone(),
@@ -387,17 +398,16 @@ where
                     .ok_or_else(|| RepositoryError::Absent(key.to_string()))?;
                 if record.key() != &ObjectKey::blob(record.payload()) || !record.links().is_empty()
                 {
-                    return Err(crate::error::Error::Msg(
+                    return Err(RepositoryError::InvalidInput(
                         "overwrite requires a raw blob object".into(),
-                    )
-                    .into());
+                    ));
                 }
                 crate::verified::patch::aligned(
                     record.payload_size(),
                     offset,
                     replacement.len() as u64,
                 )
-                .map_err(crate::error::Error::from)?;
+                .map_err(|error| RepositoryError::InvalidInput(error.to_string()))?;
                 let (actual, proof) = self
                     .repository
                     .payloads
@@ -432,6 +442,27 @@ where
                 })
             })
             .await
+    }
+
+    /// Stage a `casita.linked.v1` object with canonical links and an opaque body.
+    ///
+    /// Only `links` participate in closure verification, recursive transfer and
+    /// collection. Object keys encoded in `body` can identify optional content
+    /// that the application resolves separately. Staging alone creates no root.
+    pub async fn stage_linked(
+        &self,
+        links: &BTreeSet<ObjectKey>,
+        body: &[u8],
+    ) -> Result<StagedObject<'_>, RepositoryError> {
+        let bytes = LinkedObject::encode_set(links, body, &self.repository.limits)?;
+        let key = LinkedObject::key(&bytes)
+            .map_err(|error| RepositoryError::InvalidInput(error.to_string()))?;
+        let staged = self.stage_object(key, &bytes).await?;
+        // A custom registry can assign different semantics to the same namespace.
+        if staged.record().links().iter().ne(links) {
+            return Err(FormatError::RecordMismatch(staged.record().key().clone()).into());
+        }
+        Ok(staged)
     }
 
     /// Store bytes and verify them under an exact caller-supplied logical key.
@@ -1079,7 +1110,8 @@ where
             root_changes = root_changes.len(),
             exact_revision = exact_revision.is_some(),
             constructed_closures = closures.constructed.len(),
-            checked_closures = closures.requested.len()
+            checked_closures = closures.requested.len(),
+            proven_closures = closures.proven.len()
         )
     )]
     pub(super) async fn publish_inner_with_metadata(
@@ -1104,6 +1136,13 @@ where
                     return Err(RepositoryError::LimitExceeded(format!(
                         "mutation checks {} closures, limit is {}",
                         closures.requested.len(),
+                        self.repository.limits.max_batch_objects
+                    )));
+                }
+                if closures.proven.len() > self.repository.limits.max_batch_objects {
+                    return Err(RepositoryError::LimitExceeded(format!(
+                        "mutation witnesses {} proven closures, limit is {}",
+                        closures.proven.len(),
                         self.repository.limits.max_batch_objects
                     )));
                 }
@@ -1239,7 +1278,7 @@ where
                     // Release the metadata connection before committing, but move
                     // its catalog pin into the cancellation-safe publication task.
                     // The task keeps it until its storage work has settled.
-                    let expected_revision = snapshot.revision();
+                    let base = publication::PublicationBase::from_snapshot(snapshot.as_ref());
                     drop(snapshot);
                     let protection = Arc::new((self.protection.clone(), _snapshot_pin));
                     #[cfg(test)]
@@ -1250,7 +1289,7 @@ where
                             .commit_existing(
                                 state_commit.take(),
                                 protection,
-                                expected_revision,
+                                base.revision,
                                 mutation,
                             )
                             .await
@@ -1260,7 +1299,7 @@ where
                             .commit(
                                 state_commit.take(),
                                 protection,
-                                expected_revision,
+                                base,
                                 Some(mutation),
                                 #[cfg(test)]
                                 self.repository.publication_profile.clone(),
@@ -1315,14 +1354,16 @@ where
         let constructed_closures = &closures.constructed;
         let formats = &self.repository.formats;
         let trust_construction = formats.is_builtin();
-        let mut newly_verified = Vec::new();
+        // Proved under this registry's own rules by this session, which has
+        // retained them since, so they need no walk.
+        let mut newly_verified: Vec<_> = closures.proven.iter().cloned().collect();
         // Every walk is planned first and driven by one await: a debug build
         // reserves frame space per await point, and publication already runs
         // beneath deep import and command futures. `true` witnesses every
         // object the walk verifies; `false` only the target, planned below.
         let mut walks = Vec::new();
         if trust_construction {
-            // A raw blob's record already proves its closure, so a witness
+            // A blob's record already proves its closure, so a witness
             // per file would only add metadata writes.
             newly_verified.extend(
                 constructed_closures
@@ -1377,7 +1418,7 @@ where
                     },
                 });
             };
-            // A present raw blob is complete; the pins keep its payload.
+            // A present built-in blob is complete; the pins keep its payload.
             if !formats.intrinsically_complete(&record) {
                 newly_verified.push(target.clone());
                 walks.push((target, false));

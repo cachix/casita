@@ -118,6 +118,7 @@ The main staging methods are:
 
 - `stage_blob` and `stage_blob_reader` for raw payloads;
 - `stage_object` for a caller-selected generic key and payload;
+- `stage_linked` for a `casita.linked.v1` object with required links and an opaque body;
 - `stage_directory` for canonical directory data;
 - `stage_existing` when the payload already exists in the same store; and
 - `stage_git_blob_file` and `stage_git_blob_files` to reuse stored native Git
@@ -142,12 +143,24 @@ resulting closure is complete and valid. Unrelated revision races can be
 retried; an observed root mismatch is returned as
 `ConditionalPublishResult::RootMismatch` without overwriting the changed name.
 
+To retain several objects under one name, collect their keys in a
+`BTreeSet<ObjectKey>`, call `stage_linked(&keys, &[])` and publish the
+result with `publish_rooted`. An empty set keeps the name with no outgoing
+links. Use `publish_if_roots_match` to guard against concurrent writers. See
+[optional references](../../guides/custom-formats/#retain-optional-references-locally).
+
+`Repository::set_root_if_matches(name, target, expected, retention)` provides
+the same conditional publication for one existing target, with an optional
+retention-policy change in the same commit. `expected: None` requires absence;
+`retention: None` preserves the policy. An explicit policy requires a backend
+that supports root retention.
+
 `publish_closures` verifies staged or existing targets with normal format and
 link checks before atomically publishing records and requested witnesses.
 Staged-object and target counts are each limited by `max_batch_objects`.
 Existing witnesses may be reused; this is a completeness check, not a fresh
-corruption audit. Only the targets gain witnesses, and a built-in raw blob
-needs none because its record proves its own closure. The mutation retains
+corruption audit. Only the targets gain witnesses, and a built-in raw or Git
+blob needs none because its record proves its own closure. The mutation retains
 the checked graphs for its lifetime, but their witnesses do not become
 permanent roots.
 
@@ -182,7 +195,9 @@ take the required hold internally.
 | Named graph import | `Repository::import(CopyImport::from_source(source, source_name, destination_name))` | Custom `TransferSource`; built-in sources use `CopyImport::new` |
 | Path-selected transfer | `transfer_path` | Named filesystem root plus a `TransferSource` |
 | Git view publish/read/checkout | `publish_git_view`, `read_git_view`, `checkout_git_tree` | `native` |
-| Native local Git import | `Repository::import(GitImport::new(...))` | `git` |
+| Native local Git view import | `Repository::import(GitImport::new(...))` | `git` |
+| Native Git closure import | `Repository::import(GitClosureImport::new(objects_dir, roots))` | `git`; retained result without a view |
+| Session-scoped Git closure import | `GitClosureImport::new(objects_dir, roots).import(&session)` | `git`; receiving session retains the result |
 | Git fetch service | `GitFetchService` | `git-fetch`; HTTP adapter requires `git-http` |
 | SSH source | `SshTransferSource` | `ssh` |
 | Casitar stream I/O, export, and import | `CasitarReader`, `CasitarWriter`, `Repository::export_casitar`, `Repository::import(CasitarImport::new(...))` | `native` |

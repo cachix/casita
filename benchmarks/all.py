@@ -13,10 +13,13 @@ from benchmarks import cli
 from benchmarks import storage
 from benchmarks.suites import repository as common
 
-CORE_BENCHES = ("write_path", "hash_inputs", "tar_import", "filesystem_import", "dedup", "repairing", "optimization", "compression_handoff", "git_fetch_fairness", "verified_io", "overwrite_pages", "manifest_reads", "nar_associations", "nar_import", "bao_packing", "cdcs", "sliced_transfer")
+CORE_BENCHES = ("write_path", "hash_inputs", "tar_import", "tar_scaling", "filesystem_import", "dedup", "repairing", "optimization", "metadata_verification", "retention_set", "compression_handoff", "git_fetch_fairness", "verified_io", "overwrite_pages", "manifest_reads", "nar_associations", "nar_import", "bao_packing", "cdcs", "sliced_transfer")
 
 # Bounded defaults. Frontier sizes remain explicit opt-in suite arguments.
 SMOKE = {
+    "chunk-hash-batch": ["--profile", "smoke"],
+    "chunk-manifest-stream": ["--profile", "smoke"],
+    "chunk-upload-completion": ["--profile", "smoke"],
     "filesystem-reuse": ["--profile", "standard"],
     "scoped-catalog": ["--profile", "smoke"],
     "catalog-wal": ["--profile", "smoke"],
@@ -33,6 +36,9 @@ SMOKE = {
     "mutation-catalog": ["--profile", "smoke"],
     "filesystem-outputs": ["--profile", "smoke"],
     "output-import": ["--profile", "smoke"],
+    "git-closure-import": ["--profile", "smoke"],
+    "git-closure-import-small-files": ["--profile", "smoke"],
+    "git-closure-audit": ["--profile", "smoke"],
     "git-import-profile": ["--profile", "smoke"],
     "git-blob-file": ["--profile", "smoke"],
     "git-verified-stream": ["--profile", "smoke"],
@@ -86,6 +92,7 @@ SMOKE = {
     "metadata-primitives": ["--profile", "smoke"],
     "metadata-batch": ["--profile", "smoke"],
     "fsck": ["--profile", "smoke"],
+    "physical-fsck": ["--profile", "smoke"],
     "metadata-scan": ["--profile", "smoke"],
     "metadata-collection": ["--profile", "smoke"],
     "held-catalog-gc": ["--profile", "smoke"],
@@ -112,11 +119,13 @@ SMOKE = {
     "deletion-ordering": ["--iterations", "1"],
     "catalog-maintenance": ["--iterations", "100"],
     "catalog-durability": ["--iterations", "10"],
+    "catalog-synchronization": ["--iterations", "10", "--entries", "256"],
     "logical-state": ["--entries", "4096"],
     "wal3-commit-preparation": ["--iterations", "10"],
     "raw-blob-closures": ["--blobs", "4096"],
     "concurrent-publication": ["--depth", "8", "--files", "4"],
     "casitar": ["--profile", "smoke"],
+    "file-publication": [],
     "casitar-scaling": ["--profile", "smoke"],
     "casitar-import-profile": ["--profile", "smoke"],
     "casitar-pin-profile": ["--profile", "smoke"],
@@ -157,9 +166,9 @@ def build_commands(selected, build_dir):
             names.add(suite.replace("-", "_"))
         elif suite in SUITE_BUILD_SPECS:
             names.add(SUITE_BUILD_SPECS[suite].artifact_name)
-        elif suite in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "logical-state", "wal3-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
+        elif suite in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "catalog-synchronization", "logical-state", "wal3-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
             names.add("casita-lib-test")
-        elif suite in {"casitar", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
+        elif suite in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
             names.add("casita")
     if "fsck" in selected:
         names.add("casita-lib-test")
@@ -226,9 +235,9 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
         arguments += ["--include-small-buffer-control"]
     if identifier == "fsck":
         arguments += ["--seed-probe", str(binary_dir / "casita-lib-test")]
-    if identifier in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "logical-state", "wal3-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
+    if identifier in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "catalog-synchronization", "logical-state", "wal3-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
         arguments += ["--probe-binary", str(binary_dir / "casita-lib-test")]
-    elif identifier in {"casitar", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
+    elif identifier in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
         arguments += ["--casita-bin", str(binary_dir / "casita")]
         if identifier.startswith("casitar-") and profile == "standard":
             arguments += ["--profile", "standard"]
@@ -487,6 +496,7 @@ def main(argv=None):
                 environment.pop("CASITA_HASH_REPOSITORY", None)
                 environment.pop("CASITA_TAR_REVERSE", None)
                 environment.pop("CASITA_CHUNK_DECODE_REVERSE", None)
+                environment.pop("CASITA_METADATA_READ_REVERSE", None)
                 environment.pop("CASITA_BENCH_PERF_CONTROL", None)
                 environment.pop("CASITA_BENCH_PERF_ACK", None)
                 environment["CASITA_HASH_REPORT"] = str(output / "hash-inputs.json")

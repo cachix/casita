@@ -1,5 +1,30 @@
 # Benchmark suite
 
+## Retention sets
+
+Run `cargo bench --no-default-features --features native,experimental --bench retention_set`
+or append `-- --test` for correctness only. The cases also run in
+`benchmark all --suites core-primitives`.
+
+The memory and local cases replace one member of a flat selection of existing
+raw blobs. `manual` uses a sorted slice, `LinkedObject::encode`, `stage_object`
+and `publish_rooted`. `replace` uses `stage_linked` on an ordered set
+and the same `publish_rooted` call.
+`unchanged` republishes the current set with the same helper. At 32, 256,
+1024 and 4096 members, `grouped` prepublishes the stable members as one
+linked object. Each replacement then links to that group and the changing
+blob. This assumes one known changing slot. Each run starts
+with a warm repository. The timer includes session acquisition through root
+publication and excludes preparing the input, draining lease releases,
+correctness checks and collection.
+
+An independent root keeps all candidate blobs available. Rotate through 33
+choices and collect every 32 replacements so the next manifest has no cached
+closure. Each iteration checks that condition, the resulting root, canonical
+key, exact links and payload length. The 256-key traversal batch and the
+64 and 128 KiB payload boundaries are covered on both sides. A v1 manifest
+of these blob keys takes 33 + 70 × members bytes before compression.
+
 ## Packed reader demand progress
 
 `benchmark run pack-demand-progress` fills a delivery channel while its
@@ -569,6 +594,14 @@ Additional coverage is available through:
   unspecified; this does not claim deterministic coverage of every crash point.
 - `generations --generations N`: tiny updates and unchanged imports against
   retained histories, with root, fsck and restore gates for every generation.
+- `catalog-synchronization`: changing and unchanged state-catalog selection for
+  materialized and sharded bases, at 16 and `--entries` base manifests, with
+  0/1/64 pending changes. Legacy and queryable deferred runs add one manifest
+  and report listing/materialization time after each changed-root selection.
+  Exact membership and publication/reopen checks gate each case. The in-memory
+  component probe reports latency and catalog requests/bytes;
+  see [the synchronization invariants and regression coverage](catalog-state-synchronization.md)
+  and [before/after measurements](reports/2026-10-05-catalog-synchronization/README.md).
 - `catalog-maintenance`, `catalog-durability`, `logical-state`: the previously
   unregistered native maintenance and logical-state probes.
 
@@ -2099,6 +2132,46 @@ The [hash-reuse investigation](reports/2026-09-10-hash-reuse.md) retains the
 correctness results and raw timing data. Its shared-host timings are
 inconclusive; use an isolated paired run before making a speedup claim.
 
+## NAR decoder blocking-pool capacity
+
+NAR intake runs the synchronous archive decoder on its own native thread, with
+16 process-wide admission slots shared across repositories and runtimes. It
+previously ran on Tokio's blocking pool, which the import's consumer needs for
+hashing, compression and metadata work. The `nar_import` target has two groups
+for it, registered through `core-primitives` in `manifest.json` and run by
+`benchmark all`:
+
+- `nar_decoder_pool/workers-{1,2}/{8388608,33554432}` imports one deterministic
+  regular-file NAR into a fresh durable repository on a current-thread runtime
+  limited to one or two blocking workers. With the former decoder and one
+  worker, the 8 MiB import completes and the 32 MiB import stalls. These sizes
+  bracket the observed stall; they are not a general buffer threshold.
+- `nar_decoder_admission/{16,17,32}` runs that many concurrent imports of
+  distinct 2 MiB archives into one repository, each its own task on a
+  multi-threaded runtime. 16 and 17 straddle the admission limit; at 32, half
+  of the decoders queue.
+
+Only imports are timed. Outside the timed interval, every sample checks NAR
+size and SHA-256 and scrubs each stored tree against its archive.
+
+`tests/nar_decoder_admission.rs` runs each case in a child process under a
+60-second watchdog, since a stalled decoder can block runtime shutdown. It
+covers both pool limits and sizes, two concurrent 32 MiB imports on one blocking
+worker, three and four on four blocking workers (the former decoder stalls once
+large imports are as many as the workers), and 17 concurrent 2 MiB imports on
+one blocking worker. Bound standalone benchmark runs the same way:
+
+```sh
+devenv shell cargo test --test nar_decoder_admission
+devenv shell timeout 600 cargo bench --bench nar_import -- 'nar_decoder_(pool|admission)'
+```
+
+A queued decoder can be cancelled; an active one keeps its slot until its input
+ends or its caller drops the pipes, so a stalled input holds a slot until then.
+Sixteen is a resource bound, not a measured optimum. The
+[decoder admission report](reports/2026-10-09-nar-decoder-admission/README.md)
+compares both groups and the existing `nar_import` cases with upstream.
+
 ## Repeated durable NAR imports
 
 The `nar_import` Criterion target includes `nar_import_sequence/{15,16,17,18,19,32}`,
@@ -2238,6 +2311,20 @@ remaining bytes are new content; on hash-only rebuild pairs it stores 2 to
 78 times fewer than 8 KiB exact chunks. Slicing rows model an encoder
 that does not exist in Casita; exact rows model the current backend without
 pack, catalog, or transfer costs.
+
+## Tar path and hardlink scaling
+
+The `tar_scaling` Criterion target runs in `core-primitives` and `benchmark all`.
+It imports 256, 1,024 and 4,096 entries into fresh memory repositories.
+Flat archives repeat a tiny executable file under distinct names. Forward
+chains use the same names, each linking to the next until the final file.
+Both must produce the same independently constructed directory. Each iteration
+checks the published root, counts and payload bytes outside the timed import.
+
+```sh
+devenv shell cargo bench --features experimental --bench tar_scaling
+devenv shell cargo test --features experimental --bench tar_scaling
+```
 
 ## Pipelined tar imports
 
@@ -2486,6 +2573,29 @@ lengths retain the configured capacity. A length hint changes allocation only:
 verification still consumes EOF, hashes every byte, and enforces payload limits.
 The [verification buffer report](reports/2026-09-11-verification-buffers.md)
 retains baseline/candidate scratch sizes and validation results.
+
+## Metadata read buffers
+
+`metadata_verification` reads 0, 1, 128, 1,024, 16,384, 65,535, 65,536,
+65,537 and 262,144-byte payloads with known and unknown lengths, and payloads
+over one byte with a one-byte understated length, through three helpers:
+`production` (`VerificationContext::read_to_end_bounded`), `scratch_64k` (the
+former 64 KiB scratch helper) and `hybrid` (a rejected alternative that reads
+known payloads up to 64 KiB straight into the output). Each iteration checks
+complete bytes, identity, size, EOF and the 64 KiB read cap, and that an
+accurate hint sizes production scratch to the payload; preflight JSON lines
+record the largest buffer supplied to the reader. All cases run in
+`benchmark all`.
+`CASITA_METADATA_READ_REVERSE=1` reverses helper order; `benchmark all`
+clears it.
+
+```sh
+cargo bench --no-default-features --features experimental --bench metadata_verification
+cargo bench --no-default-features --features experimental --bench metadata_verification -- --test
+```
+
+The [metadata buffer report](reports/2026-10-06-metadata-buffers/README.md)
+retains both orders and build and host provenance.
 
 ## Native Git import phase profiling
 
@@ -2810,8 +2920,12 @@ checks exact reuse counters, archive identity, root preservation, full checkout
 contents and executable bits, and fsck. Corrupted incoming bytes must fail even
 when the destination already has their payload.
 
-All four runners participate in `benchmark all`:
+The following runners participate in `benchmark all`.
 
+- `file-publication` times a small archive with and without `--force`, then
+  workspace creation and reuse against a warmed, isolated global repository.
+  It checks verified archive bytes, temporary cleanup and the workspace UUID.
+  With `--baseline-bin` it alternates binary order each round.
 - `casitar-scaling`: payload sizes around 64 KiB and object-count scaling.
 - `casitar-import-profile`: opt-in import phase timings.
 - `casitar-pin-profile`: pin-journal counts with a bounded append budget.
@@ -2822,6 +2936,9 @@ including the directory, on opposite sides of the 256-record publication batch.
 The standard import matrix also includes 4,096 files.
 
 ```sh
+benchmark run file-publication --repetitions 20 \
+  --casita-bin target/release/casita --baseline-bin /path/to/main/casita \
+  --output publication.json
 benchmark run casitar-pin-profile --profile smoke --repetitions 1 \
   --casita-bin /absolute/candidate --baseline-bin /absolute/baseline \
   --output /absolute/boundary.json
@@ -2890,3 +3007,263 @@ streaming memory footprint. Source decoding is outside this measurement.
 benchmark run git-verified-stream --profile smoke --output /tmp/git-verified-stream-smoke.json
 benchmark run git-verified-stream --backend both --repetitions 7 --cpu-affinity 0,1,2,3 --output /tmp/git-verified-stream-paired.json
 ```
+
+## Git closure import
+
+`git-closure-import` measures cold import, source-free warm reuse, a changed root
+sharing a complete subtree, and a changed wide tree sharing individual blobs.
+Every sample checks exact imported/reused counts and exhaustively verifies the
+resulting closure outside the timed region. The suite is included in
+`benchmark all`; both memory and local persistent backends run by default.
+Memory cases use a 64-object publication limit; local cases use the production
+limit, recorded in each sample. Both use a 64-object in-memory spill threshold.
+Each sample also reports `blob_witnesses`, the stored witnesses among every
+blob imported so far, which must match the probe's declared
+[witness policy](#git-witness-policies) exactly.
+
+```sh
+benchmark run git-closure-import --profile smoke --output /tmp/git-closure-smoke.json
+benchmark run git-closure-import --counts 1024 --max-buffered-bytes 67108864 --file-bytes 1024 --concurrency 1,4,16 --backend local --repetitions 5 --output /tmp/git-closure-small.json
+benchmark run git-closure-import --counts 16 --max-buffered-bytes 67108864 --file-bytes 4194304 --content random --backend local --repetitions 5 --output /tmp/git-closure-large.json
+benchmark run git-closure-import --counts 256 --max-buffered-bytes 67108864 --file-bytes 4194304 --content mixed --backend local --repetitions 5 --output /tmp/git-closure-mixed.json
+```
+
+`--layout loose|packed|both` selects Git source layout. Repeated contents are
+highly compressible and differ by file index, encouraging Git pack deltas.
+Random contents use a deterministic xorshift sequence; mixed workloads use a
+large file every 16 entries and 1 KiB files otherwise. Source generation and
+Git packing are outside import timing. Cold means a fresh Casita destination,
+not a cold operating-system page cache.
+
+For comparisons, preserve the baseline integration-test executable and supply
+`--baseline-binary /path/to/baseline --probe-binary /path/to/candidate --no-build`.
+Runs alternate baseline/candidate order on successive repetitions and retain
+executable SHA-256 fingerprints, raw process output and all audited samples.
+Builds use `--no-default-features --features native,git,experimental`, matching
+the evaluator library. Use the same flags for both binaries. The per-operation
+wall time excludes fixture creation and audits; process CPU time and peak RSS
+include them and must not be described as import-only measurements.
+Large-object memory claims need a separate import-only measurement to avoid the
+fixture's high-water mark.
+
+When `/path/to/probe.build.json` exists, the closure harness checks that its
+`executable_sha256` matches the binary and records the build metadata. Paired
+manifests must agree on `lockfile_sha256`, `features`, `default_features`, and
+any recorded `rustc_version` and `rustflags`. Archives must copy the exact
+`Cargo.lock` before building: Git archives omit this repository's ignored lockfile.
+A report without manifests does not establish dependency equality. Preserve each
+built executable outside the shared Cargo target directory before building
+another checkout, which can replace the same test-executable filename.
+
+On Linux, `--cpu-affinity 0,1,2,3` restricts the benchmark and its children to
+those allowed CPUs and restores the caller's affinity afterwards. Choose CPUs
+from the same core class on heterogeneous machines. Reports record the actual
+affinity and available maximum-frequency metadata. This controls placement,
+not exclusive access: competing workloads can still add noise. Paired summaries
+include each workload's median and range of paired wall-time reductions; fewer
+than five pairs are explicitly marked as insufficient samples.
+
+The default source-byte windows include 1023/1024/1025 and 2047/2048/2049
+bytes: the former straddle single-body admission and the latter straddle
+two-body read-ahead for 1 KiB blobs. Paired reports preserve every sample,
+including noisy or negative results.
+
+Dashboards and `benchmark revisions` report one observation per operation,
+variant and complete workload: backend, layout, file count and size, content,
+concurrency and source window. Only repetitions of one configuration share an
+observation.
+
+`git-closure-import-small-files` registers the workload where storing a
+witness per blob was a large share of import cost: 16384 64-byte files from
+a packed source into a local repository, with a 64 MiB source window and 16
+objects staged concurrently. It uses the same probe and correctness gates,
+and is included in `benchmark all`. Deriving Git blob completeness was
+measured on it against the last `stored-blobs` revision:
+
+```sh
+benchmark run git-closure-import-small-files --repetitions 11 --baseline-binary /path/to/baseline --probe-binary /path/to/candidate --no-build --output /tmp/git-closure-derived-blobs.json
+```
+
+Over eleven pairs, cold imports fell from a median 4.46 s to 3.10 s, a median
+paired reduction of 31% (23% to 44%), as the stored blob witnesses fell from
+16384 to none. Wide deltas probe every present blob either way and stayed
+within noise: a median 3% reduction, with pairs from 26% slower to 9% faster.
+The host was shared.
+
+## Git closure audit
+
+`git-closure-audit` imports one packed linear Git history whose commits each
+add a distinct tree and blob. A built-in registry trusts the importer's closure
+construction; a custom registry wrapping the native formats must audit every
+imported object with its link verifier before closure witnesses are recorded.
+Each sample reports `link_audits`, the custom verifier's call count during the
+cold import, or null for a built-in registry, whose trusted construction calls
+no verifier. Candidates must audit each object exactly once, since walks that
+repeated shared history would grow quadratically; a paired baseline must audit
+each at least once.
+
+Samples also report `witnesses`, `witness_commits` and `max_witness_batch`
+from the witnesses each metadata commit of the cold import records. Proofs
+spill and stream into witness-only commits, so the largest commit, and the
+witness inventory held in memory, is one publication batch. The gate requires
+exactly the witnesses the probe's declared [witness policy](#git-witness-policies)
+implies, in full batches of the configured size.
+
+Every sample also checks exact imported counts, a source-free warm import and
+an exhaustive closure verification outside the timed region. Defaults straddle
+publication batching for custom registries, which witness every object: 16
+commits (48 objects) fit one 64-object witness batch while 64 commits span
+three, and 4096 commits span three default 4096-object batches. Built-in
+registries under `derived-blobs` witness only trees and commits, two per
+commit. Custom registries can only be configured over in-memory stores, so
+every case uses the memory backend. The suite is included in `benchmark all`.
+
+```sh
+benchmark run git-closure-audit --profile smoke --output /tmp/git-closure-audit-smoke.json
+benchmark run git-closure-audit --registry custom --repetitions 5 --output /tmp/git-closure-audit.json
+```
+
+Paired runs accept `--baseline-binary /path/to/baseline --probe-binary
+/path/to/candidate --no-build`, alternate execution order and report each
+variant's deterministic `link_audits`, `witnesses` and `max_witness_batch`
+beside paired wall-time reductions. Build both executables with `cargo test
+--release -p casita --no-default-features --features native,git,experimental
+--test git_closure_custom_formats --no-run`. Dashboards and `benchmark
+revisions` report one cold-import observation per commit count, registry,
+publication batch and variant.
+
+### Git witness policies
+
+Both Git closure probes declare a witness policy: a constant in their source
+naming the closure witnesses their revision's imports store. Under
+`stored-blobs`, imports witness every object they import. Under
+`derived-blobs`, a present built-in Git blob is complete without a witness, so
+built-in imports store none for one unless it is a selected root. The harness
+never infers a policy from what a probe measured, so a regression fails the
+policy its own revision declares. Each probe asserts its own measurements
+against its declaration, and the harness holds every artifact exactly to it,
+rejects an unknown or changing one, and records it with the artifact.
+`benchmark revisions` therefore checks every revision strictly, including
+revisions on either side of a deliberate witness change.
+
+### Chunk upload completion
+
+`chunk-upload-completion` compares production writers using separate immutable
+executables. Controlled stragglers delay one in eight chunk puts; `--delays-ms 0`
+provides the zero-delay control. The timer covers the payload write only. Every
+sample verifies independent FastCDC boundaries and hashes, exact blob identity,
+full Bao-verified readback, and that all started uploads finished. Standard cases
+cover the 512-byte chunker minimum, 2048-byte maximum, and byte-budget admission
+on both sides of one-upload and four-upload windows. Reservations round up in
+64 KiB units even for small chunks; 64 KiB therefore permits only one upload.
+`--concurrency` sets the per-writer upload window: 4 by default, with standard
+runs adding 2 and 32, the production default, which a 4 MiB budget fully
+admits. A writer buffers 16 upload windows of completed metadata behind its
+earliest pending chunk, never fewer than 64 entries, so 2 and 4 uploads share
+that floor while 32 buffer 512 entries. Standard runs include 8 ms and 50 ms
+stragglers to exercise different amounts of reordering. The scaled bound avoids
+retaining every completed chunk behind a stalled upload. This suite is included
+in `benchmark all`.
+
+```sh
+cargo test --release -p casita --no-default-features --features native,experimental --test chunk_upload_completion --no-run
+benchmark run chunk-upload-completion --profile smoke --probe-binary /path/to/probe --no-build --output /tmp/chunk-completion-smoke.json
+benchmark run chunk-upload-completion --file-bytes 65536,1048576 --budgets 196607,196608,196609,1048576,4194304 --delays-ms 0,8,50 --concurrency 2,4,32 --repetitions 5 --cpu-affinity 0,1,2,3 --baseline-binary /path/to/before --probe-binary /path/to/after --no-build --output /tmp/chunk-completion-paired.json
+benchmark run chunk-upload-completion --file-bytes 4194304 --budgets 4194304 --delays-ms 50 --concurrency 4,32 --repetitions 5 --cpu-affinity 0,1,2,3 --baseline-binary /path/to/before --probe-binary /path/to/after --no-build --output /tmp/chunk-completion-window.json
+```
+
+Build each source checkout in its own Cargo target directory, freeze both
+executables before subsequent builds, and preserve the same Cargo.lock and
+settings. Optional `.build.json` fingerprints are checked before comparing.
+Reports retain failed gates, every sample, and paired ranges;
+synthetic storage-delay results are not end-to-end Git import speedups.
+
+Measured against the parent of `perf: admit chunk uploads in completion order`
+(source-order completion), with 1 MiB writes, a 4 MiB budget, and five alternating
+pairs on four pinned physical cores. Builds used Rust 1.96.0, release mode, and
+identical fixtures and lockfiles. Times below are medians; the percentage is the
+median paired time reduction, so negative values mean slower writes.
+
+| Uploads | Straggler delay (ms) | Parent | Completion order | Time reduction |
+| --- | --- | --- | --- | --- |
+| 4 | 0 | 0.0194 s | 0.0200 s | -9.5% |
+| 32 | 0 | 0.0183 s | 0.0197 s | -9.2% |
+| 4 | 50 | 5.3137 s | 1.6786 s | +68.4% |
+| 32 | 50 | 1.1908 s | 0.2431 s | +79.6% |
+
+These measurements isolate completion scheduling before hash batching. The
+zero-delay pairs spanned both gains and regressions; five pairs do not establish
+a stable difference without storage delays. Synthetic delayed storage does not
+predict end-to-end Git import speedups.
+[Samples and build fingerprints](reports/2026-10-04-chunk-writer/completion.json)
+retain all five pairs for each configuration.
+
+```sh
+benchmark run chunk-upload-completion --file-bytes 1048576 --budgets 4194304 --delays-ms 0,50 --concurrency 4,32 --repetitions 5 --cpu-affinity 0,1,2,3 --baseline-binary /path/to/parent --probe-binary /path/to/completion-order --no-build --output /tmp/chunk-completion-parent.json
+```
+
+### Streaming chunk manifests
+
+`chunk-manifest-stream` measures writing and closing a payload generated from a
+repeated deterministic 64 KiB block. Both the fixture and verified readback use
+fixed-size buffers. Every sample checks an independently streamed BLAKE3 digest,
+all returned bytes, and the stored manifest identity. Paired runs reject differing
+blob or manifest hashes. The periodic source limits unique payload data in the
+memory backend while retaining one manifest entry per source chunk.
+
+The probe captures Linux process high-water RSS immediately after close, before
+readback; it includes the runtime and backend, not just manifest allocations.
+The runner also preserves whole-process RSS separately. Standard sizes range
+from 64 KiB to 256 MiB, with memory and local backends. Exact flat/page and
+page-tree fanout boundaries (63/64/65 and 4095/4096/4097 entries) are covered by
+the `streaming_chunk_manifests_preserve_flat_and_paged_bytes_with_bounded_buffers`
+unit test. The stalled-first-upload test covers the reorder bound.
+
+```sh
+benchmark run chunk-manifest-stream --profile smoke --probe-binary /path/to/probe --no-build --output /tmp/manifest-smoke.json
+benchmark run chunk-manifest-stream --file-bytes 65536,16777216,67108864 --backend both --repetitions 5 --cpu-affinity 0,1,2,3 --baseline-binary /path/to/before --probe-binary /path/to/after --no-build --output /tmp/manifest-paired.json
+```
+
+Measured against `perf: admit chunk uploads in completion order`, the actual
+parent, which retains all completed chunk metadata and sorts it after EOF.
+The candidate is `perf: build chunk manifests incrementally`; neither includes
+hash batching. Five alternating pairs wrote 256 MiB using four uploads and a
+1 MiB budget on the same four pinned physical cores, compiler, and release
+settings as the completion comparison above.
+
+| Backend | Parent time | Streaming time | Parent peak RSS | Streaming peak RSS | Time reduction |
+| --- | --- | --- | --- | --- | --- |
+| memory | 2.519 s | 2.391 s | 13.58 MiB | 5.13 MiB | +4.9% |
+| local | 2.799 s | 1.753 s | 13.03 MiB | 4.88 MiB | +12.8% |
+
+Times and RSS are medians; time reductions are medians of paired reductions.
+The goal is bounded manifest metadata, not a guaranteed speedup. RSS includes
+the runtime and backend, and these periodic-input measurements do not establish
+a bound on the entire writer's memory.
+[Samples and build fingerprints](reports/2026-10-04-chunk-writer/manifest.json)
+retain every observation and the paired ranges.
+
+```sh
+benchmark run chunk-manifest-stream --file-bytes 268435456 --backend both --repetitions 5 --cpu-affinity 0,1,2,3 --baseline-binary /path/to/completion-order --probe-binary /path/to/streaming --no-build --output /tmp/manifest-parent.json
+```
+
+### Chunk hash batching
+
+`chunk-hash-batch` measures cold and duplicate writes across chunk sizes,
+upload concurrency, memory admission, and the inline-hashing boundary. It runs
+in `benchmark all`. See the
+[cases, correctness gates, and measurement notes](chunk-hash-batch.md)
+for reproducible commands and retained paired reports.
+
+### Full physical fsck latency
+
+`python -m benchmarks.cli run physical-fsck --profile standard --output benchmarks/results/physical-fsck.json`
+measures complete physical byte, digest, and size verification over synthetic
+packed payloads with zero or one millisecond of modeled storage wait per read.
+Standard cases cover 6/7/8/9/166/840 files, including both sides of the bounded
+read window; these file counts are not Relay revision counts. Each sample also
+requires exact payload counts, a clean full logical audit, and rejection of
+subsequent physical pack corruption. Those audits are outside timing. The suite
+is included in `benchmark all` and accepts an immutable `--probe-binary` with
+`--no-build`. This controlled wait model is not a paced Relay, cold-cache,
+provider-capacity, or device/network qualification.

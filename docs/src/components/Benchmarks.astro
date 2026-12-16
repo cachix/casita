@@ -59,7 +59,7 @@ import { comparisons, environment, repetitions, sourceUrl, tools, workloads } fr
   </div>
 </section>
 <style>
-  .benchmarks-section { padding-bottom: 7rem; }
+  .benchmarks-section { padding-block: 7rem; }
   casita-benchmarks { display: block; margin-top: 2.5rem; }
   .benchmark-toolbar { display: flex; justify-content: space-between; align-items: end; flex-wrap: wrap; gap: 1rem; padding-bottom: 1.8rem; border-bottom: 1px solid var(--landing-line); }
   .benchmark-controls { display: flex; flex-wrap: wrap; gap: 1rem; }
@@ -87,7 +87,7 @@ import { comparisons, environment, repetitions, sourceUrl, tools, workloads } fr
   .benchmark-method a, .measurement-note a { color: var(--sl-color-text-accent); }
   .tool-versions { overflow-wrap: anywhere; }
   .benchmark-actions { margin-top: 1.5rem; }
-  @media (max-width: 52rem) { .benchmarks-section { padding-bottom: 5rem; } .benchmark-charts { grid-template-columns: 1fr; gap: 2.5rem; } figcaption p { min-height: 0; } }
+  @media (max-width: 52rem) { .benchmarks-section { padding-block: 5rem; } .benchmark-charts { grid-template-columns: 1fr; gap: 2.5rem; } figcaption p { min-height: 0; } }
 </style>
 <script>
   class CasitaBenchmarks extends HTMLElement {

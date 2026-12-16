@@ -2,6 +2,7 @@ use super::*;
 use crate::blob::BlobGc;
 use crate::metadata::MetadataStore;
 use futures::{FutureExt, StreamExt};
+use sha1_checked::Digest as _;
 
 const MAX_DEPTH: usize = 64;
 const MAX_NODES: u64 = 1_000_000;
@@ -22,7 +23,7 @@ enum Hasher {
 impl Hasher {
     fn new(algorithm: NarHashAlgorithm) -> Self {
         match algorithm {
-            NarHashAlgorithm::Md5 => Self::Md5(md5::Digest::new()),
+            NarHashAlgorithm::Md5 => Self::Md5(md5::Md5::new()),
             NarHashAlgorithm::Sha1 => Self::Sha1(Box::new(sha1_checked::Sha1::new())),
             NarHashAlgorithm::Sha256 => Self::Sha256(Sha256::new()),
             NarHashAlgorithm::Sha512 => Self::Sha512(Sha512::new()),
@@ -30,7 +31,7 @@ impl Hasher {
     }
     fn update(&mut self, bytes: &[u8]) {
         match self {
-            Self::Md5(h) => md5::Digest::update(h, bytes),
+            Self::Md5(h) => h.update(bytes),
             Self::Sha1(h) => h.update(bytes),
             Self::Sha256(h) => h.update(bytes),
             Self::Sha512(h) => h.update(bytes),
@@ -38,7 +39,7 @@ impl Hasher {
     }
     fn finish(self) -> Result<Vec<u8>, NarError> {
         Ok(match self {
-            Self::Md5(h) => md5::Digest::finalize(h).to_vec(),
+            Self::Md5(h) => h.finalize().to_vec(),
             Self::Sha1(h) => {
                 let result = (*h).try_finalize();
                 if result.has_collision() {
@@ -248,7 +249,7 @@ async fn decode<R: AsyncRead + Unpin + Send>(
     // error before dropping the pipe end the next one is waiting on.
     let first = std::sync::Arc::new(std::sync::Mutex::new(None::<NarError>));
     let record = |error: NarError| record_first(&first, error);
-    let decoder = tokio::task::spawn_blocking({
+    let decoder = super::decoder::run({
         let first = first.clone();
         move || {
             let mut wire = tokio_util::io::SyncIoBridge::new(wire);
@@ -310,7 +311,7 @@ async fn decode<R: AsyncRead + Unpin + Send>(
         consumed
     };
     let (consumed, decoded, pumped) = tokio::join!(consume, decoder, pump);
-    decoded.map_err(NarError::storage)?;
+    decoded?;
     if let Some(error) = first.lock().unwrap().take() {
         return Err(error);
     }

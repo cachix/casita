@@ -13,6 +13,19 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Added
 
+- The experimental Rust API adds `MutationSession::stage_linked` to stage a
+  `casita.linked.v1` object from a set of required links and an opaque body.
+  Applications can publish it under a local root to retain several objects
+  together.
+
+- `GitClosureImport` imports selected native Git closures without named views or
+  per-revision inventories. It reuses verified subtrees and returns a retained
+  reader protecting the result until application roots are published. A
+  malformed selection, or a selected root of the wrong type, fails as invalid
+  input before decoding. Closure witnesses are committed in batches of at most
+  `max_batch_objects`, and only once the whole selection is proven complete.
+  Repeating an interrupted import completes them.
+
 - `MutationSession::stage_object_reader_with_size` verifies an exact-length
   source while writing it, avoiding a verification reread of the stored payload.
   Native identity, complete consumption, and backend digest and length remain
@@ -113,12 +126,39 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Changed
 
+- Tar import accepts a `./` root directory and normalizes `.` components in
+  member paths and hard link targets before detecting duplicates and conflicts.
+
+- Tar and OCI filesystem imports use `tar-codec` instead of `astral-tokio-tar`.
+  The decoder requires UTF-8 paths and link targets and rejects legacy v7,
+  mixed POSIX/GNU framing, sparse files, and unknown PAX vendor extensions.
+  Any execute bit marks a regular file executable. Sparse expansion limits
+  remain available for compatibility, and reported sparse expansion is zero.
+  The experimental `TarImportError::UnsupportedEntry` now carries
+  `tar_codec::SpecialKind`.
+
+- Bounded metadata reads during verification size their scratch buffer from
+  the payload's length hint instead of always allocating 64 KiB.
+- Chunk hashing batches up to four chunks and 1 MiB per blocking job;
+  larger individual chunks run alone. A lone chunk of at most 4 KiB
+  is hashed inline.
+- Chunked blob writes store manifest pages as their source-ordered prefix
+  completes. Completed metadata behind a straggler is bounded to 16 upload
+  windows, with a minimum of 64 entries, plus in-flight uploads. A stalled
+  writer releases queued memory admission, and publication checks that the
+  manifest covers every hashed byte. Encodings and blob identities are unchanged.
+- Chunked blob writes refill their upload window whenever any upload
+  completes and keep driving uploads while source reads are pending.
 - Publishing a built-in raw blob no longer stores a closure witness for it,
   and incremental closure checks no longer open its payload. A blob record has
   no links and names its own payload, so its presence already proves a
   complete closure. Imports no longer record a witness for every file, and the
   import cache recognizes any present blob. Named root targets still keep a
   witness.
+- Built-in Git blobs, like raw blobs, need no stored closure witness. Git
+  closure imports record witnesses only for trees, commits, tags and selected
+  roots, probe blobs for presence alone, and incremental closure checks settle
+  stored or staged Git blobs without opening their payloads.
 - Republishing objects or witnesses that already exist no longer rewrites
   them. Turso stores a new object's witness with its row and updates only
   rows still unwitnessed; WAL3 deltas carry only objects and witnesses the
@@ -232,6 +272,41 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Fixed
 
+- Catalog synchronization preserves flushed and prepared payload changes across
+  concurrent publication, retries, and cancellation. Readers capture a coherent
+  catalog view and retry deferred-run loading when synchronization replaces it.
+
+- On Unix, `casita init` now publishes a fully synced `.casita` marker and
+  syncs the workspace directory on creation and reuse. If the directory
+  sync fails, retrying `init` preserves the workspace UUID. Workspace imports
+  skip marker staging files left by concurrent or interrupted initialization.
+- On Unix, `casita archive create` and the Casitar Rust API sync the destination
+  directory after publishing an archive. If the directory sync fails, export
+  reports an error and leaves the complete archive in place.
+
+- Combined and repairing blob stores support object-scoped reads and Bao
+  proofs. Repair uploads use the reader's pin during concurrent collection.
+
+- Blob overwrites now report `InvalidInput` for non-blob objects and
+  replacement ranges outside the blob or beyond the integer limit.
+
+- Memory and SQLite now reject validation marks for missing objects with
+  `MissingObject`, matching WAL3 even when the commit sets no roots.
+
+- NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
+  archive decoder occupied a blocking worker while waiting on the consumer,
+  which needs that pool to store the archive; with one worker, a 32 MiB file
+  never finished importing. Decoders now run on their own threads, at most 16
+  per process; further imports wait for a decoder slot.
+- A chunked writer waiting on the shared chunk memory budget keeps its
+  place in the queue while its own uploads complete.
+- A lone loose chunk whose blob identity is known at EOF is protected
+  together with its blob and Bao path, avoiding a second ledger edit.
+- A new loose chunk uses one existence probe. Pinned writers remember
+  chunks they store so repeated chunks in the batch need no further probe.
+- A cancelled chunked write retains its chunk memory budget while queued
+  hashing or compression still holds the chunk bytes, preventing concurrent
+  writers from exceeding the budget.
 - Traversals that spill to temporary storage open their spill database on
   the blocking pool, like every later statement, instead of parsing its schema
   on the caller's stack. Deep publications with small spill limits could

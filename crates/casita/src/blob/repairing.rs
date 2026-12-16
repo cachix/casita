@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite};
-use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, RwLock};
+use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock};
 
 use super::{
     BlobBatchGuard, BlobGc, BlobIntegrityError, BlobReader, BlobStore, BlobStreamReader,
@@ -20,6 +20,7 @@ use super::{
 };
 use crate::digest::{BlobId, ChunkId};
 use crate::error::Error;
+use crate::metadata::DataPinLease;
 
 /// A failed attempt to replace a corrupt near-tier representation from the far
 /// tier.
@@ -65,11 +66,15 @@ impl BlobRepairError {
 /// collection uses durable pins and may proceed during reads and repair. Raw
 /// deletion calls serialize against raw readers, writers, and repair. The far
 /// tier is a read-only repair source whose lifetime is managed by its owner.
+/// For object-scoped reads, only the near tier has a repository catalog.
+/// The far tier must support scoped reads without one.
 #[derive(Clone)]
 pub struct RepairingBlobStore {
     near: ChunkedBlobStore,
     far: ChunkedBlobStore,
-    repairs: Arc<Mutex<HashMap<BlobId, Arc<RepairFlight>>>>,
+    // Registry critical sections contain no I/O or awaits. Cancellation must
+    // unlink its flight in Drop, without relying on another task being polled.
+    repairs: Arc<StdMutex<HashMap<BlobId, Arc<RepairFlight>>>>,
     gate: Arc<RwLock<()>>,
 }
 
@@ -79,7 +84,7 @@ impl RepairingBlobStore {
         Self {
             near,
             far,
-            repairs: Arc::new(Mutex::new(HashMap::new())),
+            repairs: Arc::new(StdMutex::new(HashMap::new())),
             gate: Arc::new(RwLock::new(())),
         }
     }
@@ -98,7 +103,7 @@ impl RepairingBlobStore {
     pub(crate) async fn repair_waiters(&self, digest: &BlobId) -> usize {
         self.repairs
             .lock()
-            .await
+            .expect("repair registry mutex poisoned")
             .get(digest)
             .map_or(0, |flight| flight.waiters.load(Ordering::SeqCst))
     }
@@ -159,7 +164,7 @@ impl RepairingBlobStore {
     #[tracing::instrument(name = "blob.repairing.repair", skip_all, fields(blob = %digest))]
     async fn repair_once(&self, digest: BlobId, near: String) -> Result<(), Error> {
         let (flight, leader) = {
-            let mut repairs = self.repairs.lock().await;
+            let mut repairs = self.repairs.lock().expect("repair registry mutex poisoned");
             match repairs.get(&digest) {
                 Some(flight) => (flight.clone(), false),
                 None => {
@@ -176,7 +181,7 @@ impl RepairingBlobStore {
                 RepairLeader::new(digest, near.clone(), flight.clone(), self.repairs.clone());
             let outcome = self.perform_repair(digest, near).await;
             flight.complete(outcome.clone());
-            remove_flight(&self.repairs, digest, &flight).await;
+            remove_flight(&self.repairs, digest, &flight);
             completion.disarm();
             return outcome.map_err(|error| Error::Backend(Box::new(error)));
         }
@@ -237,25 +242,33 @@ impl RepairingBlobStore {
         }
     }
 
-    async fn guarded_reader(&self, digest: &BlobId) -> Result<Option<Box<dyn BlobReader>>, Error> {
+    async fn guarded_reader(
+        &self,
+        digest: &BlobId,
+        pin: Option<&DataPinLease>,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         let guard = self.gate.clone().read_owned().await;
-        match validated_reader(&self.near, digest).await {
-            Ok(Some(reader)) => Ok(Some(Box::new(GuardedReader::new(reader, guard)))),
-            Ok(None) => Ok(validated_reader(&self.far, digest)
-                .await?
-                .map(|reader| Box::new(GuardedReader::new(reader, guard)) as Box<dyn BlobReader>)),
+        let open = async |store: &ChunkedBlobStore, catalog: Option<&[u8]>| match pin {
+            Some(pin) => {
+                let reader = store.open_read_scoped(digest, pin.clone(), catalog).await?;
+                verify_and_rewind(reader, digest).await
+            }
+            None => validated_reader(store, digest).await,
+        };
+        let reader = match open(&self.near, catalog).await {
+            Ok(Some(reader)) => Some(reader),
+            Ok(None) => open(&self.far, None).await?,
             Err(error) if repairable_near_error(&error) => {
                 self.repair_once(*digest, error.to_string()).await?;
-                let reader =
-                    validated_reader(&self.near, digest)
-                        .await?
-                        .ok_or(Error::NotFound {
-                            digest: (*digest).into(),
-                        })?;
-                Ok(Some(Box::new(GuardedReader::new(reader, guard))))
+                // Reopen against the same protected catalog, even after repair.
+                Some(open(&self.near, catalog).await?.ok_or(Error::NotFound {
+                    digest: (*digest).into(),
+                })?)
             }
-            Err(error) => Err(error),
-        }
+            Err(error) => return Err(error),
+        };
+        Ok(reader.map(|reader| Box::new(GuardedReader::new(reader, guard)) as Box<dyn BlobReader>))
     }
 }
 
@@ -326,7 +339,36 @@ impl BlobStore for RepairingBlobStore {
     }
 
     async fn open_read(&self, digest: &BlobId) -> Result<Option<Box<dyn BlobReader>>, Error> {
-        self.guarded_reader(digest).await
+        self.guarded_reader(digest, None, None).await
+    }
+
+    async fn open_read_scoped(
+        &self,
+        digest: &BlobId,
+        pin: DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn BlobReader>>, Error> {
+        // Repair uploads belong to this reader, never to unrelated writers.
+        self.near
+            .write_scope()
+            .with_pin(pin.clone())
+            .run(self.guarded_reader(digest, Some(&pin), catalog))
+            .await
+    }
+
+    async fn open_proof_scoped(
+        &self,
+        digest: &BlobId,
+        size: u64,
+        pin: DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
+        let guard = self.gate.clone().read_owned().await;
+        let reader = super::CombinedBlobStore::new(&self.near, &self.far)
+            .open_proof_scoped(digest, size, pin, catalog)
+            .await?;
+        Ok(reader
+            .map(|reader| Box::new(GuardedReader::new(reader, guard)) as Box<dyn BlobStreamReader>))
     }
 
     async fn read_to_vec(&self, digest: &BlobId) -> Result<Option<Vec<u8>>, Error> {
@@ -369,10 +411,7 @@ impl BlobStore for RepairingBlobStore {
         self.near.begin_batch()
     }
 
-    fn begin_pinned_batch(
-        &self,
-        pin: crate::metadata::DataPinLease,
-    ) -> Result<BlobBatchGuard, Error> {
+    fn begin_pinned_batch(&self, pin: DataPinLease) -> Result<BlobBatchGuard, Error> {
         self.near.begin_pinned_batch(pin)
     }
 
@@ -556,7 +595,14 @@ async fn validated_reader(
     store: &ChunkedBlobStore,
     digest: &BlobId,
 ) -> Result<Option<Box<dyn BlobReader>>, Error> {
-    let Some(mut reader) = store.open_read(digest).await? else {
+    verify_and_rewind(store.open_read(digest).await?, digest).await
+}
+
+async fn verify_and_rewind(
+    reader: Option<Box<dyn BlobReader>>,
+    digest: &BlobId,
+) -> Result<Option<Box<dyn BlobReader>>, Error> {
+    let Some(mut reader) = reader else {
         return Ok(None);
     };
     let mut hasher = blake3::Hasher::new();
@@ -629,12 +675,12 @@ impl Drop for RepairWaiter<'_> {
     }
 }
 
-async fn remove_flight(
-    repairs: &Mutex<HashMap<BlobId, Arc<RepairFlight>>>,
+fn remove_flight(
+    repairs: &StdMutex<HashMap<BlobId, Arc<RepairFlight>>>,
     digest: BlobId,
     flight: &Arc<RepairFlight>,
 ) {
-    let mut repairs = repairs.lock().await;
+    let mut repairs = repairs.lock().expect("repair registry mutex poisoned");
     if repairs
         .get(&digest)
         .is_some_and(|current| Arc::ptr_eq(current, flight))
@@ -647,7 +693,7 @@ struct RepairLeader {
     digest: BlobId,
     near: String,
     flight: Arc<RepairFlight>,
-    repairs: Arc<Mutex<HashMap<BlobId, Arc<RepairFlight>>>>,
+    repairs: Arc<StdMutex<HashMap<BlobId, Arc<RepairFlight>>>>,
     armed: bool,
 }
 
@@ -656,7 +702,7 @@ impl RepairLeader {
         digest: BlobId,
         near: String,
         flight: Arc<RepairFlight>,
-        repairs: Arc<Mutex<HashMap<BlobId, Arc<RepairFlight>>>>,
+        repairs: Arc<StdMutex<HashMap<BlobId, Arc<RepairFlight>>>>,
     ) -> Self {
         Self {
             digest,
@@ -677,29 +723,24 @@ impl Drop for RepairLeader {
         if !self.armed {
             return;
         }
+        // Retire the registration before waking existing waiters so a new
+        // reader can lead a repair even without a running executor.
+        remove_flight(&self.repairs, self.digest, &self.flight);
         self.flight.complete(Err(BlobRepairError {
             digest: self.digest,
             near: self.near.clone(),
             repair: "repair was cancelled before publication completed".to_owned(),
         }));
-        let repairs = self.repairs.clone();
-        let flight = self.flight.clone();
-        let digest = self.digest;
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                remove_flight(&repairs, digest, &flight).await;
-            });
-        }
     }
 }
 
-struct GuardedReader {
-    inner: Box<dyn BlobReader>,
+struct GuardedReader<R> {
+    inner: R,
     _guard: OwnedRwLockReadGuard<()>,
 }
 
-impl GuardedReader {
-    fn new(inner: Box<dyn BlobReader>, guard: OwnedRwLockReadGuard<()>) -> Self {
+impl<R> GuardedReader<R> {
+    fn new(inner: R, guard: OwnedRwLockReadGuard<()>) -> Self {
         Self {
             inner,
             _guard: guard,
@@ -707,7 +748,7 @@ impl GuardedReader {
     }
 }
 
-impl AsyncRead for GuardedReader {
+impl<R: AsyncRead + Unpin> AsyncRead for GuardedReader<R> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -717,7 +758,7 @@ impl AsyncRead for GuardedReader {
     }
 }
 
-impl AsyncSeek for GuardedReader {
+impl<R: AsyncSeek + Unpin> AsyncSeek for GuardedReader<R> {
     fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
         Pin::new(&mut self.inner).start_seek(position)
     }
@@ -728,7 +769,7 @@ impl AsyncSeek for GuardedReader {
 }
 
 #[async_trait]
-impl BlobReader for GuardedReader {
+impl BlobReader for GuardedReader<Box<dyn BlobReader>> {
     async fn park(&mut self) {
         self.inner.park().await;
     }
@@ -763,3 +804,6 @@ impl BlobWriter for GuardedWriter {
         self.inner.close().await
     }
 }
+
+#[cfg(test)]
+mod tests;

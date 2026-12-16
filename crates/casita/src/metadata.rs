@@ -337,12 +337,12 @@ pub enum MetadataError {
     /// The same immutable key already names a different record.
     #[error("immutable object conflict at {0}")]
     ImmutableConflict(ObjectKey),
-    /// A root or forward link names an absent record.
+    /// A root, forward link or validation mark names an absent record.
     #[error("object graph is missing {missing}, referenced from {from:?}")]
     MissingObject {
         /// Missing key.
         missing: ObjectKey,
-        /// Referrer, or `None` when a root directly names the missing key.
+        /// Referrer, or `None` for a root or a direct validation mark.
         from: Option<ObjectKey>,
     },
     /// A collection retained set is not closed over forward links and roots.
@@ -837,6 +837,38 @@ impl MetadataSnapshot for MemorySnapshot {
         Ok(self.objects.get(key).cloned())
     }
 
+    async fn object_payload_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<(crate::BlobId, u64)>>, MetadataError> {
+        Ok(keys
+            .iter()
+            .map(|key| {
+                self.objects
+                    .get(key)
+                    .map(|record| (record.payload(), record.payload_size()))
+            })
+            .collect())
+    }
+
+    async fn validated_payload_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<(crate::BlobId, u64)>>, MetadataError> {
+        Ok(keys
+            .iter()
+            .map(|key| {
+                if self.validated.contains(key) {
+                    self.objects
+                        .get(key)
+                        .map(|record| (record.payload(), record.payload_size()))
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+
     async fn validated_closures(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, MetadataError> {
         Ok(keys
             .iter()
@@ -863,21 +895,10 @@ impl MetadataSnapshot for MemorySnapshot {
     }
 }
 
-struct MemoryState {
-    records: OrdMap<MetadataKey, bytes::Bytes>,
-    revision: RepositoryRevision,
-    generation: u64,
-    births: OrdMap<ObjectKey, u64>,
-    objects: OrdMap<ObjectKey, ObjectRecord>,
-    roots: OrdMap<RootName, ObjectKey>,
-    validated: OrdSet<ObjectKey>,
-    payload_catalog: Option<Arc<Vec<u8>>>,
-}
-
 /// In-process implementation of the complete revisioned state contract.
 #[derive(Clone)]
 pub struct MemoryMetadataStore {
-    state: Arc<Mutex<MemoryState>>,
+    state: Arc<Mutex<MemorySnapshot>>,
     pins: Arc<MemoryPinStore>,
     facts: Arc<MemoryVerificationFacts>,
 }
@@ -888,7 +909,7 @@ impl MemoryMetadataStore {
         Ok(Self {
             pins: Arc::new(MemoryPinStore::default()),
             facts: Arc::default(),
-            state: Arc::new(Mutex::new(MemoryState {
+            state: Arc::new(Mutex::new(MemorySnapshot {
                 records: OrdMap::new(),
                 revision: fresh_revision(None)?,
                 generation: 0,
@@ -938,16 +959,7 @@ impl MetadataStore for MemoryMetadataStore {
     )]
     async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
         let state = self.state.lock().map_err(|_| MetadataError::Poisoned)?;
-        Ok(Arc::new(MemorySnapshot {
-            records: state.records.clone(),
-            revision: state.revision,
-            generation: state.generation,
-            births: state.births.clone(),
-            objects: state.objects.clone(),
-            roots: state.roots.clone(),
-            validated: state.validated.clone(),
-            payload_catalog: state.payload_catalog.clone(),
-        }))
+        Ok(Arc::new(state.clone()))
     }
 
     #[tracing::instrument(
@@ -1104,6 +1116,13 @@ impl MemoryMetadataStore {
                 &newly_validated,
             )?;
             for key in newly_validated {
+                // A mark need not be reachable from any newly named root.
+                if !next_objects.contains_key(&key) {
+                    return Err(MetadataError::MissingObject {
+                        missing: key,
+                        from: None,
+                    });
+                }
                 if !next_validated.contains(&key) {
                     next_validated.insert(key);
                 }

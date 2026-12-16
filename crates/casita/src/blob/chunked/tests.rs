@@ -18,6 +18,123 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Notify;
 
+async fn check_scoped_readers(
+    store: impl BlobStore + 'static,
+    state: impl crate::MetadataStore + 'static,
+    key: &crate::ObjectKey,
+    expected: &[u8],
+) {
+    let repository = Repository::new(store, state);
+    let (_, mut reader) = repository.open_object(key).await.unwrap().unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, expected);
+    drop(reader);
+
+    let (_, mut verified) = repository.open_object_verified(key).await.unwrap().unwrap();
+    bytes.clear();
+    verified.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, expected);
+}
+
+#[tokio::test]
+async fn scoped_wrapper_reads_use_the_protected_near_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = Repository::local(directory.path()).await.unwrap();
+    let empty = target.owned_retention_hold().await.unwrap();
+    let near = target.payloads().clone();
+    let state = target.metadata().clone();
+    let (far, _far_dir) = small_chunked_store();
+    let data = vec![19; 65_536];
+    let mutation = target.mutation_session().await.unwrap();
+    let staged = mutation.stage_blob(&data).await.unwrap();
+    let key = staged.record().key().clone();
+    mutation.publish_unrooted(vec![staged]).await.unwrap();
+    drop(mutation);
+    // The shared backend can be synchronized to an older generation.
+    // Both wrappers must resolve against the catalog supplied by the read.
+    near.publication()
+        .synchronize_state_catalog(Some(empty.snapshot().payload_catalog().unwrap()))
+        .await
+        .unwrap();
+    drop(empty);
+
+    check_scoped_readers(
+        crate::CombinedBlobStore::new(near.clone(), far.clone()),
+        state.clone(),
+        &key,
+        &data,
+    )
+    .await;
+    check_scoped_readers(RepairingBlobStore::new(near, far), state, &key, &data).await;
+    crate::flush_repository_leases().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_wrapper_reads_fall_back_without_populating_near() {
+    let (near, _near_dir) = small_chunked_store();
+    let (far, _far_dir) = small_chunked_store();
+    let state = MemoryMetadataStore::new().unwrap();
+    let target = Repository::new(far.clone(), state.clone());
+    let data = vec![37; 65_536];
+    let mutation = target.mutation_session().await.unwrap();
+    let staged = mutation.stage_blob(&data).await.unwrap();
+    let key = staged.record().key().clone();
+    let digest = staged.record().payload();
+    mutation.publish_unrooted(vec![staged]).await.unwrap();
+    drop(mutation);
+
+    check_scoped_readers(
+        crate::CombinedBlobStore::new(near.clone(), far.clone()),
+        state.clone(),
+        &key,
+        &data,
+    )
+    .await;
+    check_scoped_readers(
+        RepairingBlobStore::new(near.clone(), far),
+        state,
+        &key,
+        &data,
+    )
+    .await;
+    assert!(!near.has(&digest).await.unwrap());
+    crate::flush_repository_leases().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_repair_pins_its_replacement_and_reopens_the_reader() {
+    let (near, _near_dir) = small_chunked_store();
+    let (far, _far_dir) = small_chunked_store();
+    let state = MemoryMetadataStore::new().unwrap();
+    let target = Repository::new(near.clone(), state.clone());
+    let data = b"repair this elided chunk";
+    let digest = publish_repair_payload(&target, &far, data).await;
+    crate::flush_repository_leases().await.unwrap();
+    let chunk = near.chunks(&digest).await.unwrap().unwrap()[0].digest;
+    let path = near.chunk_path(&chunk);
+    near.object_store
+        .put(&path, Bytes::from_static(b"not zstd").into())
+        .await
+        .unwrap();
+    let repository = Repository::new(RepairingBlobStore::new(near.clone(), far), state.clone());
+    let (_, mut reader) = repository
+        .open_object(&crate::ObjectKey::blob(digest))
+        .await
+        .unwrap()
+        .unwrap();
+    let inventory = state.pin_store().await.unwrap().inventory().await.unwrap();
+    assert!(inventory.pins.values().any(|pin| pin.resources.contains(
+        &crate::metadata::PinResource::StorageObject(path.to_string())
+    )));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, data);
+    assert_eq!(read_blob(&near, &digest).await.unwrap(), data);
+    drop(reader);
+    crate::flush_repository_leases().await.unwrap();
+}
+
 #[tokio::test]
 async fn scoped_verified_reader_rejects_corrupt_proof_before_returning_bytes() {
     let (store, _directory) = small_chunked_store();
@@ -446,6 +563,7 @@ struct ChaosObjectStore {
     metadata_read_bytes: AtomicUsize,
     metadata_write_bytes: AtomicUsize,
     bao_multipart_completed: Arc<AtomicUsize>,
+    chunk_heads: AtomicUsize,
 }
 
 #[derive(Debug)]
@@ -539,6 +657,7 @@ impl ChaosObjectStore {
             metadata_write_bytes: AtomicUsize::new(0),
             bao_multipart_completed: Arc::new(AtomicUsize::new(0)),
             paused_chunk_puts: AtomicUsize::new(0),
+            chunk_heads: AtomicUsize::new(0),
         }
     }
 
@@ -680,6 +799,9 @@ impl ObjectStore for ChaosObjectStore {
             return Err(self.injected_error("get"));
         }
         let head = options.head;
+        if head && location.as_ref().starts_with("chunks/") {
+            self.chunk_heads.fetch_add(1, Ordering::SeqCst);
+        }
         let result = self.inner.get_opts(location, options).await?;
         if !head {
             let counter = if location.as_ref().starts_with("chunks/") {
@@ -1284,6 +1406,66 @@ async fn identical_chunks_uploaded_together_are_written_once() {
     );
     assert_eq!(backend.chunk_puts.load(Ordering::SeqCst), distinct.len());
     assert_eq!(read_blob(&store, &digest).await, Some(data));
+}
+
+#[tokio::test]
+async fn waiting_chunk_admission_keeps_its_budget_queue_position() {
+    use std::future::Future;
+    use std::task::Poll;
+    // A writer that requeued its reservation whenever one of its own uploads
+    // finished would lose the race against a later waiter in about half of
+    // these rounds. Keeping the queued reservation wins every round.
+    for round in 0..16 {
+        let backend = Arc::new(ChaosObjectStore::new(ChaosFault::PauseChunkUploads));
+        backend.arm();
+        // Two 64 KiB admission units hold two maximum-sized 2 KiB chunks.
+        let store = ChunkedBlobStore::new(backend.clone(), Path::default(), 1024)
+            .with_chunk_memory_budget_bytes(2 * 64 * 1024);
+        let budget = store.chunk_memory_budget.clone();
+        let mut data = vec![0; 100_000];
+        blake3::Hasher::new().finalize_xof().fill(&mut data);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let writer = write_blob(&store, &data);
+            tokio::pin!(writer);
+            // Both admitted uploads wait in storage, so the writer has queued
+            // its next reservation before either of them was first polled.
+            while backend.paused_chunk_puts.load(Ordering::SeqCst) < 2 {
+                tokio::select! {
+                    _ = &mut writer => panic!("writer completed while uploads were paused"),
+                    _ = backend.reached.notified() => {},
+                }
+            }
+            // Boxed so dropping it below also leaves the budget's queue.
+            let mut competitor = Box::pin(budget.reserve(1));
+            assert!(futures::poll!(competitor.as_mut()).is_pending());
+            // The unit released by one finished upload belongs to the writer.
+            backend.resume.notify_one();
+            while backend.paused_chunk_puts.load(Ordering::SeqCst) < 3 {
+                tokio::select! {
+                    _ = &mut writer => panic!("writer completed while uploads were paused"),
+                    _ = backend.reached.notified() => {},
+                    _ = &mut competitor => panic!("a later waiter overtook the writer in round {round}"),
+                }
+            }
+            futures::future::poll_fn(|cx| {
+                assert!(writer.as_mut().poll(cx).is_pending());
+                assert!(competitor.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(competitor);
+            backend.disarm();
+            backend.resume.notify_waiters();
+            let digest = writer.await;
+            assert_eq!(digest, BlobId::new(blake3::hash(&data).into()));
+            assert_eq!(
+                read_blob(&store, &digest).await.as_deref(),
+                Some(data.as_slice())
+            );
+        })
+        .await
+        .unwrap();
+    }
 }
 
 #[tokio::test]
@@ -2455,8 +2637,45 @@ async fn fsck_repair_repairs_a_corrupt_chunk_from_a_verified_replica() {
     );
 }
 
-#[tokio::test]
-async fn fsck_repair_rebuilds_an_existing_corrupt_outboard() {
+// Keep preview and repair usable on libtest's ordinary Windows stack. Use
+// the same smaller Unix stack as the CLI regression: debug MSVC frames are
+// larger, so an oversized inline future must also fail on other platforms.
+#[test]
+fn fsck_repair_rebuilds_an_existing_corrupt_outboard() {
+    const STACK_BYTES: usize = if cfg!(windows) { 2 << 20 } else { 3 << 19 };
+    std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(fsck_repair_rebuilds_an_existing_corrupt_outboard_case())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn fsck_repair_entry_futures_fit_on_standard_stacks() {
+    // Inspect the future's type without constructing an oversized value on
+    // the very stack this regression protects.
+    fn future_bytes<F: std::future::Future>(_: impl FnOnce() -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    let (store, _dir) = small_chunked_store();
+    let repository = Repository::new(store, MemoryMetadataStore::new().unwrap());
+    let preview = future_bytes(|| repository.preview_fsck_repair(None));
+    let repair = future_bytes(|| repository.fsck_repair(None));
+    assert!(
+        preview < 4096 && repair < 4096,
+        "physical fsck state must not be embedded in callers: preview={preview}, repair={repair}"
+    );
+}
+
+async fn fsck_repair_rebuilds_an_existing_corrupt_outboard_case() {
     let (store, _dir) = small_chunked_store();
     let repository = Repository::new(store.clone(), MemoryMetadataStore::new().unwrap());
     let mutation = repository.mutation_session().await.unwrap();
@@ -3204,16 +3423,12 @@ async fn blob_coadmits_known_identities_and_bao_path() {
         let bytes = vec![size as u8; size];
         let blob = write_blob(&store, &bytes).await;
         let inventory = ledger.inventory().await.unwrap();
-        // Packed storage can coadmit a sole chunk after EOF, except at the
-        // maximum. Loose storage emits at the minimum before the blob identity
-        // is known, so it needs one later protection edit for that identity.
+        // Both layouts coadmit a sole chunk, including its loose path, with
+        // the blob after EOF. Only a chunk cut at the maximum is emitted before
+        // the blob identity is known, so it needs one later protection edit.
         assert_eq!(
             inventory.revision - before,
-            if size == average as usize * 2 || (layout == "loose" && size >= average as usize / 2) {
-                2
-            } else {
-                1
-            },
+            if size == average as usize * 2 { 2 } else { 1 },
             "layout={layout} average={average} size={size}"
         );
         let resources = &inventory.pins[&token].resources;
@@ -3241,6 +3456,50 @@ async fn blob_coadmits_known_identities_and_bao_path() {
         drop(batch);
         crate::flush_repository_leases().await.unwrap();
         assert!(ledger.inventory().await.unwrap().pins.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn loose_chunk_writes_probe_each_new_chunk_once() {
+    use crate::metadata::{DataPin, DataPinLease, MemoryPinStore, PinScope};
+    use std::collections::BTreeSet;
+    let data: Vec<u8> = (0..64 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    for pinned in [false, true] {
+        let (store, objects) = chaos_chunked_store(ChaosFault::ReadChunk);
+        let batch = if pinned {
+            let pin = DataPinLease::acquire(
+                Arc::new(MemoryPinStore::default()),
+                DataPin {
+                    scope: PinScope::Staging,
+                    catalog: None,
+                    resources: BTreeSet::new(),
+                },
+            )
+            .await
+            .unwrap();
+            Some(store.begin_pinned_batch(pin).unwrap())
+        } else {
+            None
+        };
+        let requests = || {
+            (
+                objects.chunk_puts.load(Ordering::SeqCst),
+                objects.chunk_heads.load(Ordering::SeqCst),
+            )
+        };
+        let blob = write_blob(&store, &data).await;
+        let (puts, _) = requests();
+        assert!(puts > 1, "pinned={pinned} must store several chunks");
+        // A new loose chunk costs one existence probe, whether presence is
+        // remembered by the pin or by the chunk index. Rewrites probe nothing.
+        assert_eq!(requests(), (puts, puts), "pinned={pinned}");
+        assert_eq!(write_blob(&store, &data).await, blob);
+        assert_eq!(requests(), (puts, puts), "pinned={pinned}");
+        assert_eq!(read_blob(&store, &blob).await.unwrap(), data);
+        drop(batch);
+        crate::flush_repository_leases().await.unwrap();
     }
 }
 
@@ -3657,4 +3916,77 @@ async fn a_parked_reader_does_not_starve_a_second_reader_of_buffers() {
     // The parked reader still finishes its own stream afterwards.
     parked.read_to_end(&mut head).await.unwrap();
     assert_eq!(head.len(), first.len());
+}
+
+// Occupy the runtime's only blocking thread so a real upload owns a queued
+// hash/compression task. Occupying the worker makes cancellation deterministic
+// without timing the CPU work or relying on uploader instrumentation.
+fn check_cancelled_upload_budget(size: usize, average: u32) {
+    struct Release(Option<std::sync::mpsc::Sender<()>>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let store = ChunkedBlobStore::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            Path::default(),
+            average,
+        )
+        .with_chunk_memory_budget_bytes(64 * 1024);
+        let budget = store.chunk_memory_budget.clone();
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        // The guard also releases the worker if an assertion fails.
+        let release = Release(Some(release));
+        let blocker = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        started.await.unwrap();
+        let data = vec![91; size];
+        let mut writing = Box::pin(store.put_slice(&data));
+        assert!(futures::poll!(writing.as_mut()).is_pending());
+        assert_eq!(
+            budget.free_bytes(),
+            0,
+            "the upload must have admitted its chunk before cancellation"
+        );
+        drop(writing);
+        assert_eq!(
+            budget.free_bytes(),
+            0,
+            "queued CPU work still owns the chunk after its writer is cancelled"
+        );
+        assert!(budget.try_reserve(1).is_none());
+        drop(release);
+        blocker.await.unwrap();
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(5), budget.reserve(1))
+            .await
+            .unwrap();
+        drop(permit);
+        assert_eq!(budget.free_bytes(), 64 * 1024);
+    });
+}
+
+#[test]
+fn cancelled_small_upload_keeps_chunk_budget_until_cpu_completion() {
+    // This uses the single-chunk prehashed path and queues compression.
+    check_cancelled_upload_budget(1, 512);
+}
+
+#[test]
+fn cancelled_chunk_hash_keeps_chunk_budget_until_cpu_completion() {
+    // This reaches normal chunking before EOF and queues chunk hashing. The
+    // 32 KiB maximum-size chunk exceeds the bound for hashing a lone chunk
+    // inline, and the one-unit budget forces its group to flush alone.
+    check_cancelled_upload_budget(64 * 1024, 16 * 1024);
 }

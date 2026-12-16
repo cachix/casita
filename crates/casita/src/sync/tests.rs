@@ -337,6 +337,10 @@ async fn transfer_catalog_holds_preserve_historical_reads_until_release() {
                 crate::flush_repository_leases().await.unwrap();
                 collector.try_collect().await.unwrap();
                 assert!(packs(temp.path()).is_empty());
+                drop(collector);
+                drop(source);
+                // The final collection can queue releases that still need this ledger.
+                crate::flush_repository_leases().await.unwrap();
             }
         }
     }

@@ -66,6 +66,13 @@ Without `--repository`, creates or reuses the current directory's `.casita`
 workspace marker after opening the global profile. With `--repository`, creates
 or opens that local profile and prints its path and current repository revision.
 
+On Unix, Casita syncs a new marker before publishing it, then syncs the
+workspace directory. It uses the same open directory for marker creation,
+publication and sync, even if the directory moves. It also syncs the directory
+when reusing a marker.
+If the directory sync fails, Casita reports an error and leaves the marker
+in place. Run `casita init` again to retry the sync with the same workspace UUID.
+
 ### `import`
 
 ```text
@@ -82,6 +89,15 @@ For a filesystem import, `--root` names the tree. When omitted, Casita derives
 a name below `auto/` from the canonical source path. In a workspace, both
 explicit and automatic names are scoped by its UUID. Importing the workspace
 directory omits its `.casita` marker.
+
+On Unix, `init` reserves regular files named `.casita-tmp-<uuid>` with a
+lowercase version 4 UUID for staging. A workspace import skips these files at
+the top level, including any left behind by an interrupted `init`. This also
+applies to `casita import .` before the first marker is published, even inside
+an enclosing workspace. A dangling `.casita` symlink remains part of the tree.
+Nested files, directories, symlinks and explicit `--repository` imports keep
+their usual meaning.
+
 `--retention` publishes the root and policy together for filesystem and tar
 imports. Roots are permanent by default; omitting the flag keeps an existing
 root's policy. Git, Casitar, and OCI imports do not accept this flag.
@@ -131,13 +147,15 @@ casita [--repository PATH] import [-i tar] FILE|- --root NAME \
 Streams one already-decompressed POSIX tar archive into the canonical
 filesystem model without extracting it to disk. A tar file is detected from
 its first valid header; use `-i tar` for standard input. The command accepts regular
-files, directories, symlinks, hard links, and old-GNU sparse files; PAX GNU
-sparse members are rejected. `FILE` may be `-` for standard input.
+files, directories, symlinks, and hard links in POSIX ustar/pax or GNU archives
+with UTF-8 paths and link targets. Legacy v7, mixed-format streams, and sparse
+members are rejected. `FILE` may be `-` for standard input.
 
 The root name is required and is committed only after complete validation.
 Defaults bound raw archive bytes (1 TiB), entries (1,000,000), path bytes
-(4096), individual files (256 GiB), total file bytes (1 TiB), and sparse-hole
-expansion (256 GiB). The corresponding flags override those bounds.
+(4096), individual files (256 GiB), and total file bytes (1 TiB). The
+corresponding flags override those bounds. The sparse-expansion flag remains
+available for compatibility; sparse files are rejected regardless of its value.
 
 ### `object show`
 
@@ -269,6 +287,10 @@ By default, successful checkout also registers an `auto/checkout/...` root
 derived from the canonical destination path. That root retains the materialized
 closure until explicitly removed. `--no-root` skips this step.
 
+Checkout does not flush the tree to stable storage. After a power loss, you
+can remove an incomplete tree and repeat the checkout if the graph is still
+retained.
+
 ## Named roots
 
 Roots retain the complete forward closure of one exact object.
@@ -277,6 +299,8 @@ Roots retain the complete forward closure of one exact object.
 
 ```text
 casita [--repository PATH] root set NAME TARGET [--retention permanent|evictable]
+casita [--repository PATH] root set NAME TARGET --if-absent [--retention permanent|evictable]
+casita [--repository PATH] root set NAME TARGET --if-target KEY [--retention permanent|evictable]
 ```
 
 Atomically sets or replaces `NAME`. `TARGET` may be a full object key or a
@@ -285,6 +309,25 @@ blob and directory records both exist. The target closure must be complete and
 valid. Roots are permanent by default. `--retention` sets the policy in the
 same commit as the root. Without it, replacing a root keeps its existing policy.
 Evictable retention requires the local metadata backend.
+
+`--if-absent` creates the root only while its name is unregistered.
+`--if-target KEY` replaces it only while its current target equals the supplied
+full object key. These flags are mutually exclusive. The condition is checked
+atomically with publication; a concurrent change to another root is retried,
+while a mismatch exits with status 1 and `error[destination_conflict]`, reports
+the expected and observed values, and publishes neither the root nor its
+retention policy. Success exits with status 0 and prints no output.
+
+For example, promote a build only if the release still has the value you read:
+
+```sh
+casita --repository ./cache root set releases/current "$new_key" --if-target "$old_key"
+```
+
+On a conflict, read the current root and decide whether to rebuild or retry.
+The condition compares the current target, not the root's history: removing
+and recreating a name with the same target satisfies `--if-target`; a removed
+name satisfies `--if-absent` again. Workspace root scoping applies as usual.
 
 ### `root retention`
 
@@ -420,9 +463,13 @@ closure through one source snapshot, deduplicates their union, then writes
 payloads and records in canonical order. Equal root sets and logical closures
 produce equal archive bytes regardless of selector order or traversal spill.
 
-File output is staged, synced, and atomically published. It refuses an existing
-destination by default, including one created concurrently; `--force` selects
-atomic replacement. `--output -` writes only archive bytes to stdout and sends
+Casita stages and syncs the file before publishing it atomically. It refuses
+an existing destination by default, including one created concurrently.
+`--force` selects atomic replacement. On Unix, Casita then syncs the destination
+directory. If this last sync fails, the command reports an error. The complete
+archive is visible, but its name may be lost on power failure.
+
+`--output -` writes only archive bytes to stdout and sends
 the human report to stderr. `--json` and `--force` are rejected for stdout
 output.
 
