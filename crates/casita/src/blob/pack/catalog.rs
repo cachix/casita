@@ -33,6 +33,11 @@ impl CatalogChanges {
     }
 }
 
+pub(super) struct CatalogCandidate {
+    pub(super) catalog: Catalog,
+    pub(super) state: PreparedIndexCatalog,
+}
+
 pub(super) struct PreparedIndexCatalog {
     pub(super) parent: Option<Digest>,
     pub(super) sidecars: BTreeMap<BlobId, u64>,

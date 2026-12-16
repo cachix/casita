@@ -71,7 +71,7 @@ use tokio::sync::Mutex;
 
 use super::chunked::{delete_object, digest_from_location, kind_prefix, put_object, sharded_path};
 use super::local_durability::{LocalCatalogLock, LocalDurability, PreparedLocalPut};
-use super::{CatalogMaintenance, CatalogOutcome, ChunkMeta, PreparedCatalog};
+use super::{Catalog, CatalogMaintenance, CatalogOutcome, ChunkMeta, PreparedCatalog};
 use crate::digest::{BlobId, ChunkId, DIGEST_LEN, Digest, PackId};
 
 mod catalog;
@@ -91,7 +91,7 @@ mod shard;
 
 use catalog::{
     CatalogBackgroundRebase, CatalogBackgroundRebasePhase, CatalogBackgroundRebaseState,
-    CatalogChanges, CatalogRebaseSnapshot, PreparedCatalogInstallState,
+    CatalogCandidate, CatalogChanges, CatalogRebaseSnapshot, PreparedCatalogInstallState,
     PreparedCatalogRebaseInstall, PreparedCatalogReplay, PreparedIndexCatalog,
 };
 use delta::{
@@ -2636,7 +2636,7 @@ impl PackedChunks {
         let pins = self.pins.capture();
         let prepared = match self.prepare_catalog_parts().await? {
             None => PreparedCatalog::unchanged(),
-            Some((state, catalog)) => {
+            Some(CatalogCandidate { state, catalog }) => {
                 let packed = self.clone();
                 let parent = state.parent;
                 let mut prepared = PreparedCatalog::new(catalog, move |outcome| {
@@ -2655,11 +2655,11 @@ impl PackedChunks {
     // preparation state. Production candidates own this state in their handle.
     #[cfg(test)]
     pub(crate) async fn prepare_state_catalog(self: &Arc<Self>) -> io::Result<Option<Vec<u8>>> {
-        let Some((prepared, catalog)) = self.prepare_catalog_parts().await? else {
+        let Some(candidate) = self.prepare_catalog_parts().await? else {
             return Ok(None);
         };
-        *self.prepared_index_catalog.lock().unwrap() = Some(prepared);
-        Ok(Some(catalog))
+        *self.prepared_index_catalog.lock().unwrap() = Some(candidate.state);
+        Ok(Some(candidate.catalog.into_vec()))
     }
 
     #[cfg(test)]
@@ -2690,9 +2690,7 @@ impl PackedChunks {
     }
 
     #[tracing::instrument(name = "blob.pack_index.prepare", level = "debug", skip_all)]
-    async fn prepare_catalog_parts(
-        self: &Arc<Self>,
-    ) -> io::Result<Option<(PreparedIndexCatalog, Vec<u8>)>> {
+    async fn prepare_catalog_parts(self: &Arc<Self>) -> io::Result<Option<CatalogCandidate>> {
         let _flush = self.flush_lock.lock().await;
         self.flush_locked().await?;
         let _checkpoint = self.checkpoint_lock.lock().await;
@@ -2908,7 +2906,7 @@ impl PackedChunks {
         };
         #[cfg(test)]
         self.record_index_build(build_started);
-        let (mut witness, _catalog) = match built {
+        let (mut witness, mut catalog) = match built {
             Ok(built) => built,
             Err(error) => {
                 return Err(io::Error::other(error));
@@ -2921,9 +2919,16 @@ impl PackedChunks {
             .root
             .as_mut()
             .ok_or_else(|| io::Error::other("missing prepared catalog root"))?;
-        root.sidecars = sidecar_root;
-        let catalog = encode_delta_catalog(root)?;
-        witness.pointer_digest = Some(blake3::hash(&catalog).into());
+        // The builder already encoded this exact root unless preparing
+        // sidecars changed its reference.
+        if root.sidecars != sidecar_root {
+            root.sidecars = sidecar_root;
+            catalog = encode_delta_catalog(root)?;
+        } else {
+            debug_assert_eq!(catalog, encode_delta_catalog(root)?);
+        }
+        let digest = blake3::hash(&catalog).into();
+        witness.pointer_digest = Some(digest);
         if let Some(start) = &mut background_start
             && let Some(root) = &witness.root
             && matches!(root.base, CatalogBase::Sharded { .. })
@@ -2939,6 +2944,7 @@ impl PackedChunks {
             catalog
         };
         witness.version = None;
+        let catalog = Catalog::from(catalog);
         let prepared = PreparedIndexCatalog {
             parent: previous
                 .external
@@ -2954,7 +2960,10 @@ impl PackedChunks {
             background_install,
         };
         self.catalog_prepared.store(true, Ordering::Release);
-        Ok(Some((prepared, catalog.to_vec())))
+        Ok(Some(CatalogCandidate {
+            catalog,
+            state: prepared,
+        }))
     }
 
     fn finish_prepared_catalog(
