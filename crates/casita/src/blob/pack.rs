@@ -12,6 +12,7 @@
 
 mod fetch;
 mod sidecars;
+pub(super) use sidecars::SidecarView;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -8728,7 +8729,7 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.get(&meta.digest).await.unwrap(), Some(compressed));
         assert_eq!(
-            reopened.sidecar(blob, None).await.unwrap(),
+            reopened.sidecar(blob, SidecarView::Current).await.unwrap(),
             Some(Bytes::from_static(b"outboard"))
         );
     }

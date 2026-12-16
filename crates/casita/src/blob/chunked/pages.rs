@@ -2,6 +2,7 @@
 //! spans, so chunk lookup and copy-on-write edits visit only the affected paths.
 
 use super::{ChunkedBlobStore, put_object, sharded_path};
+use crate::blob::pack::SidecarView;
 use crate::{
     ChunkId, Digest,
     blob::{ChunkMeta, MAX_CHUNK_SIZE},
@@ -569,7 +570,10 @@ pub(super) async fn descriptor(
 ) -> io::Result<Option<Root>> {
     if kind == OUTBOARD {
         let digest = crate::BlobId::new(super::digest_from_location(path)?);
-        if let Some(bytes) = store.packed_outboard_root(&digest, None).await? {
+        if let Some(bytes) = store
+            .packed_outboard_root(&digest, SidecarView::Current)
+            .await?
+        {
             let root = Root::decode(&bytes)?;
             if root.is_some_and(|root| root.kind != kind) {
                 return Err(invalid());

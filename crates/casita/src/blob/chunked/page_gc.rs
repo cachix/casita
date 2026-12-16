@@ -5,6 +5,7 @@ use super::{
     ChunkedBlobStore, kind_prefix,
     pages::{self, Pages, Root},
 };
+use crate::blob::pack::SidecarView;
 use crate::{
     BlobId, Digest,
     metadata::{PinResource, PinStore, PinToken},
@@ -94,7 +95,7 @@ impl ChunkedBlobStore {
             }
         }
         if have_pages && let Some(packed) = &self.packed_chunks {
-            let mut roots = packed.sidecar_roots(None, pages::DESCRIPTOR_BYTES);
+            let mut roots = packed.sidecar_roots(SidecarView::Current, pages::DESCRIPTOR_BYTES);
             while let Some(bytes) = roots.try_next().await? {
                 if let Some(root) = Root::decode(&bytes)? {
                     pages.mark(root, &mut live).await?;
@@ -125,8 +126,10 @@ impl ChunkedBlobStore {
                         }
                     }
                     for catalog in catalogs {
-                        let mut roots = packed
-                            .sidecar_roots(Some(catalog.as_catalog_ref()), pages::DESCRIPTOR_BYTES);
+                        let mut roots = packed.sidecar_roots(
+                            SidecarView::Snapshot(catalog.as_catalog_ref()),
+                            pages::DESCRIPTOR_BYTES,
+                        );
                         while let Some(bytes) = roots.try_next().await? {
                             if let Some(root) = Root::decode(&bytes)? {
                                 pages.mark(root, &mut live).await?;

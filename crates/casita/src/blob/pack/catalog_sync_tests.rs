@@ -1749,7 +1749,10 @@ async fn catalog_sync_committed_removals_do_not_mask_later_reintroduction() {
             assert!(reader.catalog_contains_manifest(id).await.unwrap());
             assert!(reader.catalog_contains_manifest(later).await.unwrap());
             assert_eq!(reader.get(&meta.digest).await.unwrap(), Some(data));
-            assert_eq!(reader.sidecar(id, None).await.unwrap(), Some(sidecar));
+            assert_eq!(
+                reader.sidecar(id, SidecarView::Current).await.unwrap(),
+                Some(sidecar)
+            );
         }
     }
 }

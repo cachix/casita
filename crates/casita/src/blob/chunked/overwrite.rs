@@ -6,6 +6,7 @@ use super::{
     put_object,
 };
 use crate::blob::chunked_reader::ChunkSource;
+use crate::blob::pack::SidecarView;
 use crate::{BlobId, blob::BlobStore, error::Error, metadata::PinResource};
 use bytes::Bytes;
 use std::{
@@ -84,7 +85,8 @@ impl ChunkedBlobStore {
         let outboard = bao_tree::io::outboard::PreOrderOutboard {
             root: bao_tree::blake3::Hash::from(*old.digest().as_bytes()),
             tree: bao_tree::BaoTree::new(size, crate::verified::BLOCK_SIZE),
-            data: super::proof::OutboardSource::new(self, old, outboard_size, None).await?,
+            data: super::proof::OutboardSource::new(self, old, outboard_size, SidecarView::Current)
+                .await?,
         };
         let mut proof = Vec::new();
         let ranges = bao_tree::io::round_up_to_chunks(&bao_tree::ByteRanges::from(range));
