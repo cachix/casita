@@ -14,6 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::digest::{BlobId, ChunkId};
 use crate::error::Error;
 
+mod catalog;
+pub use catalog::{Catalog, CatalogRef};
 mod chunk_index;
 mod chunked;
 mod chunked_reader;

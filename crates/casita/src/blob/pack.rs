@@ -71,7 +71,7 @@ use tokio::sync::Mutex;
 
 use super::chunked::{delete_object, digest_from_location, kind_prefix, put_object, sharded_path};
 use super::local_durability::{LocalCatalogLock, LocalDurability, PreparedLocalPut};
-use super::{CatalogOutcome, ChunkMeta};
+use super::{CatalogMaintenance, CatalogOutcome, ChunkMeta, PreparedCatalog};
 use crate::digest::{BlobId, ChunkId, DIGEST_LEN, Digest, PackId};
 
 mod catalog;
@@ -2632,14 +2632,14 @@ impl PackedChunks {
 
     /// Prepare an owned durable candidate. Its completion owns both the exact
     /// changes captured here and the staging leases active at preparation.
-    pub(crate) async fn prepare_catalog(self: &Arc<Self>) -> io::Result<super::PreparedCatalog> {
+    pub(crate) async fn prepare_catalog(self: &Arc<Self>) -> io::Result<PreparedCatalog> {
         let pins = self.pins.capture();
         let prepared = match self.prepare_catalog_parts().await? {
-            None => super::PreparedCatalog::unchanged(),
+            None => PreparedCatalog::unchanged(),
             Some((state, catalog)) => {
                 let packed = self.clone();
                 let parent = state.parent;
-                let mut prepared = super::PreparedCatalog::new(Some(catalog), move |outcome| {
+                let mut prepared = PreparedCatalog::new(catalog, move |outcome| {
                     packed
                         .resolve_prepared_catalog(state, outcome)
                         .map_err(Into::into)
@@ -3099,7 +3099,7 @@ impl PackedChunks {
         self.background_catalog_rebase.lock().unwrap().pending = Some(start);
     }
 
-    pub(super) fn take_catalog_maintenance(self: &Arc<Self>) -> Option<super::CatalogMaintenance> {
+    pub(super) fn take_catalog_maintenance(self: &Arc<Self>) -> Option<CatalogMaintenance> {
         let start = self
             .background_catalog_rebase
             .lock()
@@ -3109,7 +3109,7 @@ impl PackedChunks {
         let id = start.id;
         let packed = self.clone();
         let cleanup = self.clone();
-        Some(super::CatalogMaintenance::new(
+        Some(CatalogMaintenance::new(
             async move {
                 packed
                     .build_queued_catalog_rebase(start)

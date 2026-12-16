@@ -2,6 +2,7 @@
 
 use super::tests::chunk;
 use super::*;
+use crate::{PackOptions, TursoMetadataStore};
 use object_store::memory::InMemory;
 use std::time::Duration;
 
@@ -198,7 +199,7 @@ async fn benchmark_catalog_synchronization() {
                 }
                 let catalog = candidate
                     .catalog()
-                    .map(ToOwned::to_owned)
+                    .map(|catalog| catalog.to_vec())
                     .unwrap_or_else(|| catalogs[iterations % 2].to_vec());
                 candidate.commit().unwrap();
                 let reader = PackedChunks::open_with_state_catalog(
@@ -411,7 +412,7 @@ async fn catalog_sync_preserves_owned_candidate_and_later_changes() {
                 u64::MAX,
                 0,
                 if outcome == "commit" {
-                    candidate.catalog().unwrap()
+                    candidate.catalog().unwrap().as_bytes()
                 } else {
                     &seed
                 },
@@ -587,7 +588,7 @@ async fn catalog_sync_invalidates_a_prepared_background_rebase() {
         base.clone(),
         u64::MAX,
         0,
-        rebase.catalog().unwrap(),
+        rebase.catalog().unwrap().as_bytes(),
     )
     .await
     .unwrap();
@@ -914,7 +915,7 @@ async fn catalog_sync_preserves_resolution_during_decode() {
         // A successful metadata commit may be followed by another writer's
         // publication before the local candidate's completion is delivered.
         let parent = if commit {
-            candidate.catalog().unwrap()
+            candidate.catalog().unwrap().as_bytes()
         } else {
             &empty
         };
@@ -972,7 +973,10 @@ async fn catalog_sync_preserves_resolution_during_decode() {
             );
         }
         let retry = local.prepare_catalog().await.unwrap();
-        let merged = retry.catalog().map(ToOwned::to_owned).unwrap_or(incoming);
+        let merged = retry
+            .catalog()
+            .map(|catalog| catalog.to_vec())
+            .unwrap_or(incoming);
         retry.commit().unwrap();
         let reader = PackedChunks::open_with_state_catalog(objects, base, u64::MAX, 0, &merged)
             .await
@@ -1812,14 +1816,14 @@ async fn catalog_sync_stale_snapshot_during_publication_flush() {
     use crate::{ChunkedBlobStore, metadata::MetadataStore, repository::Repository};
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("repo.db");
-    let state = crate::TursoMetadataStore::open(&database).await.unwrap();
+    let state = TursoMetadataStore::open(&database).await.unwrap();
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let open = |objects: Arc<dyn ObjectStore>, catalog: Vec<u8>| async move {
         ChunkedBlobStore::packed_with_catalog(
             objects,
             Path::from("late"),
             1024,
-            crate::PackOptions {
+            PackOptions {
                 target_size: u64::MAX,
                 cache_capacity: 0,
             },

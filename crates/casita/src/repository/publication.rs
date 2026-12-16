@@ -2,7 +2,7 @@
 
 use super::RepositoryError;
 use crate::RepositoryRevision;
-use crate::blob::BlobStore;
+use crate::blob::{BlobStore, CatalogMaintenance, PreparedCatalog};
 use crate::metadata::{CommitResult, MetadataMutation, MetadataSnapshot, MetadataStore};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -339,10 +339,7 @@ impl Publication {
     /// Only submit candidates built from the pinned revision. PreparedCatalog
     /// owns an immutable result, so a later synchronization cannot change the
     /// parent we checked. Abort restores pending changes before reselecting it.
-    async fn prepare(
-        &self,
-        base: PublicationBase,
-    ) -> Result<crate::blob::PreparedCatalog, RepositoryError> {
+    async fn prepare(&self, base: PublicationBase) -> Result<PreparedCatalog, RepositoryError> {
         let mut retry = PublicationRetry::new();
         loop {
             let prepared = self.payloads.publication().prepare_state_commit().await?;
@@ -396,7 +393,7 @@ impl Publication {
                     publication.prepare(base).await?
                 } else {
                     publication.payloads.publication().flush().await?;
-                    crate::blob::PreparedCatalog::unchanged()
+                    PreparedCatalog::unchanged()
                 }
                 .with_protection(_protection.clone());
                 match prepared.catalog() {
@@ -467,7 +464,7 @@ impl Publication {
 
     async fn complete_maintenance(
         &self,
-        mut maintenance: crate::blob::CatalogMaintenance,
+        mut maintenance: CatalogMaintenance,
     ) -> Result<(), RepositoryError> {
         // Foreground publication continues while immutable shards are built.
         // The result remains owned until it is installed or explicitly dropped.
@@ -536,7 +533,9 @@ mod tests {
     use futures::stream::BoxStream;
 
     use super::super::Repository;
-    use crate::blob::{BlobGc, BlobReader, BlobWriter};
+    use crate::blob::{
+        BlobGc, BlobReader, BlobWriter, CatalogOutcome, CatalogPublication, PayloadPublication,
+    };
     use crate::error::Error;
     use crate::metadata::{CommitResult, MetadataError, MetadataMutation};
     use crate::{
@@ -573,8 +572,8 @@ mod tests {
             self.payloads.begin_pinned_batch(pin)
         }
 
-        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-            crate::blob::PayloadPublication::Cataloged(self)
+        fn publication(&self) -> PayloadPublication<'_> {
+            PayloadPublication::Cataloged(self)
         }
         async fn has(&self, digest: &BlobId) -> Result<bool, Error> {
             self.payloads.has(digest).await
@@ -592,7 +591,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl crate::blob::CatalogPublication for Storage {
+    impl CatalogPublication for Storage {
         async fn refresh_discovery(&self) -> Result<(), Error> {
             Ok(())
         }
@@ -606,19 +605,19 @@ mod tests {
         fn enable_state_catalog(&self) {
             assert_eq!(self.calls.enable.fetch_add(1, Ordering::SeqCst), 0);
         }
-        async fn prepare_state_commit(&self) -> Result<crate::blob::PreparedCatalog, Error> {
+        async fn prepare_state_commit(&self) -> Result<PreparedCatalog, Error> {
             self.calls.prepare.fetch_add(1, Ordering::SeqCst);
             let calls = self.calls.clone();
-            Ok(crate::blob::PreparedCatalog::new(
-                Some(b"committed catalog".to_vec()),
+            Ok(PreparedCatalog::new(
+                b"committed catalog".to_vec(),
                 move |outcome| {
-                    assert_eq!(outcome, crate::blob::CatalogOutcome::Committed);
+                    assert_eq!(outcome, CatalogOutcome::Committed);
                     calls.finish.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
             ))
         }
-        fn take_catalog_maintenance(&self) -> Option<crate::blob::CatalogMaintenance> {
+        fn take_catalog_maintenance(&self) -> Option<CatalogMaintenance> {
             None
         }
     }

@@ -2,6 +2,7 @@
 
 use async_trait::async_trait;
 
+use super::{Catalog, CatalogRef};
 use crate::error::Error;
 
 /// The durability contract a [`BlobStore`](super::BlobStore) offers repository publication.
@@ -162,7 +163,7 @@ type Completion = Box<dyn FnOnce(CatalogOutcome) -> Result<(), Error> + Send>;
 #[doc(hidden)]
 #[must_use = "a prepared catalog must remain owned until metadata commit resolves"]
 pub struct PreparedCatalog {
-    catalog: Option<Vec<u8>>,
+    catalog: Option<Catalog>,
     // The metadata witness used to build a packed candidate, including the
     // external descriptor when the state store keeps the root out of line.
     pub(crate) parent: Option<crate::Digest>,
@@ -173,11 +174,11 @@ impl PreparedCatalog {
     /// Create a candidate after all its physical dependencies are durable.
     /// Aborting must restore unpublished changes without asynchronous I/O.
     pub fn new(
-        catalog: Option<Vec<u8>>,
+        catalog: impl Into<Catalog>,
         completion: impl FnOnce(CatalogOutcome) -> Result<(), Error> + Send + 'static,
     ) -> Self {
         Self {
-            catalog,
+            catalog: Some(catalog.into()),
             parent: None,
             completion: Some(Box::new(completion)),
         }
@@ -192,9 +193,21 @@ impl PreparedCatalog {
         }
     }
 
+    /// Keep a completion callback for a flush that leaves the catalog unchanged.
+    /// The callback still runs on commit, abort, or drop.
+    pub fn unchanged_with_completion(
+        completion: impl FnOnce(CatalogOutcome) -> Result<(), Error> + Send + 'static,
+    ) -> Self {
+        Self {
+            catalog: None,
+            parent: None,
+            completion: Some(Box::new(completion)),
+        }
+    }
+
     /// The exact candidate to include in the atomic metadata mutation.
-    pub fn catalog(&self) -> Option<&[u8]> {
-        self.catalog.as_deref()
+    pub fn catalog(&self) -> Option<CatalogRef<'_>> {
+        self.catalog.as_ref().map(Catalog::as_catalog_ref)
     }
 
     /// Keep staging or adapter protection through completion, including abort.
@@ -263,7 +276,7 @@ mod tests {
             let observations = Arc::new(Mutex::new(Vec::new()));
             let observed = observations.clone();
             let protected = held.clone();
-            let candidate = PreparedCatalog::new(Some(vec![1]), move |outcome| {
+            let candidate = PreparedCatalog::new(vec![1], move |outcome| {
                 assert!(protected.load(Ordering::SeqCst));
                 observed.lock().unwrap().push(outcome);
                 Ok(())
@@ -283,10 +296,30 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_flush_completes_without_replacing_the_catalog() {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let flush = || {
+            let calls = observed.clone();
+            PreparedCatalog::unchanged_with_completion(move |outcome| {
+                calls.lock().unwrap().push(outcome);
+                Ok(())
+            })
+        };
+        let prepared = flush();
+        assert!(prepared.catalog().is_none());
+        prepared.commit().unwrap();
+        drop(flush());
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [CatalogOutcome::Committed, CatalogOutcome::Aborted]
+        );
+    }
+
+    #[test]
     fn failed_commit_completion_does_not_abort_acknowledged_metadata() {
         let observed = Arc::new(Mutex::new(Vec::new()));
         let calls = observed.clone();
-        let candidate = PreparedCatalog::new(Some(vec![1]), move |outcome| {
+        let candidate = PreparedCatalog::new(vec![1], move |outcome| {
             calls.lock().unwrap().push(outcome);
             Err(std::io::Error::other("injected completion failure").into())
         });

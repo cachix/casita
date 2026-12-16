@@ -137,6 +137,13 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   The experimental `TarImportError::UnsupportedEntry` now carries
   `tar_codec::SpecialKind`.
 
+- Experimental `PreparedCatalog::catalog` now exposes
+  a `CatalogRef` with access to the encoded witness through `as_bytes()`.
+  `PreparedCatalog::new` accepts an owned `Catalog`, `Bytes` or `Vec<u8>`.
+  Use `PreparedCatalog::unchanged_with_completion` to receive the
+  metadata outcome without replacing the catalog, or `unchanged` for a flush
+  without a callback.
+
 - Native Git imports release pack mappings and caches sooner by lowering the
   source reopening threshold from 128 MiB to 32 MiB of decoded objects.
   Closure imports drop the old source before opening the next one.
