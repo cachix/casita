@@ -71,7 +71,7 @@ use tokio::sync::Mutex;
 
 use super::chunked::{delete_object, digest_from_location, kind_prefix, put_object, sharded_path};
 use super::local_durability::{LocalCatalogLock, LocalDurability, PreparedLocalPut};
-use super::{Catalog, CatalogMaintenance, CatalogOutcome, ChunkMeta, PreparedCatalog};
+use super::{Catalog, CatalogMaintenance, CatalogOutcome, CatalogRef, ChunkMeta, PreparedCatalog};
 use crate::digest::{BlobId, ChunkId, DIGEST_LEN, Digest, PackId};
 
 mod catalog;
@@ -1487,7 +1487,7 @@ impl std::fmt::Debug for PackedChunks {
 }
 
 impl PackedChunks {
-    pub(crate) fn empty_state_catalog() -> io::Result<Vec<u8>> {
+    pub(super) fn empty_catalog() -> io::Result<Catalog> {
         let index = Index {
             manifests_complete: true,
             ..Index::default()
@@ -1503,7 +1503,12 @@ impl PackedChunks {
             runs: BTreeMap::new(),
             deltas: Vec::new(),
         })?
-        .to_vec())
+        .into())
+    }
+
+    #[cfg(test)]
+    fn empty_state_catalog() -> io::Result<Vec<u8>> {
+        Self::empty_catalog().map(Catalog::into_vec)
     }
 
     #[cfg(test)]
@@ -1560,7 +1565,7 @@ impl PackedChunks {
             base,
             target_size,
             cache_capacity,
-            Some(catalog),
+            Some(CatalogRef::from_bytes(catalog)),
             None,
         )
         .await
@@ -1577,7 +1582,7 @@ impl PackedChunks {
         target_size: u64,
         cache_capacity: u64,
 
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
         local_durability: Option<LocalDurability>,
     ) -> io::Result<Arc<Self>> {
         let this = Arc::new(Self::new_unopened(
@@ -1589,7 +1594,10 @@ impl PackedChunks {
             local_durability,
         )?);
         match catalog {
-            Some(catalog) => this.synchronize_state_catalog(Some(catalog)).await?,
+            Some(catalog) => {
+                this.synchronize_state_catalog(Some(catalog.as_bytes()))
+                    .await?
+            }
             None => this.rebuild().await?,
         }
         Ok(this)
@@ -1826,8 +1834,10 @@ impl PackedChunks {
 
     /// A private catalog view cannot be advanced by writers/readers sharing this
     /// backend. It is used only during admission, while the exact catalog is pinned.
-    pub(super) async fn resolve_state_catalog(&self, catalog: &[u8]) -> io::Result<Bytes> {
-        self.reader().resolve_state_catalog(catalog).await
+    async fn resolve_state_catalog(&self, catalog: CatalogRef<'_>) -> io::Result<Bytes> {
+        self.reader()
+            .resolve_state_catalog(catalog.as_bytes())
+            .await
     }
 
     fn reader(&self) -> PackReader {
@@ -1843,7 +1853,7 @@ impl PackedChunks {
 
     pub(super) async fn scoped_catalog(
         &self,
-        catalog: &[u8],
+        catalog: CatalogRef<'_>,
         pin: crate::metadata::DataPinLease,
     ) -> io::Result<CatalogSnapshot> {
         CatalogSnapshot::open(self.reader(), catalog, pin, &self.scoped_catalog_cache).await
@@ -2277,13 +2287,13 @@ impl PackedChunks {
             let root = self.index_catalog.lock().unwrap().root.clone();
             match root {
                 Some(root) => {
-                    let bytes = encode_delta_catalog(&root)?;
+                    let catalog = Catalog::from(encode_delta_catalog(&root)?);
                     let view = PackedChunks::open_with_initial_catalog(
                         self.object_store.clone(),
                         self.base.clone(),
                         u64::MAX,
                         0,
-                        Some(&bytes),
+                        Some(catalog.as_catalog_ref()),
                         None,
                     )
                     .await?;
@@ -2937,9 +2947,11 @@ impl PackedChunks {
             start.base = witness.prepared_map.clone().or_else(|| lazy.base.clone());
         }
         let catalog = if self.local_durability.is_some() {
-            let descriptor = self.externalize_state_catalog(&catalog).await?;
-            witness.external = external::ExternalCatalog::decode(&descriptor)?;
-            Bytes::from(descriptor)
+            let reference = self
+                .publish_external_catalog(catalog, witness.generation, digest)
+                .await?;
+            witness.external = Some(reference);
+            reference.encode()
         } else {
             catalog
         };
@@ -5037,10 +5049,11 @@ impl PackedChunks {
         };
         let mut retained = HashSet::new();
         if let Some(current) = &current {
-            self.mark_catalog_objects(current, &mut retained).await?;
+            self.mark_catalog_objects(CatalogRef::from_bytes(current), &mut retained)
+                .await?;
         }
         for catalog in pinned_catalogs {
-            self.mark_catalog_objects(catalog.as_bytes(), &mut retained)
+            self.mark_catalog_objects(catalog.as_catalog_ref(), &mut retained)
                 .await?;
         }
 
@@ -5108,16 +5121,17 @@ impl PackedChunks {
 
     async fn mark_catalog_objects(
         &self,
-        catalog: &[u8],
+        catalog: CatalogRef<'_>,
         retained: &mut HashSet<Digest>,
     ) -> io::Result<()> {
-        let resolved = if let Some(reference) = external::ExternalCatalog::decode(catalog)? {
-            retained.insert(reference.digest);
-            Some(self.resolve_state_catalog(catalog).await?)
-        } else {
-            None
-        };
-        let root = decode_delta_catalog(resolved.as_deref().unwrap_or(catalog))?;
+        let resolved =
+            if let Some(reference) = external::ExternalCatalog::decode(catalog.as_bytes())? {
+                retained.insert(reference.digest);
+                Some(self.resolve_state_catalog(catalog).await?)
+            } else {
+                None
+            };
+        let root = decode_delta_catalog(resolved.as_deref().unwrap_or(catalog.as_bytes()))?;
         for run in root.runs.values() {
             retained.insert(run.digest);
         }
@@ -7352,7 +7366,9 @@ mod tests {
             Path::default(),
             u64::MAX,
             0,
-            Some(&PackedChunks::empty_state_catalog().unwrap()),
+            Some(CatalogRef::from_bytes(
+                &PackedChunks::empty_state_catalog().unwrap(),
+            )),
             Some(durability),
         )
         .await
@@ -7419,7 +7435,9 @@ mod tests {
                 Path::default(),
                 u64::MAX,
                 0,
-                Some(&PackedChunks::empty_state_catalog().unwrap()),
+                Some(CatalogRef::from_bytes(
+                    &PackedChunks::empty_state_catalog().unwrap(),
+                )),
                 Some(durability),
             )
             .await
@@ -7564,7 +7582,7 @@ mod tests {
             Path::default(),
             u64::MAX,
             0,
-            Some(&empty),
+            Some(CatalogRef::from_bytes(&empty)),
             Some(durability.clone()),
         )
         .await
@@ -7584,7 +7602,7 @@ mod tests {
             Path::default(),
             u64::MAX,
             0,
-            Some(&before),
+            Some(CatalogRef::from_bytes(&before)),
             Some(durability),
         )
         .await
@@ -7696,7 +7714,9 @@ mod tests {
                     base.clone(),
                     u64::MAX,
                     0,
-                    Some(&PackedChunks::empty_state_catalog().unwrap()),
+                    Some(CatalogRef::from_bytes(
+                        &PackedChunks::empty_state_catalog().unwrap(),
+                    )),
                     durability,
                 )
                 .await
@@ -7892,7 +7912,7 @@ mod tests {
                 base.clone(),
                 u64::MAX,
                 0,
-                Some(&initial),
+                Some(CatalogRef::from_bytes(&initial)),
                 durability.clone(),
             )
             .await
@@ -7922,7 +7942,7 @@ mod tests {
                 base.clone(),
                 u64::MAX,
                 0,
-                Some(&before),
+                Some(CatalogRef::from_bytes(&before)),
                 durability.clone(),
             )
             .await
@@ -7950,7 +7970,7 @@ mod tests {
                 base,
                 u64::MAX,
                 0,
-                Some(&after),
+                Some(CatalogRef::from_bytes(&after)),
                 durability,
             )
             .await
@@ -8738,7 +8758,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let snapshot = reader.scoped_catalog(&catalog, pin).await.unwrap();
+        let snapshot = reader
+            .scoped_catalog(CatalogRef::from_bytes(&catalog), pin)
+            .await
+            .unwrap();
         let counters = Arc::downgrade(&snapshot.counters());
         drop(snapshot);
         crate::metadata::flush_repository_leases().await.unwrap();
@@ -8836,8 +8859,8 @@ mod tests {
         .unwrap()
         .unwrap();
         let (first, second) = tokio::join!(
-            reader.scoped_catalog(&catalog, pin.clone()),
-            reader.scoped_catalog(&catalog, second_pin),
+            reader.scoped_catalog(CatalogRef::from_bytes(&catalog), pin.clone()),
+            reader.scoped_catalog(CatalogRef::from_bytes(&catalog), second_pin),
         );
         let first = first.unwrap();
         let second = second.unwrap();
@@ -8863,7 +8886,10 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        let empty_snapshot = reader.scoped_catalog(&empty, empty_pin).await.unwrap();
+        let empty_snapshot = reader
+            .scoped_catalog(CatalogRef::from_bytes(&empty), empty_pin)
+            .await
+            .unwrap();
         assert!(!Arc::ptr_eq(&first_counters, &empty_snapshot.counters()));
         assert!(
             empty_snapshot
@@ -8893,7 +8919,10 @@ mod tests {
             pin.resources.contains(&resource)
                 && pin.resources.contains(&PinResource::Chunk(meta.digest))
         }));
-        let third = reader.scoped_catalog(&catalog, pin.clone()).await.unwrap();
+        let third = reader
+            .scoped_catalog(CatalogRef::from_bytes(&catalog), pin.clone())
+            .await
+            .unwrap();
         reader
             .synchronize_state_catalog(Some(&PackedChunks::empty_state_catalog().unwrap()))
             .await
@@ -9041,7 +9070,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-            let snapshot = writer.scoped_catalog(&selected, pin).await.unwrap();
+            let snapshot = writer
+                .scoped_catalog(CatalogRef::from_bytes(&selected), pin)
+                .await
+                .unwrap();
             let counters = snapshot.counters();
             assert_eq!(
                 counters.index_requests.load(Ordering::Relaxed),
@@ -10255,9 +10287,12 @@ mod tests {
             .await
             .unwrap(),
         );
-        let catalog = writer.externalize_state_catalog(&empty).await.unwrap();
+        let catalog = writer
+            .externalize_state_catalog(&Catalog::from(empty))
+            .await
+            .unwrap();
         writer
-            .synchronize_state_catalog(Some(&catalog))
+            .synchronize_state_catalog(Some(catalog.as_bytes()))
             .await
             .unwrap();
         for index in 0..1001usize {
@@ -10296,7 +10331,7 @@ mod tests {
         let pin = ledger
             .register(DataPin {
                 scope: PinScope::Staging,
-                catalog: Some(catalog.clone().into()),
+                catalog: Some(catalog.clone()),
                 resources: BTreeSet::new(),
             })
             .await
@@ -10317,7 +10352,10 @@ mod tests {
                 .len()
                 > 1
         );
-        writer.resolve_state_catalog(&catalog).await.unwrap();
+        writer
+            .resolve_state_catalog(catalog.as_catalog_ref())
+            .await
+            .unwrap();
         writer
             .reclaim_catalog_metadata_pinned(ledger.clone(), BTreeSet::new())
             .await
@@ -10331,7 +10369,10 @@ mod tests {
                 .len(),
             1
         );
-        writer.resolve_state_catalog(&catalog).await.unwrap();
+        writer
+            .resolve_state_catalog(catalog.as_catalog_ref())
+            .await
+            .unwrap();
         ledger.release(&pin).await.unwrap();
         ledger.finish_collection(&collector).await.unwrap();
     }
@@ -11133,7 +11174,9 @@ mod tests {
             base.clone(),
             u64::MAX,
             0,
-            Some(&PackedChunks::empty_state_catalog().unwrap()),
+            Some(CatalogRef::from_bytes(
+                &PackedChunks::empty_state_catalog().unwrap(),
+            )),
             Some(durability),
         )
         .await

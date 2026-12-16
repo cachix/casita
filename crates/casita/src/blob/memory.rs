@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use super::{BlobBatchGuard, BlobReader, BlobStore, BlobWriter};
+use super::{BlobBatchGuard, BlobReader, BlobStore, BlobWriter, CatalogRef, PayloadPublication};
 use crate::digest::{BlobId, ChunkId};
 use crate::error::Error;
 use crate::metadata::{DataPinLease, PinBindings, PinResource, WritePins};
@@ -31,8 +31,8 @@ impl MemoryBlobStore {
 
 #[async_trait]
 impl BlobStore for MemoryBlobStore {
-    fn publication(&self) -> super::PayloadPublication<'_> {
-        super::PayloadPublication::Immediate
+    fn publication(&self) -> PayloadPublication<'_> {
+        PayloadPublication::Immediate
     }
 
     fn write_scope(&self) -> crate::metadata::BackendWriteScope {
@@ -91,7 +91,7 @@ impl BlobStore for MemoryBlobStore {
         digest: &BlobId,
         size: u64,
         _pin: DataPinLease,
-        _catalog: Option<&[u8]>,
+        _catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn super::BlobStreamReader>>, Error> {
         self.open_proof(digest, size).await
     }
@@ -110,7 +110,7 @@ impl BlobStore for MemoryBlobStore {
         &self,
         digest: &BlobId,
         _pin: DataPinLease,
-        _catalog: Option<&[u8]>,
+        _catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         // The ordinary memory reader owns its immutable bytes; no lazy I/O.
         self.open_read(digest).await

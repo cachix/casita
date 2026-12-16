@@ -287,7 +287,7 @@ pub trait BlobStore: Send + Sync {
         &self,
         _digest: &BlobId,
         _pin: crate::metadata::DataPinLease,
-        _catalog: Option<&[u8]>,
+        _catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         Err(Error::Msg(
             "payload backend does not implement object-scoped reads".into(),
@@ -302,7 +302,7 @@ pub trait BlobStore: Send + Sync {
         _digest: &BlobId,
         _size: u64,
         _pin: crate::metadata::DataPinLease,
-        _catalog: Option<&[u8]>,
+        _catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
         Err(Error::Msg(
             "payload backend does not implement scoped Bao reads".into(),

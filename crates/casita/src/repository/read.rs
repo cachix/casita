@@ -1,6 +1,7 @@
 //! Verified object reads and filesystem checkout.
 
 use super::*;
+use crate::blob::CatalogRef;
 
 pub(super) type OpenedObject = (ObjectRecord, Box<dyn BlobReader>);
 
@@ -156,7 +157,7 @@ where
             &'a PS,
             &'a ObjectRecord,
             crate::metadata::DataPinLease,
-            Option<&'a [u8]>,
+            Option<CatalogRef<'a>>,
         )
             -> futures::future::BoxFuture<'a, Result<Option<R>, crate::error::Error>>,
     {

@@ -121,7 +121,7 @@ async fn benchmark_held_catalog_gc() {
     let catalogs: BTreeSet<_> = inventory
         .pins
         .values()
-        .filter_map(|pin| pin.catalog.as_ref().map(Catalog::as_bytes))
+        .filter_map(|pin| pin.catalog.as_ref())
         .collect();
     assert_eq!(
         catalogs.len(),
@@ -133,7 +133,7 @@ async fn benchmark_held_catalog_gc() {
         let resolved = source
             .payloads()
             .benchmark_packed()
-            .resolve_state_catalog(catalog)
+            .resolve_state_catalog(catalog.as_catalog_ref())
             .await
             .unwrap();
         match decode_delta_catalog(&resolved).unwrap().base {

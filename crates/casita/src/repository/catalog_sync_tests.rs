@@ -1,9 +1,10 @@
 //! Exercise candidate/synchronization overlap through repository callers.
 
 use super::*;
-use crate::ChunkedBlobStore;
+use crate::blob::Catalog;
 use crate::metadata::{CommitResult, MetadataSnapshot};
 use crate::object_store::{ObjectStore, memory::InMemory, path::Path};
+use crate::{ChunkedBlobStore, PackOptions, TursoMetadataStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
@@ -15,7 +16,7 @@ struct CommitPause {
 
 #[derive(Clone)]
 struct PausedCommitStore {
-    inner: crate::TursoMetadataStore,
+    inner: TursoMetadataStore,
     pause: Arc<CommitPause>,
     fail: bool,
 }
@@ -57,16 +58,16 @@ impl MetadataStore for PausedCommitStore {
     }
 }
 
-async fn payloads(objects: Arc<dyn ObjectStore>, catalog: &[u8]) -> ChunkedBlobStore {
+async fn payloads(objects: Arc<dyn ObjectStore>, catalog: &Catalog) -> ChunkedBlobStore {
     ChunkedBlobStore::packed_with_catalog(
         objects,
         Path::from("repository-catalog-sync"),
         1024,
-        crate::PackOptions {
+        PackOptions {
             target_size: u64::MAX,
             cache_capacity: 0,
         },
-        catalog,
+        catalog.as_catalog_ref(),
     )
     .await
     .unwrap()
@@ -77,10 +78,10 @@ async fn catalog_sync_during_repository_commit_preserves_retry_and_admission() {
     for fail in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("state.db");
-        let state = crate::TursoMetadataStore::open(&database).await.unwrap();
+        let state = TursoMetadataStore::open(&database).await.unwrap();
         // Separate metadata connections and packed indexes, as with independent
         // remote clients. Local SQLite supplies the real conditional commit.
-        let other_state = crate::TursoMetadataStore::open(&database).await.unwrap();
+        let other_state = TursoMetadataStore::open(&database).await.unwrap();
         let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let empty = ChunkedBlobStore::empty_state_catalog().unwrap();
         let pause = Arc::new(CommitPause::default());
@@ -166,11 +167,11 @@ async fn catalog_sync_during_repository_commit_preserves_retry_and_admission() {
         drop(later);
         drop(session);
         let snapshot = state.snapshot().await.unwrap();
-        let catalog = snapshot.payload_catalog().unwrap().to_vec();
+        let catalog = snapshot.payload_catalog().unwrap().into_owned();
         drop(snapshot);
         let reopened = Repository::new(
             payloads(objects, &catalog).await,
-            crate::TursoMetadataStore::open(&database).await.unwrap(),
+            TursoMetadataStore::open(&database).await.unwrap(),
         );
         let hold = reopened.retention_hold().await.unwrap();
         for (key, expected) in [
@@ -190,7 +191,7 @@ async fn catalog_sync_during_repository_commit_preserves_retry_and_admission() {
 async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("repo.db");
-    let state = crate::TursoMetadataStore::open(&database).await.unwrap();
+    let state = TursoMetadataStore::open(&database).await.unwrap();
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let empty = ChunkedBlobStore::empty_state_catalog().unwrap();
     let repo = Repository::new(payloads(objects.clone(), &empty).await, state.clone());
@@ -198,7 +199,7 @@ async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
     let a = session.stage_blob(b"A").await.unwrap();
     session.publish_unrooted(vec![a]).await.unwrap();
     let (old, _old_pin) = session.pinned_snapshot().await.unwrap();
-    let old_catalog = old.payload_catalog().unwrap().to_vec();
+    let old_catalog = old.payload_catalog().unwrap().into_owned();
     drop(old);
     let b = session.stage_blob(b"B").await.unwrap();
     let key_b = b.record().key().clone();
@@ -212,7 +213,7 @@ async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
     drop(latest);
     repo.payloads()
         .publication()
-        .synchronize_state_catalog(Some(&old_catalog))
+        .synchronize_state_catalog(Some(old_catalog.as_bytes()))
         .await
         .unwrap();
     repo.commit_payload_catalog_from(Some(expected), session.protection.clone())
@@ -222,7 +223,7 @@ async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
     drop(c);
     drop(session);
     let snap = state.snapshot().await.unwrap();
-    let catalog = snap.payload_catalog().unwrap().to_vec();
+    let catalog = snap.payload_catalog().unwrap().into_owned();
     drop(snap);
     let reopened = Repository::new(payloads(objects, &catalog).await, state);
     let hold = reopened.retention_hold().await.unwrap();

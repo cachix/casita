@@ -730,7 +730,7 @@ impl PackedChunks {
     pub(crate) async fn sidecar(
         &self,
         blob: BlobId,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> io::Result<Option<Bytes>> {
         let root = if let Some(catalog) = catalog {
             decode_delta_catalog(&self.resolve_state_catalog(catalog).await?)?.sidecars
@@ -844,7 +844,7 @@ impl PackedChunks {
     /// outboard or fetch packs containing only flat roots.
     pub(crate) fn sidecar_roots<'a>(
         &'a self,
-        catalog: Option<&'a [u8]>,
+        catalog: Option<CatalogRef<'a>>,
         size: usize,
     ) -> futures::stream::BoxStream<'a, io::Result<Bytes>> {
         Box::pin(async_stream::try_stream! {
@@ -1041,7 +1041,13 @@ mod publication_tests {
             store.sidecar(blob, None).await.unwrap().unwrap(),
             b"first"[..]
         );
-        assert!(store.sidecar(blob, Some(&empty)).await.unwrap().is_none());
+        assert!(
+            store
+                .sidecar(blob, Some(CatalogRef::from_bytes(&empty)))
+                .await
+                .unwrap()
+                .is_none()
+        );
         let first = store.prepare_catalog().await.unwrap();
         let catalog = first.catalog().unwrap().to_vec();
         first.commit().unwrap();
@@ -1051,7 +1057,11 @@ mod publication_tests {
             .unwrap();
         let next = store.prepare_catalog().await.unwrap();
         assert_eq!(
-            store.sidecar(blob, Some(&catalog)).await.unwrap().unwrap(),
+            store
+                .sidecar(blob, Some(CatalogRef::from_bytes(&catalog)))
+                .await
+                .unwrap()
+                .unwrap(),
             b"first"[..]
         );
         next.commit().unwrap();
@@ -1060,14 +1070,22 @@ mod publication_tests {
             b"second"[..]
         );
         assert_eq!(
-            store.sidecar(blob, Some(&catalog)).await.unwrap().unwrap(),
+            store
+                .sidecar(blob, Some(CatalogRef::from_bytes(&catalog)))
+                .await
+                .unwrap()
+                .unwrap(),
             b"first"[..]
         );
         store.remove_sidecars([blob]).unwrap();
         store.prepare_catalog().await.unwrap().commit().unwrap();
         assert!(store.sidecar(blob, None).await.unwrap().is_none());
         assert_eq!(
-            store.sidecar(blob, Some(&catalog)).await.unwrap().unwrap(),
+            store
+                .sidecar(blob, Some(CatalogRef::from_bytes(&catalog)))
+                .await
+                .unwrap()
+                .unwrap(),
             b"first"[..]
         );
     }
@@ -1105,7 +1123,13 @@ mod publication_tests {
         store.remove_sidecars(blobs[2..].iter().copied()).unwrap();
         let prepared = store.prepare_catalog().await.unwrap();
         store.reclaim_payloads(true, None).await.unwrap();
-        assert!(store.sidecar(blobs[3], Some(&old)).await.unwrap().is_some());
+        assert!(
+            store
+                .sidecar(blobs[3], Some(CatalogRef::from_bytes(&old)))
+                .await
+                .unwrap()
+                .is_some()
+        );
         prepared.commit().unwrap();
         let next = store
             .sidecar_storage()

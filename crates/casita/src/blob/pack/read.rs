@@ -33,7 +33,12 @@ struct CatalogLookup {
 /// cannot form a reference cycle through its own caches.
 #[derive(Default)]
 pub(super) struct CatalogLookupCache {
-    current: Mutex<Option<(Vec<u8>, Arc<CatalogLookup>)>>,
+    current: Mutex<Option<CachedCatalog>>,
+}
+
+struct CachedCatalog {
+    catalog: Catalog,
+    lookup: Arc<CatalogLookup>,
 }
 
 impl CatalogLookup {
@@ -88,18 +93,18 @@ pub(crate) struct CatalogSnapshot {
 impl CatalogSnapshot {
     pub(super) async fn open(
         storage: PackReader,
-        catalog: &[u8],
+        catalog: CatalogRef<'_>,
         pin: crate::metadata::DataPinLease,
         cache: &CatalogLookupCache,
     ) -> io::Result<Self> {
         // Serialize cold admission, including concurrent readers of one catalog.
         // Compare the complete protected catalog, not just its generation.
         let mut cached = cache.current.lock().await;
-        if let Some((selected, lookup)) = cached.as_ref()
-            && selected == catalog
+        if let Some(selected) = cached.as_ref()
+            && selected.catalog.as_catalog_ref() == catalog
         {
             return Ok(Self {
-                lookup: lookup.clone(),
+                lookup: selected.lookup.clone(),
                 storage,
                 pin,
             });
@@ -107,9 +112,10 @@ impl CatalogSnapshot {
         let mut reader = storage.clone();
         reader.read_counters = Arc::default();
         reader.catalog_run_indexes = Arc::default();
+        let catalog = catalog.into_owned();
         let loaded = reader
             .decode_v1_index_catalog(
-                catalog,
+                catalog.as_bytes(),
                 UpdateVersion {
                     e_tag: None,
                     version: None,
@@ -125,7 +131,10 @@ impl CatalogSnapshot {
             lazy: loaded.lazy,
             materialized: tokio::sync::OnceCell::new(),
         });
-        *cached = Some((catalog.to_vec(), lookup.clone()));
+        *cached = Some(CachedCatalog {
+            catalog,
+            lookup: lookup.clone(),
+        });
         Ok(Self {
             lookup,
             storage,

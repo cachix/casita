@@ -2,7 +2,7 @@
 
 use super::ChunkedBlobStore;
 use crate::blob::chunked_reader::ChunkSource;
-use crate::blob::{BlobReader, BlobStore};
+use crate::blob::{BlobReader, BlobStore, CatalogRef};
 use crate::error::Error;
 use crate::{
     BlobId, ChunkId, Digest,
@@ -27,7 +27,7 @@ impl OutboardSource {
         store: &ChunkedBlobStore,
         digest: &BlobId,
         size: u64,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> io::Result<Self> {
         let path = store.outboard_path(digest);
         // A single Bao group needs no outboard reads. Explicit preparation
@@ -209,7 +209,7 @@ impl ChunkedBlobStore {
         digest: &BlobId,
         size: u64,
         pin: crate::metadata::DataPinLease,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
         let Some(reader) = self.open_read_scoped(digest, pin.clone(), catalog).await? else {
             return Ok(None);

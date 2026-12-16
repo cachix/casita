@@ -2,7 +2,9 @@
 
 use async_trait::async_trait;
 
-use super::{BlobReader, BlobStore, BlobStreamReader, BlobWriter, ChunkMeta};
+use super::{
+    BlobReader, BlobStore, BlobStreamReader, BlobWriter, CatalogRef, ChunkMeta, PayloadPublication,
+};
 use crate::digest::BlobId;
 use crate::error::Error;
 use crate::metadata::DataPinLease;
@@ -71,7 +73,7 @@ where
 
     // Writes land in `near`, so its catalog is the one publication must seal
     // and coordinate with logical state. The read-only `far` tier has none.
-    fn publication(&self) -> super::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         self.near.publication()
     }
 
@@ -95,7 +97,7 @@ where
         &self,
         digest: &BlobId,
         pin: DataPinLease,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         if let Some(reader) = self
             .near
@@ -139,7 +141,7 @@ where
         digest: &BlobId,
         size: u64,
         pin: DataPinLease,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
         if let Some(reader) = self
             .near

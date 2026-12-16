@@ -38,6 +38,10 @@ impl Catalog {
     pub fn len(&self) -> usize {
         self.0.len()
     }
+
+    pub(super) fn shared_bytes(&self) -> &Bytes {
+        &self.0
+    }
 }
 
 impl From<Bytes> for Catalog {

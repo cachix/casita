@@ -48,29 +48,46 @@ impl ExternalCatalog {
 impl PackedChunks {
     /// All dependencies and the root are durable before this witness may enter
     /// a SQLite transaction. Upload failure leaves the old witness authoritative.
-    pub(crate) async fn externalize_state_catalog(&self, catalog: &[u8]) -> io::Result<Vec<u8>> {
-        if ExternalCatalog::decode(catalog)?.is_some() {
+    pub(crate) async fn externalize_state_catalog(&self, catalog: &Catalog) -> io::Result<Catalog> {
+        if ExternalCatalog::decode(catalog.as_bytes())?.is_some() {
             // Callers have already synchronized this authenticated witness.
-            return Ok(catalog.to_vec());
+            return Ok(catalog.clone());
         }
-        let root = decode_delta_catalog(catalog)?;
+        if catalog.len() as u64 > MAX_ROOT_BYTES {
+            return Err(io::Error::other("external catalog root is too large"));
+        }
+        let root = decode_delta_catalog(catalog.as_bytes())?;
+        let reference = self
+            .publish_external_catalog(
+                catalog.shared_bytes().clone(),
+                root.generation,
+                blake3::hash(catalog.as_bytes()).into(),
+            )
+            .await?;
+        Ok(reference.encode().into())
+    }
+
+    pub(super) async fn publish_external_catalog(
+        &self,
+        catalog: Bytes,
+        generation: u64,
+        digest: Digest,
+    ) -> io::Result<ExternalCatalog> {
         if catalog.len() as u64 > MAX_ROOT_BYTES {
             return Err(io::Error::other("external catalog root is too large"));
         }
         let reference = ExternalCatalog {
-            generation: root.generation,
+            generation,
             length: catalog.len() as u64,
-            digest: blake3::hash(catalog).into(),
+            digest,
         };
         self.mark_catalog_reclaim_due().await?;
         let mut publication = self.catalog_object_publication();
-        publication
-            .put(reference.digest, Bytes::copy_from_slice(catalog))
-            .await?;
+        publication.put(reference.digest, catalog).await?;
         publication.finish().await?;
         #[cfg(test)]
         crate::blob::crash_tests::checkpoint("external-catalog-durable");
-        Ok(reference.encode().to_vec())
+        Ok(reference)
     }
 }
 
@@ -121,7 +138,7 @@ mod tests {
             Path::default(),
             u64::MAX,
             0,
-            Some(catalog),
+            Some(CatalogRef::from_bytes(catalog)),
             Some(durability),
         )
         .await
@@ -131,14 +148,16 @@ mod tests {
     #[tokio::test]
     async fn external_roots_follow_publication_abort_and_retention() {
         let directory = tempfile::tempdir().unwrap();
-        let empty = PackedChunks::empty_state_catalog().unwrap();
-        let packed = local(directory.path(), &empty).await;
+        let empty = PackedChunks::empty_catalog().unwrap();
+        let packed = local(directory.path(), empty.as_bytes()).await;
         let original = packed.externalize_state_catalog(&empty).await.unwrap();
         packed
-            .synchronize_state_catalog(Some(&original))
+            .synchronize_state_catalog(Some(original.as_bytes()))
             .await
             .unwrap();
-        let original_ref = ExternalCatalog::decode(&original).unwrap().unwrap();
+        let original_ref = ExternalCatalog::decode(original.as_bytes())
+            .unwrap()
+            .unwrap();
         packed.register_manifest(BlobId::new(blake3::hash(b"new manifest").into()));
         let aborted = packed.prepare_state_catalog().await.unwrap().unwrap();
         assert_eq!(aborted.len(), 56);
@@ -147,27 +166,32 @@ mod tests {
             .unwrap();
         let swept = packed.reclaim_catalog_objects(&[]).await.unwrap();
         assert_eq!(swept.deleted_objects, 1);
+        let resolved = packed
+            .resolve_state_catalog(original.as_catalog_ref())
+            .await
+            .unwrap();
         assert_eq!(
-            packed
-                .resolve_state_catalog(&original)
-                .await
-                .unwrap()
-                .as_ref(),
-            empty
+            Digest::from(blake3::hash(&resolved)),
+            Digest::from(blake3::hash(empty.as_bytes()))
         );
-        assert!(packed.resolve_state_catalog(&aborted).await.is_err());
+        assert!(
+            packed
+                .resolve_state_catalog(CatalogRef::from_bytes(&aborted))
+                .await
+                .is_err()
+        );
         let next = packed.prepare_state_catalog().await.unwrap().unwrap();
         assert_eq!(next, aborted);
         packed
             .finish_state_catalog(CatalogOutcome::Committed)
             .unwrap();
         let swept = packed
-            .reclaim_catalog_objects(&[original.clone().into()])
+            .reclaim_catalog_objects(std::slice::from_ref(&original))
             .await
             .unwrap();
         assert_eq!(swept.deleted_objects, 0);
         assert_eq!(swept.retained_objects, 2);
-        let historical = local(directory.path(), &original).await;
+        let historical = local(directory.path(), original.as_bytes()).await;
         assert!(
             !historical
                 .catalog_contains_manifest(BlobId::new(blake3::hash(b"new manifest").into()))
@@ -195,22 +219,27 @@ mod tests {
                 .await
                 .is_err()
         );
-        packed.resolve_state_catalog(&next).await.unwrap();
+        packed
+            .resolve_state_catalog(CatalogRef::from_bytes(&next))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
     async fn external_root_reads_fail_closed() {
         let directory = tempfile::tempdir().unwrap();
-        let empty = PackedChunks::empty_state_catalog().unwrap();
-        let packed = local(directory.path(), &empty).await;
+        let empty = PackedChunks::empty_catalog().unwrap();
+        let packed = local(directory.path(), empty.as_bytes()).await;
         let descriptor = packed.externalize_state_catalog(&empty).await.unwrap();
-        let reference = ExternalCatalog::decode(&descriptor).unwrap().unwrap();
+        let reference = ExternalCatalog::decode(descriptor.as_bytes())
+            .unwrap()
+            .unwrap();
         let path = sharded_path(&packed.base, INDEXES_KIND, &reference.digest);
         let mut wrong_generation = reference;
         wrong_generation.generation += 1;
         assert!(
             packed
-                .resolve_state_catalog(&wrong_generation.encode())
+                .resolve_state_catalog(CatalogRef::from_bytes(&wrong_generation.encode()))
                 .await
                 .is_err()
         );
@@ -218,22 +247,37 @@ mod tests {
         wrong_length.length += 1;
         assert!(
             packed
-                .resolve_state_catalog(&wrong_length.encode())
+                .resolve_state_catalog(CatalogRef::from_bytes(&wrong_length.encode()))
                 .await
                 .is_err()
         );
-        let mut corrupt = empty.clone();
+        let mut corrupt = empty.into_vec();
         corrupt[0] ^= 1;
         packed
             .object_store
             .put(&path, Bytes::from(corrupt).into())
             .await
             .unwrap();
-        assert!(packed.resolve_state_catalog(&descriptor).await.is_err());
+        assert!(
+            packed
+                .resolve_state_catalog(descriptor.as_catalog_ref())
+                .await
+                .is_err()
+        );
         packed.object_store.delete(&path).await.unwrap();
-        assert!(packed.resolve_state_catalog(&descriptor).await.is_err());
+        assert!(
+            packed
+                .resolve_state_catalog(descriptor.as_catalog_ref())
+                .await
+                .is_err()
+        );
         // A malformed witness cannot masquerade as a legacy inline root.
-        assert!(packed.resolve_state_catalog(b"casitae1").await.is_err());
+        assert!(
+            packed
+                .resolve_state_catalog(CatalogRef::from_bytes(b"casitae1"))
+                .await
+                .is_err()
+        );
         let mut oversized = reference;
         oversized.length = MAX_ROOT_BYTES + 1;
         assert!(ExternalCatalog::decode(&oversized.encode()).is_err());

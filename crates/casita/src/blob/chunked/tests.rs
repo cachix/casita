@@ -54,7 +54,7 @@ async fn scoped_wrapper_reads_use_the_protected_near_catalog() {
     // The shared backend can be synchronized to an older generation.
     // Both wrappers must resolve against the catalog supplied by the read.
     near.publication()
-        .synchronize_state_catalog(Some(empty.snapshot().payload_catalog().unwrap()))
+        .synchronize_state_catalog(Some(empty.snapshot().payload_catalog().unwrap().as_bytes()))
         .await
         .unwrap();
     drop(empty);

@@ -1,5 +1,6 @@
 use super::collection::{mark_named_roots, mark_pin_scopes};
 use super::*;
+use crate::blob::{Catalog, PayloadPublication};
 
 #[tokio::test]
 async fn pressure_eviction_selects_oldest_opted_in_root_and_preserves_shared_data() {
@@ -132,7 +133,7 @@ async fn removed_root_does_not_pass_eviction_policy_to_recreated_name() {
 async fn remote_vacuum_preserves_ready_unpublished_catalog_rebase() {
     use crate::object_store::{ObjectStore, ObjectStoreExt, memory::InMemory, path::Path};
 
-    async fn open_payloads(objects: Arc<dyn ObjectStore>, catalog: &[u8]) -> ChunkedBlobStore {
+    async fn open_payloads(objects: Arc<dyn ObjectStore>, catalog: &Catalog) -> ChunkedBlobStore {
         ChunkedBlobStore::packed_with_catalog(
             objects,
             Path::from("ready-rebase"),
@@ -141,7 +142,7 @@ async fn remote_vacuum_preserves_ready_unpublished_catalog_rebase() {
                 target_size: u64::MAX,
                 cache_capacity: 0,
             },
-            catalog,
+            catalog.as_catalog_ref(),
         )
         .await
         .unwrap()
@@ -179,7 +180,7 @@ async fn remote_vacuum_preserves_ready_unpublished_catalog_rebase() {
         .unwrap()
         .payload_catalog()
         .unwrap()
-        .to_vec();
+        .into_owned();
     let collector = Repository::new(
         open_payloads(objects.clone(), &catalog).await,
         state.clone(),
@@ -194,7 +195,7 @@ async fn remote_vacuum_preserves_ready_unpublished_catalog_rebase() {
     drain.await.unwrap();
     assert_ne!(
         state.snapshot().await.unwrap().payload_catalog().unwrap(),
-        catalog
+        catalog.as_catalog_ref()
     );
     let orphan = crate::object_store::path::Path::from(format!(
         "ready-rebase/pack-indexes/b3/{}",
@@ -229,7 +230,7 @@ async fn remote_vacuum_preserves_ready_unpublished_catalog_rebase() {
         .unwrap()
         .payload_catalog()
         .unwrap()
-        .to_vec();
+        .into_owned();
     let reopened = Repository::new(open_payloads(objects, &catalog).await, state);
     let hold = reopened.retention_hold().await.unwrap();
     for (key, expected) in keys.into_iter().zip(["first", "second", "third"]) {
@@ -725,7 +726,7 @@ impl MetadataStore for HiddenObjectMetadataStore {
 
 #[async_trait]
 impl<BS: BlobStore> BlobStore for FailingDeleteStore<BS> {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         self.inner.publication()
     }
     fn write_scope(&self) -> crate::metadata::BackendWriteScope {
@@ -761,7 +762,7 @@ impl<BS: BlobStore> BlobStore for FailingDeleteStore<BS> {
 
 #[async_trait]
 impl BlobStore for SharedBlobStore {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         self.inner.publication()
     }
     fn write_scope(&self) -> crate::metadata::BackendWriteScope {
@@ -797,7 +798,7 @@ impl BlobStore for SharedBlobStore {
 
 #[async_trait]
 impl BlobStore for CountingBlobStore {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         self.inner.publication()
     }
     fn write_scope(&self) -> crate::metadata::BackendWriteScope {
@@ -834,7 +835,7 @@ impl BlobStore for CountingBlobStore {
 
 #[async_trait]
 impl BlobStore for LyingWriterStore {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         self.inner.publication()
     }
     fn write_scope(&self) -> crate::metadata::BackendWriteScope {

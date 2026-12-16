@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::{ChunkedBlobStore, put_object};
 use crate::blob::chunked_reader::{ChunkSource, ChunkedReader};
-use crate::blob::{BlobIntegrityError, BlobStore, ChunkMeta};
+use crate::blob::{BlobIntegrityError, BlobStore, CatalogRef, ChunkMeta};
 use crate::digest::BlobId;
 use crate::error::Error;
 
@@ -58,7 +58,7 @@ impl ChunkedBlobStore {
     pub(super) async fn packed_outboard_root(
         &self,
         digest: &BlobId,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> io::Result<Option<Bytes>> {
         match &self.packed_chunks {
             Some(packed) => packed.sidecar(*digest, catalog).await,

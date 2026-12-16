@@ -1818,7 +1818,7 @@ async fn catalog_sync_stale_snapshot_during_publication_flush() {
     let database = dir.path().join("repo.db");
     let state = TursoMetadataStore::open(&database).await.unwrap();
     let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let open = |objects: Arc<dyn ObjectStore>, catalog: Vec<u8>| async move {
+    let open = |objects: Arc<dyn ObjectStore>, catalog: Catalog| async move {
         ChunkedBlobStore::packed_with_catalog(
             objects,
             Path::from("late"),
@@ -1827,17 +1827,13 @@ async fn catalog_sync_stale_snapshot_during_publication_flush() {
                 target_size: u64::MAX,
                 cache_capacity: 0,
             },
-            &catalog,
+            catalog.as_catalog_ref(),
         )
         .await
         .unwrap()
     };
     let repo = Repository::new(
-        open(
-            objects.clone(),
-            PackedChunks::empty_state_catalog().unwrap(),
-        )
-        .await,
+        open(objects.clone(), PackedChunks::empty_catalog().unwrap()).await,
         state.clone(),
     );
     let session = repo.mutation_session().await.unwrap();
@@ -1882,7 +1878,7 @@ async fn catalog_sync_stale_snapshot_during_publication_flush() {
         .unwrap()
         .payload_catalog()
         .unwrap()
-        .to_vec();
+        .into_owned();
     let reopened = Repository::new(open(objects, catalog).await, state);
     let hold = reopened.retention_hold().await.unwrap();
     let (_, mut reader) = hold.open_payload(&key_b).await.unwrap().unwrap();

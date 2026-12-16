@@ -43,7 +43,8 @@ use super::local_durability::LocalDurability;
 use super::pack::{PackReadStats, PackedChunks};
 use super::{
     BlobBatchGuard, BlobChunkSource, BlobIntegrityError, BlobReader, BlobStore, BlobStreamReader,
-    BlobSync, BlobWriter, ChunkMeta, MAX_CHUNK_SIZE,
+    BlobSync, BlobWriter, Catalog, CatalogMaintenance, CatalogPublication, CatalogRef, ChunkMeta,
+    MAX_CHUNK_SIZE, PayloadPublication, PreparedCatalog,
 };
 use crate::digest::{BlobId, ChunkId, Digest};
 use crate::error::Error;
@@ -418,7 +419,7 @@ impl ChunkedBlobStore {
         avg_chunk_size: u32,
         options: crate::PackOptions,
         local_durability: Option<LocalDurability>,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Self, Error> {
         let crate::PackOptions {
             target_size: pack_target_size,
@@ -470,7 +471,7 @@ impl ChunkedBlobStore {
         base_path: Path,
         avg_chunk_size: u32,
         options: crate::PackOptions,
-        catalog: &[u8],
+        catalog: CatalogRef<'_>,
     ) -> Result<Self, Error> {
         Self::open_packed(
             object_store,
@@ -483,11 +484,14 @@ impl ChunkedBlobStore {
         .await
     }
 
-    pub(crate) fn empty_state_catalog() -> io::Result<Vec<u8>> {
-        PackedChunks::empty_state_catalog()
+    pub(crate) fn empty_state_catalog() -> io::Result<Catalog> {
+        PackedChunks::empty_catalog()
     }
 
-    pub(crate) async fn externalize_state_catalog(&self, catalog: &[u8]) -> Result<Vec<u8>, Error> {
+    pub(crate) async fn externalize_state_catalog(
+        &self,
+        catalog: &Catalog,
+    ) -> Result<Catalog, Error> {
         self.packed_chunks
             .as_ref()
             .ok_or_else(|| io::Error::other("external catalogs require packed storage"))?
@@ -527,7 +531,7 @@ impl ChunkedBlobStore {
     pub(crate) async fn local_packed_with_catalog(
         root: impl AsRef<std::path::Path>,
         options: crate::PackOptions,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Self, Error> {
         let root = root.as_ref();
         let fs = object_store::local::LocalFileSystem::new_with_prefix(root)
@@ -921,7 +925,7 @@ impl ChunkedBlobStore {
 }
 
 #[async_trait]
-impl super::CatalogPublication for Arc<PackedChunks> {
+impl CatalogPublication for Arc<PackedChunks> {
     async fn refresh_discovery(&self) -> Result<(), Error> {
         Ok(self.refresh().await?)
     }
@@ -946,11 +950,11 @@ impl super::CatalogPublication for Arc<PackedChunks> {
     }
 
     #[tracing::instrument(name = "blob.catalog.prepare_commit", level = "debug", skip_all)]
-    async fn prepare_state_commit(&self) -> Result<super::PreparedCatalog, Error> {
+    async fn prepare_state_commit(&self) -> Result<PreparedCatalog, Error> {
         Ok(self.prepare_catalog().await?)
     }
 
-    fn take_catalog_maintenance(&self) -> Option<super::CatalogMaintenance> {
+    fn take_catalog_maintenance(&self) -> Option<CatalogMaintenance> {
         PackedChunks::take_catalog_maintenance(self)
     }
 }
@@ -979,7 +983,7 @@ impl BlobStore for ChunkedBlobStore {
         digest: &BlobId,
         size: u64,
         pin: crate::metadata::DataPinLease,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn crate::blob::BlobStreamReader>>, Error> {
         self.scoped_proof_reader(digest, size, pin, catalog).await
     }
@@ -1151,7 +1155,7 @@ impl BlobStore for ChunkedBlobStore {
         &self,
         digest: &BlobId,
         pin: crate::metadata::DataPinLease,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         // Resolve against the protected catalog, not shared mutable backend
         // state that another operation may synchronize while we await I/O.
@@ -1335,10 +1339,10 @@ impl BlobStore for ChunkedBlobStore {
         Ok(self.begin_batch().with_pin(pin))
     }
 
-    fn publication(&self) -> super::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         match &self.packed_chunks {
-            Some(packed) => super::PayloadPublication::Cataloged(packed),
-            None => super::PayloadPublication::Immediate,
+            Some(packed) => PayloadPublication::Cataloged(packed),
+            None => PayloadPublication::Immediate,
         }
     }
 

@@ -137,7 +137,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   The experimental `TarImportError::UnsupportedEntry` now carries
   `tar_codec::SpecialKind`.
 
-- `DataPin` and `PinResource::Catalog` now retain an owned `Catalog`.
+- Experimental metadata snapshots, scoped reads and packed store opening
+  use `CatalogRef` for catalog witnesses. Use `CatalogRef::from_bytes` to
+  borrow a slice or `Catalog::as_catalog_ref` to share owned storage.
+  `DataPin` and `PinResource::Catalog` now retain an owned `Catalog`.
 
 - Experimental `PreparedCatalog::catalog` now exposes
   a `CatalogRef` with access to the encoded witness through `as_bytes()`.

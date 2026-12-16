@@ -2,7 +2,7 @@
 
 use super::RepositoryError;
 use crate::RepositoryRevision;
-use crate::blob::{BlobStore, CatalogMaintenance, PreparedCatalog};
+use crate::blob::{BlobStore, CatalogMaintenance, CatalogRef, PreparedCatalog};
 use crate::metadata::{CommitResult, MetadataMutation, MetadataSnapshot, MetadataStore};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -44,7 +44,7 @@ impl PublicationBase {
             revision: snapshot.revision(),
             catalog: snapshot
                 .payload_catalog()
-                .map(|bytes| blake3::hash(bytes).into()),
+                .map(|catalog| blake3::hash(catalog.as_bytes()).into()),
         }
     }
 }
@@ -133,7 +133,7 @@ impl Publication {
         if self.lock.is_some() {
             payloads
                 .publication()
-                .synchronize_state_catalog(snapshot.payload_catalog())
+                .synchronize_state_catalog(snapshot.payload_catalog().map(CatalogRef::as_bytes))
                 .await?;
         }
         Ok(())
@@ -152,9 +152,7 @@ impl Publication {
                 let snapshot = metadata.snapshot().await?;
                 let mut resources = snapshot.retention_resources();
                 if let Some(catalog) = snapshot.payload_catalog() {
-                    resources.insert(crate::metadata::PinResource::Catalog(
-                        catalog.to_vec().into(),
-                    ));
+                    resources.insert(crate::metadata::PinResource::Catalog(catalog.into_owned()));
                 }
                 pin.protect(resources).await?;
                 let current = metadata.snapshot().await?;
@@ -400,7 +398,7 @@ impl Publication {
                 .with_protection(_protection.clone());
                 match prepared.catalog() {
                     Some(catalog) => {
-                        mutation.set_payload_catalog(catalog.to_vec());
+                        mutation.set_payload_catalog(catalog.into_owned());
                     }
                     None if catalog_only => return Ok(None),
                     None => {}
@@ -486,7 +484,7 @@ impl Publication {
                 let snapshot = self.metadata.snapshot().await?;
                 self.payloads
                     .publication()
-                    .synchronize_state_catalog(snapshot.payload_catalog())
+                    .synchronize_state_catalog(snapshot.payload_catalog().map(CatalogRef::as_bytes))
                     .await?;
                 let base = PublicationBase::from_snapshot(snapshot.as_ref());
                 drop(snapshot);
@@ -495,7 +493,7 @@ impl Publication {
                     return Ok(());
                 };
                 let mut mutation = MetadataMutation::new();
-                mutation.set_payload_catalog(catalog.to_vec());
+                mutation.set_payload_catalog(catalog.into_owned());
                 let committed = self.metadata.commit(&base.revision, mutation).await;
                 if committed.is_ok() {
                     prepared.commit()?;
@@ -791,7 +789,7 @@ mod tests {
                 vec![Some("descriptor".into())]
             );
             assert_eq!(
-                snapshot.payload_catalog(),
+                snapshot.payload_catalog().map(CatalogRef::as_bytes),
                 catalog.then_some(b"committed catalog".as_slice())
             );
             drop(snapshot);
@@ -857,7 +855,7 @@ mod tests {
             erased.collect().await.unwrap();
             let snapshot = repository.metadata().snapshot().await.unwrap();
             assert_eq!(
-                snapshot.payload_catalog(),
+                snapshot.payload_catalog().map(CatalogRef::as_bytes),
                 catalog.then_some(b"committed catalog".as_slice())
             );
             assert_eq!(calls.capabilities.load(Ordering::SeqCst), 1);

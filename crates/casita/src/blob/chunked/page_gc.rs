@@ -125,8 +125,8 @@ impl ChunkedBlobStore {
                         }
                     }
                     for catalog in catalogs {
-                        let mut roots =
-                            packed.sidecar_roots(Some(catalog.as_bytes()), pages::DESCRIPTOR_BYTES);
+                        let mut roots = packed
+                            .sidecar_roots(Some(catalog.as_catalog_ref()), pages::DESCRIPTOR_BYTES);
                         while let Some(bytes) = roots.try_next().await? {
                             if let Some(root) = Root::decode(&bytes)? {
                                 pages.mark(root, &mut live).await?;

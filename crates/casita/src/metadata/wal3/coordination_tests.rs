@@ -1,5 +1,7 @@
 // Included in wal3::tests to share the isolated RustFS fixtures.
 
+use crate::blob::PayloadPublication;
+
 #[tokio::test]
 async fn remote_cancelled_commit_keeps_its_hold_until_publication_finishes() {
     use crate::flush_repository_leases;
@@ -71,7 +73,7 @@ struct PausedRemoteDeletion {
 
 #[async_trait]
 impl crate::BlobStore for PausedRemoteDeletion {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         self.inner.publication()
     }
     fn write_scope(&self) -> crate::metadata::BackendWriteScope {
@@ -146,7 +148,9 @@ impl crate::BlobGc for PausedRemoteDeletion {
         pins: Arc<dyn crate::metadata::PinStore>,
         owned_claims: std::collections::BTreeSet<crate::metadata::PinToken>,
     ) -> Result<usize, crate::error::Error> {
-        self.inner.delete_chunks_pinned(ids, pins, owned_claims).await
+        self.inner
+            .delete_chunks_pinned(ids, pins, owned_claims)
+            .await
     }
     async fn finish_deletions_pinned(
         &self,
@@ -640,8 +644,17 @@ async fn remote_catalog_maintenance_retains_admission_through_publish_or_discard
             .unwrap()
             .payload_catalog()
             .unwrap()
-            .to_vec();
-        ChunkedBlobStore::packed_with_catalog(objects, Path::from("payloads"), 1024, crate::PackOptions { target_size: u64::MAX, cache_capacity: 0 }, &catalog)
+            .into_owned();
+        ChunkedBlobStore::packed_with_catalog(
+            objects,
+            Path::from("payloads"),
+            1024,
+            crate::PackOptions {
+                target_size: u64::MAX,
+                cache_capacity: 0,
+            },
+            catalog.as_catalog_ref(),
+        )
         .await
         .unwrap()
     }
