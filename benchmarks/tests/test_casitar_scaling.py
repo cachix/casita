@@ -13,7 +13,7 @@ from benchmarks.suites import repository as common
 
 class CasitarScalingTests(unittest.TestCase):
     def test_all_builds_cli_for_each_archive_runner(self):
-        for identifier in ("casitar-scaling", "casitar-import-profile",
+        for identifier in ("file-publication", "casitar-scaling", "casitar-import-profile",
                            "casitar-pin-profile", "casitar-quiet-import"):
             commands = runner.build_commands([identifier], pathlib.Path("/build"))
             self.assertEqual(len(commands), 1)

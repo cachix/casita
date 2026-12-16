@@ -13,6 +13,10 @@ ignore = [
   # object_store 0.14 / quick-xml 0.41.
   "RUSTSEC-2026-0194",
   "RUSTSEC-2026-0195",
+  # WAL3's Parquet 55 is the only consumer of thrift 0.17. Parquet reads
+  # compact protocol data, while this advisory affects TBinaryInputProtocol.
+  # Remove when WAL3 drops thrift or resolves thrift >= 0.23.
+  "RUSTSEC-2026-0435",
 ]
 unused-ignored-advisory = "deny"
 
@@ -72,11 +76,9 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# These sources are immutable in the resolved graph: Chroma and Turso are
-# pinned by commit, and Chroma's Google Cloud dependency uses an exact tag.
+# Chroma is pinned by commit and its Google Cloud dependency uses an exact tag.
 allow-git = [
   "https://github.com/domenkozar/chroma",
   "https://github.com/yoshidan/google-cloud-rust",
-  "https://github.com/cachix/turso",
 ]
 unused-allowed-source = "deny"

@@ -499,7 +499,7 @@ fn sync_directory_chains(
     for directory in directories {
         #[cfg(test)]
         super::crash_tests::checkpoint("before-directory-component-sync");
-        File::open(&directory)?.sync_all()?;
+        crate::directory_sync::DirectorySync::open(&directory)?.sync()?;
         #[cfg(test)]
         SYNCED_DIRECTORIES.with_borrow_mut(|record| {
             if let Some(paths) = record {

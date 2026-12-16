@@ -18,6 +18,123 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Notify;
 
+async fn check_scoped_readers(
+    store: impl BlobStore + 'static,
+    state: impl crate::MetadataStore + 'static,
+    key: &crate::ObjectKey,
+    expected: &[u8],
+) {
+    let repository = Repository::new(store, state);
+    let (_, mut reader) = repository.open_object(key).await.unwrap().unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, expected);
+    drop(reader);
+
+    let (_, mut verified) = repository.open_object_verified(key).await.unwrap().unwrap();
+    bytes.clear();
+    verified.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, expected);
+}
+
+#[tokio::test]
+async fn scoped_wrapper_reads_use_the_protected_near_catalog() {
+    let directory = tempfile::tempdir().unwrap();
+    let target = Repository::local(directory.path()).await.unwrap();
+    let empty = target.owned_retention_hold().await.unwrap();
+    let near = target.payloads().clone();
+    let state = target.metadata().clone();
+    let (far, _far_dir) = small_chunked_store();
+    let data = vec![19; 65_536];
+    let mutation = target.mutation_session().await.unwrap();
+    let staged = mutation.stage_blob(&data).await.unwrap();
+    let key = staged.record().key().clone();
+    mutation.publish_unrooted(vec![staged]).await.unwrap();
+    drop(mutation);
+    // The shared backend can be synchronized to an older generation.
+    // Both wrappers must resolve against the catalog supplied by the read.
+    near.publication()
+        .synchronize_state_catalog(Some(empty.snapshot().payload_catalog().unwrap()))
+        .await
+        .unwrap();
+    drop(empty);
+
+    check_scoped_readers(
+        crate::CombinedBlobStore::new(near.clone(), far.clone()),
+        state.clone(),
+        &key,
+        &data,
+    )
+    .await;
+    check_scoped_readers(RepairingBlobStore::new(near, far), state, &key, &data).await;
+    crate::flush_repository_leases().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_wrapper_reads_fall_back_without_populating_near() {
+    let (near, _near_dir) = small_chunked_store();
+    let (far, _far_dir) = small_chunked_store();
+    let state = MemoryMetadataStore::new().unwrap();
+    let target = Repository::new(far.clone(), state.clone());
+    let data = vec![37; 65_536];
+    let mutation = target.mutation_session().await.unwrap();
+    let staged = mutation.stage_blob(&data).await.unwrap();
+    let key = staged.record().key().clone();
+    let digest = staged.record().payload();
+    mutation.publish_unrooted(vec![staged]).await.unwrap();
+    drop(mutation);
+
+    check_scoped_readers(
+        crate::CombinedBlobStore::new(near.clone(), far.clone()),
+        state.clone(),
+        &key,
+        &data,
+    )
+    .await;
+    check_scoped_readers(
+        RepairingBlobStore::new(near.clone(), far),
+        state,
+        &key,
+        &data,
+    )
+    .await;
+    assert!(!near.has(&digest).await.unwrap());
+    crate::flush_repository_leases().await.unwrap();
+}
+
+#[tokio::test]
+async fn scoped_repair_pins_its_replacement_and_reopens_the_reader() {
+    let (near, _near_dir) = small_chunked_store();
+    let (far, _far_dir) = small_chunked_store();
+    let state = MemoryMetadataStore::new().unwrap();
+    let target = Repository::new(near.clone(), state.clone());
+    let data = b"repair this elided chunk";
+    let digest = publish_repair_payload(&target, &far, data).await;
+    crate::flush_repository_leases().await.unwrap();
+    let chunk = near.chunks(&digest).await.unwrap().unwrap()[0].digest;
+    let path = near.chunk_path(&chunk);
+    near.object_store
+        .put(&path, Bytes::from_static(b"not zstd").into())
+        .await
+        .unwrap();
+    let repository = Repository::new(RepairingBlobStore::new(near.clone(), far), state.clone());
+    let (_, mut reader) = repository
+        .open_object(&crate::ObjectKey::blob(digest))
+        .await
+        .unwrap()
+        .unwrap();
+    let inventory = state.pin_store().await.unwrap().inventory().await.unwrap();
+    assert!(inventory.pins.values().any(|pin| pin.resources.contains(
+        &crate::metadata::PinResource::StorageObject(path.to_string())
+    )));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, data);
+    assert_eq!(read_blob(&near, &digest).await.unwrap(), data);
+    drop(reader);
+    crate::flush_repository_leases().await.unwrap();
+}
+
 #[tokio::test]
 async fn scoped_verified_reader_rejects_corrupt_proof_before_returning_bytes() {
     let (store, _directory) = small_chunked_store();
@@ -2520,8 +2637,45 @@ async fn fsck_repair_repairs_a_corrupt_chunk_from_a_verified_replica() {
     );
 }
 
-#[tokio::test]
-async fn fsck_repair_rebuilds_an_existing_corrupt_outboard() {
+// Keep preview and repair usable on libtest's ordinary Windows stack. Use
+// the same smaller Unix stack as the CLI regression: debug MSVC frames are
+// larger, so an oversized inline future must also fail on other platforms.
+#[test]
+fn fsck_repair_rebuilds_an_existing_corrupt_outboard() {
+    const STACK_BYTES: usize = if cfg!(windows) { 2 << 20 } else { 3 << 19 };
+    std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(fsck_repair_rebuilds_an_existing_corrupt_outboard_case())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn fsck_repair_entry_futures_fit_on_standard_stacks() {
+    // Inspect the future's type without constructing an oversized value on
+    // the very stack this regression protects.
+    fn future_bytes<F: std::future::Future>(_: impl FnOnce() -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    let (store, _dir) = small_chunked_store();
+    let repository = Repository::new(store, MemoryMetadataStore::new().unwrap());
+    let preview = future_bytes(|| repository.preview_fsck_repair(None));
+    let repair = future_bytes(|| repository.fsck_repair(None));
+    assert!(
+        preview < 4096 && repair < 4096,
+        "physical fsck state must not be embedded in callers: preview={preview}, repair={repair}"
+    );
+}
+
+async fn fsck_repair_rebuilds_an_existing_corrupt_outboard_case() {
     let (store, _dir) = small_chunked_store();
     let repository = Repository::new(store.clone(), MemoryMetadataStore::new().unwrap());
     let mutation = repository.mutation_session().await.unwrap();

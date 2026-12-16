@@ -12,7 +12,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use sha1_checked::{Digest as _, Sha1};
-use sha2::Sha256;
+use sha2::{Digest as _, Sha256};
 
 use crate::format::{FormatError, FormatLimits, ObjectFormat, VerificationContext, VerifiedObject};
 use crate::object::{NamespaceId, ObjectKey};

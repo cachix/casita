@@ -1,6 +1,7 @@
 //! Staging, conditional publication, and mutation lifetimes.
 
 use super::*;
+use crate::linked::LinkedObject;
 
 #[cfg(feature = "git")]
 mod proven_closures;
@@ -176,7 +177,7 @@ where
     #[tracing::instrument(name = "repository.commit_payload_catalog", skip_all)]
     pub(super) async fn commit_payload_catalog_from(
         &self,
-        mut expected: Option<crate::RepositoryRevision>,
+        mut expected: Option<publication::PublicationBase>,
         protection: publication::Protection,
     ) -> Result<Option<CommitResult>, RepositoryError> {
         let _phase = CollectionPhase::new("catalog_commit");
@@ -187,16 +188,18 @@ where
         let mut retry = publication::PublicationRetry::new();
         loop {
             let _attempt = CollectionPhase::new("catalog_commit_attempt");
-            let revision = match expected.take() {
-                Some(revision) => revision,
-                None => self.synchronized_snapshot().await?.revision(),
+            let base = match expected.take() {
+                Some(base) => base,
+                None => publication::PublicationBase::from_snapshot(
+                    self.synchronized_snapshot().await?.as_ref(),
+                ),
             };
             let (guard, committed) = self
                 .publication
                 .commit(
                     state_commit.take(),
                     protection.clone(),
-                    revision,
+                    base,
                     None,
                     #[cfg(test)]
                     self.publication_profile.clone(),
@@ -395,17 +398,16 @@ where
                     .ok_or_else(|| RepositoryError::Absent(key.to_string()))?;
                 if record.key() != &ObjectKey::blob(record.payload()) || !record.links().is_empty()
                 {
-                    return Err(crate::error::Error::Msg(
+                    return Err(RepositoryError::InvalidInput(
                         "overwrite requires a raw blob object".into(),
-                    )
-                    .into());
+                    ));
                 }
                 crate::verified::patch::aligned(
                     record.payload_size(),
                     offset,
                     replacement.len() as u64,
                 )
-                .map_err(crate::error::Error::from)?;
+                .map_err(|error| RepositoryError::InvalidInput(error.to_string()))?;
                 let (actual, proof) = self
                     .repository
                     .payloads
@@ -440,6 +442,27 @@ where
                 })
             })
             .await
+    }
+
+    /// Stage a `casita.linked.v1` object with canonical links and an opaque body.
+    ///
+    /// Only `links` participate in closure verification, recursive transfer and
+    /// collection. Object keys encoded in `body` can identify optional content
+    /// that the application resolves separately. Staging alone creates no root.
+    pub async fn stage_linked(
+        &self,
+        links: &BTreeSet<ObjectKey>,
+        body: &[u8],
+    ) -> Result<StagedObject<'_>, RepositoryError> {
+        let bytes = LinkedObject::encode_set(links, body, &self.repository.limits)?;
+        let key = LinkedObject::key(&bytes)
+            .map_err(|error| RepositoryError::InvalidInput(error.to_string()))?;
+        let staged = self.stage_object(key, &bytes).await?;
+        // A custom registry can assign different semantics to the same namespace.
+        if staged.record().links().iter().ne(links) {
+            return Err(FormatError::RecordMismatch(staged.record().key().clone()).into());
+        }
+        Ok(staged)
     }
 
     /// Store bytes and verify them under an exact caller-supplied logical key.
@@ -1255,7 +1278,7 @@ where
                     // Release the metadata connection before committing, but move
                     // its catalog pin into the cancellation-safe publication task.
                     // The task keeps it until its storage work has settled.
-                    let expected_revision = snapshot.revision();
+                    let base = publication::PublicationBase::from_snapshot(snapshot.as_ref());
                     drop(snapshot);
                     let protection = Arc::new((self.protection.clone(), _snapshot_pin));
                     #[cfg(test)]
@@ -1266,7 +1289,7 @@ where
                             .commit_existing(
                                 state_commit.take(),
                                 protection,
-                                expected_revision,
+                                base.revision,
                                 mutation,
                             )
                             .await
@@ -1276,7 +1299,7 @@ where
                             .commit(
                                 state_commit.take(),
                                 protection,
-                                expected_revision,
+                                base,
                                 Some(mutation),
                                 #[cfg(test)]
                                 self.repository.publication_profile.clone(),

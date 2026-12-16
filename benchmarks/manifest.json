@@ -1367,6 +1367,8 @@
         "--bench",
         "tar_import",
         "--bench",
+        "tar_scaling",
+        "--bench",
         "filesystem_import",
         "--bench",
         "dedup",
@@ -1376,6 +1378,8 @@
         "optimization",
         "--bench",
         "metadata_verification",
+        "--bench",
+        "retention_set",
         "--bench",
         "compression_handoff",
         "--bench",
@@ -1637,6 +1641,17 @@
       ]
     },
     {
+      "id": "physical-fsck",
+      "suite_id": "collection-and-fsck",
+      "title": "Full-byte physical fsck under bounded storage latency",
+      "kind": "module",
+      "target": "benchmarks.suites.physical_fsck",
+      "profiles": [
+        "smoke",
+        "standard"
+      ]
+    },
+    {
       "id": "fsck",
       "suite_id": "collection-and-fsck",
       "title": "Full repository fsck under sustained spill and at the metadata-cache cutoff",
@@ -1743,6 +1758,15 @@
       ]
     },
     {
+      "id": "catalog-synchronization",
+      "suite_id": "blob-backends",
+      "title": "Catalog synchronization with clean and pending overlays",
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": ["--probe", "catalog-synchronization"],
+      "profiles": ["custom"]
+    },
+    {
       "id": "catalog-durability",
       "suite_id": "blob-backends",
       "title": "Durable catalog publication batching",
@@ -1825,6 +1849,16 @@
       "profiles": [
         "smoke",
         "standard"
+      ]
+    },
+    {
+      "id": "file-publication",
+      "suite_id": "casitar",
+      "title": "Archive create and replace, workspace marker creation and reuse",
+      "kind": "module",
+      "target": "benchmarks.suites.file_publication",
+      "profiles": [
+        "custom"
       ]
     },
     {
@@ -2203,12 +2237,29 @@
         "verified-stream",
         "proof-verified-overwrite",
         "paged-metadata-overwrite",
+        "retention-set",
         "concurrent-repair",
         "canonical-encode",
         "canonical-decode",
         "directory-lookup"
       ],
       "cases": {
+        "retention-set": {
+          "runner": "cargo bench --no-default-features --features native,experimental --bench retention_set",
+          "correctness_runner": "cargo bench --no-default-features --features native,experimental --bench retention_set -- --test",
+          "backends": ["memory", "local"],
+          "members": [1, 32, 255, 256, 257, 935, 936, 1024, 1871, 1872, 4096],
+          "variants": ["manual", "replace", "unchanged", "grouped"],
+          "grouped_members": [32, 256, 1024, 4096],
+          "metrics": ["wall time per publication"],
+          "correctness": [
+            "initial closure covers all members and optional stable group",
+            "changed selection absent and unchanged selection present before timing",
+            "canonical linked v1 object key and exact published root",
+            "stored direct links and encoded payload length"
+          ],
+          "included_in": "benchmark all --suites core-primitives"
+        },
         "nar-partial-hit": {
           "runner": "cargo bench --bench nar_associations -- nar_partial",
           "correctness_runner": "cargo bench --bench nar_associations -- nar_partial --test",
@@ -2557,6 +2608,16 @@
             "whole-blob digest",
             "exact reference FastCDC chunk identities and sizes",
             "full readback for every file"
+          ]
+        },
+        "tar-import-scaling": {
+          "runner": "cargo bench --features experimental --bench tar_scaling",
+          "shapes": ["flat", "forward-chain"],
+          "entries": [256, 1024, 4096],
+          "correctness": [
+            "independently constructed canonical and published root",
+            "file, hardlink, entry and byte counts",
+            "payload readback"
           ]
         },
         "tar-import-pipeline": {

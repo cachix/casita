@@ -1,5 +1,30 @@
 # Benchmark suite
 
+## Retention sets
+
+Run `cargo bench --no-default-features --features native,experimental --bench retention_set`
+or append `-- --test` for correctness only. The cases also run in
+`benchmark all --suites core-primitives`.
+
+The memory and local cases replace one member of a flat selection of existing
+raw blobs. `manual` uses a sorted slice, `LinkedObject::encode`, `stage_object`
+and `publish_rooted`. `replace` uses `stage_linked` on an ordered set
+and the same `publish_rooted` call.
+`unchanged` republishes the current set with the same helper. At 32, 256,
+1024 and 4096 members, `grouped` prepublishes the stable members as one
+linked object. Each replacement then links to that group and the changing
+blob. This assumes one known changing slot. Each run starts
+with a warm repository. The timer includes session acquisition through root
+publication and excludes preparing the input, draining lease releases,
+correctness checks and collection.
+
+An independent root keeps all candidate blobs available. Rotate through 33
+choices and collect every 32 replacements so the next manifest has no cached
+closure. Each iteration checks that condition, the resulting root, canonical
+key, exact links and payload length. The 256-key traversal batch and the
+64 and 128 KiB payload boundaries are covered on both sides. A v1 manifest
+of these blob keys takes 33 + 70 × members bytes before compression.
+
 ## WAL3 commit preparation
 
 `benchmark run wal3-commit-preparation --iterations 100 --output /tmp/wal3-commit-preparation.json`
@@ -479,6 +504,14 @@ Additional coverage is available through:
   unspecified; this does not claim deterministic coverage of every crash point.
 - `generations --generations N`: tiny updates and unchanged imports against
   retained histories, with root, fsck and restore gates for every generation.
+- `catalog-synchronization`: changing and unchanged state-catalog selection for
+  materialized and sharded bases, at 16 and `--entries` base manifests, with
+  0/1/64 pending changes. Legacy and queryable deferred runs add one manifest
+  and report listing/materialization time after each changed-root selection.
+  Exact membership and publication/reopen checks gate each case. The in-memory
+  component probe reports latency and catalog requests/bytes;
+  see [the synchronization invariants and regression coverage](catalog-state-synchronization.md)
+  and [before/after measurements](reports/2026-10-05-catalog-synchronization/README.md).
 - `catalog-maintenance`, `catalog-durability`, `logical-state`: the previously
   unregistered native maintenance and logical-state probes.
 
@@ -2189,6 +2222,20 @@ remaining bytes are new content; on hash-only rebuild pairs it stores 2 to
 that does not exist in Casita; exact rows model the current backend without
 pack, catalog, or transfer costs.
 
+## Tar path and hardlink scaling
+
+The `tar_scaling` Criterion target runs in `core-primitives` and `benchmark all`.
+It imports 256, 1,024 and 4,096 entries into fresh memory repositories.
+Flat archives repeat a tiny executable file under distinct names. Forward
+chains use the same names, each linking to the next until the final file.
+Both must produce the same independently constructed directory. Each iteration
+checks the published root, counts and payload bytes outside the timed import.
+
+```sh
+devenv shell cargo bench --features experimental --bench tar_scaling
+devenv shell cargo test --features experimental --bench tar_scaling
+```
+
 ## Pipelined tar imports
 
 The permanent `tar_import` Criterion target compares `max_in_flight_files=1`
@@ -2783,8 +2830,12 @@ checks exact reuse counters, archive identity, root preservation, full checkout
 contents and executable bits, and fsck. Corrupted incoming bytes must fail even
 when the destination already has their payload.
 
-All four runners participate in `benchmark all`:
+The following runners participate in `benchmark all`.
 
+- `file-publication` times a small archive with and without `--force`, then
+  workspace creation and reuse against a warmed, isolated global repository.
+  It checks verified archive bytes, temporary cleanup and the workspace UUID.
+  With `--baseline-bin` it alternates binary order each round.
 - `casitar-scaling`: payload sizes around 64 KiB and object-count scaling.
 - `casitar-import-profile`: opt-in import phase timings.
 - `casitar-pin-profile`: pin-journal counts with a bounded append budget.
@@ -2795,6 +2846,9 @@ including the directory, on opposite sides of the 256-record publication batch.
 The standard import matrix also includes 4,096 files.
 
 ```sh
+benchmark run file-publication --repetitions 20 \
+  --casita-bin target/release/casita --baseline-bin /path/to/main/casita \
+  --output publication.json
 benchmark run casitar-pin-profile --profile smoke --repetitions 1 \
   --casita-bin /absolute/candidate --baseline-bin /absolute/baseline \
   --output /absolute/boundary.json
@@ -3110,3 +3164,16 @@ upload concurrency, memory admission, and the inline-hashing boundary. It runs
 in `benchmark all`. See the
 [cases, correctness gates, and measurement notes](chunk-hash-batch.md)
 for reproducible commands and retained paired reports.
+
+### Full physical fsck latency
+
+`python -m benchmarks.cli run physical-fsck --profile standard --output benchmarks/results/physical-fsck.json`
+measures complete physical byte, digest, and size verification over synthetic
+packed payloads with zero or one millisecond of modeled storage wait per read.
+Standard cases cover 6/7/8/9/166/840 files, including both sides of the bounded
+read window; these file counts are not Relay revision counts. Each sample also
+requires exact payload counts, a clean full logical audit, and rejection of
+subsequent physical pack corruption. Those audits are outside timing. The suite
+is included in `benchmark all` and accepts an immutable `--probe-binary` with
+`--no-build`. This controlled wait model is not a paced Relay, cold-cache,
+provider-capacity, or device/network qualification.
