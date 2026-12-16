@@ -9,8 +9,12 @@ import { siteBlogOptions } from '@cachix/site-kit/starlight/blog';
 import { siteLlmActionsOptions } from '@cachix/site-kit/starlight/llms';
 import { hideRustdocLines } from './src/remark/hide-rustdoc-lines';
 
+const site = 'https://casita.rs/';
+const previewImage = new URL('/brand/social.png', site).href;
+const previewAlt = 'Casita logo with an orange house and a branching tree';
+
 export default defineConfig({
-  site: 'https://casita.rs/',
+  site,
   markdown: { processor: satteri({ mdastPlugins: [hideRustdocLines] }) },
   integrations: [
     siteKitAstro({
@@ -31,6 +35,12 @@ The supported Rust API uses the non-generic casita::Repository: Repository::loca
       title: 'Casita',
       description: 'A home for your objects. Verified content-addressed storage, synchronization, and garbage collection, built in Rust.',
       favicon: '/favicon.svg',
+      head: [
+        { tag: 'meta', attrs: { property: 'og:image', content: previewImage } },
+        { tag: 'meta', attrs: { property: 'og:image:alt', content: previewAlt } },
+        { tag: 'meta', attrs: { name: 'twitter:image', content: previewImage } },
+        { tag: 'meta', attrs: { name: 'twitter:image:alt', content: previewAlt } },
+      ],
       components: {
         SiteTitle: './src/overrides/SiteTitle.astro',
       },

@@ -24,6 +24,7 @@
     "remark-gfm": "^4.0.1",
     "remark-stringify": "^11.0.0",
     "satteri": "^0.10.3",
+    "sharp": "^0.35.4",
     "starlight-blog": "^0.29.0",
     "starlight-llm-actions": "^0.13.0",
     "unified": "^11.0.5",
