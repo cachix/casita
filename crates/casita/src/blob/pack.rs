@@ -74,6 +74,7 @@ use super::local_durability::{LocalCatalogLock, LocalDurability, PreparedLocalPu
 use super::{CatalogOutcome, ChunkMeta};
 use crate::digest::{BlobId, ChunkId, DIGEST_LEN, Digest, PackId};
 
+mod catalog;
 mod delta;
 mod read;
 pub(super) use read::CatalogSnapshot;
@@ -88,6 +89,11 @@ mod run_stream;
 #[path = "pack/shard.rs"]
 mod shard;
 
+use catalog::{
+    CatalogBackgroundRebase, CatalogBackgroundRebasePhase, CatalogBackgroundRebaseState,
+    CatalogChanges, CatalogRebaseSnapshot, PreparedCatalogInstallState,
+    PreparedCatalogRebaseInstall, PreparedCatalogReplay, PreparedIndexCatalog,
+};
 use delta::{
     CatalogBase, CatalogRunRef, DecodedIndexDelta, DeltaCatalog, INDEX_CATALOG_MAGIC_V1,
     IndexMutations, apply_decoded_index_delta, decode_delta_catalog, decode_index_delta,
@@ -1259,37 +1265,6 @@ struct LoadedIndexCatalog {
     lazy: LazyCatalogOverlay,
 }
 
-/// One publication owns both its delta and the paths that delta retires.
-#[derive(Default)]
-struct CatalogChanges {
-    mutations: IndexMutations,
-    retirements: HashSet<Path>,
-}
-
-impl std::ops::Deref for CatalogChanges {
-    type Target = IndexMutations;
-    fn deref(&self) -> &Self::Target {
-        &self.mutations
-    }
-}
-
-impl std::ops::DerefMut for CatalogChanges {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.mutations
-    }
-}
-
-impl CatalogChanges {
-    fn is_empty(&self) -> bool {
-        self.mutations.is_empty() && self.retirements.is_empty()
-    }
-
-    fn prepend(&mut self, older: Self) {
-        self.mutations.prepend(older.mutations);
-        self.retirements.extend(older.retirements);
-    }
-}
-
 /// Consume the captured queue once; only the current batch is copied for I/O.
 /// Failed or cancelled cleanup restores both that batch and the unvisited tail.
 struct RetirementCleanup<'a> {
@@ -1323,32 +1298,6 @@ impl Drop for RetirementCleanup<'_> {
     }
 }
 
-struct PreparedIndexCatalog {
-    parent: Option<Digest>,
-    sidecars: BTreeMap<BlobId, u64>,
-    changes: CatalogChanges,
-    witness: IndexCatalogWitness,
-    background_start: Option<CatalogRebaseSnapshot>,
-    background_install: Option<PreparedCatalogRebaseInstall>,
-}
-
-enum PreparedCatalogInstallState {
-    Eligible,
-    Superseded,
-    // Preserve the synchronized root before speculative replay. If the
-    // candidate committed, a later generation already incorporates it and
-    // may have reversed individual operations. Only newer local writes
-    // should survive on top of that root.
-    Successor(Box<(Index, LazyCatalogOverlay)>),
-}
-
-/// The prepared delta is visible until metadata acknowledges the candidate.
-struct PreparedCatalogReplay {
-    generation: u64,
-    delta: Option<Bytes>,
-    install_state: PreparedCatalogInstallState,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplayCleanup {
     /// On rollback, lock the transition, restore pending changes, and clear replay.
@@ -1373,6 +1322,8 @@ impl Drop for CatalogPreparation<'_> {
         };
         // In-progress preparation owns the replay slot before its first await.
         // Restore pending ownership before making that replay unavailable.
+        // When held, the transition guard spans rollback. Release the pending
+        // journal before locking the background rebase.
         let mut transition = match self.replay_cleanup {
             ReplayCleanup::ClearOnRollback => Some(self.packed.catalog_transition.lock().unwrap()),
             ReplayCleanup::LeaveUntouched => None,
@@ -1393,43 +1344,6 @@ impl Drop for CatalogPreparation<'_> {
             **transition = None;
         }
     }
-}
-
-struct CatalogRebaseSnapshot {
-    id: u64,
-    candidate: Index,
-    lazy: LazyCatalogOverlay,
-    /// Frozen root and hydrated map installed by the triggering commit. When
-    /// present, background rebase streams this exact epoch from scratch files.
-    root: Option<DeltaCatalog>,
-    base: Option<ShardedIndexBase>,
-}
-
-struct PreparedCatalogRebaseInstall {
-    id: u64,
-    base: ShardedIndexBase,
-    candidate: Index,
-    mutations: IndexMutations,
-}
-
-enum CatalogBackgroundRebasePhase {
-    Armed,
-    Building,
-    Ready(ShardedIndexBase),
-    Failed(Box<CatalogRebaseSnapshot>),
-}
-
-struct CatalogBackgroundRebase {
-    id: u64,
-    phase: CatalogBackgroundRebasePhase,
-    followups: IndexMutations,
-}
-
-#[derive(Default)]
-struct CatalogBackgroundRebaseState {
-    pending: Option<CatalogRebaseSnapshot>,
-    next_id: u64,
-    job: Option<CatalogBackgroundRebase>,
 }
 
 enum PackCompaction {
