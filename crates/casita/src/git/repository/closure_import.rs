@@ -151,6 +151,12 @@ impl Source {
         self.decoded_bytes = self.decoded_bytes.saturating_add(bytes);
         Ok(decoded)
     }
+
+    /// Keeps this source until it has decoded a full mapping window. A fresh
+    /// source then releases the pack mappings and caches behind those bytes.
+    fn within_window(self) -> Option<Self> {
+        (self.decoded_bytes < super::MAX_GIT_SOURCE_MAPPING_WINDOW_BYTES).then_some(self)
+    }
 }
 
 pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
@@ -324,13 +330,9 @@ pub(crate) async fn import<PS: BlobStore, SS: MetadataStore>(
             let metadata_limit = limits.max_metadata_bytes;
             let roots = roots.clone();
             let (next_source, next_missing, decoded) = tokio::task::spawn_blocking(move || {
-                let mut source = match source {
-                    Some(source)
-                        if source.decoded_bytes < super::MAX_GIT_SOURCE_MAPPING_WINDOW_BYTES =>
-                    {
-                        source
-                    }
-                    _ => Source::open(path, format, payload_limit, roots)?,
+                let mut source = match source.and_then(Source::within_window) {
+                    Some(source) => source,
+                    None => Source::open(path, format, payload_limit, roots)?,
                 };
                 let decoded = source.decode(
                     &mut missing,
@@ -443,6 +445,34 @@ mod tests {
             roots.into(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_source_is_kept_until_it_has_decoded_a_full_mapping_window() {
+        let window = super::super::MAX_GIT_SOURCE_MAPPING_WINDOW_BYTES;
+        let below = vec![b'a'; window as usize - 1];
+        let over = vec![b'c'; window as usize + 1];
+        let (directory, keys) = loose_blobs(&[below.as_slice(), b"b", over.as_slice()]);
+        let limit = 2 * window;
+        let mut pending = VecDeque::from(keys);
+        let mut decode_one = |source: &mut Source| {
+            let decoded = source.decode(&mut pending, 1, limit, limit, limit);
+            assert_eq!(decoded.unwrap().len(), 1);
+        };
+        let mut source = open(&directory, limit, &[]);
+        decode_one(&mut source);
+        let mut source = source
+            .within_window()
+            .expect("a source one byte short of the window is kept");
+        decode_one(&mut source);
+        assert_eq!(source.decoded_bytes, window);
+        assert!(source.within_window().is_none(), "a full window reopens");
+        // An object larger than the window is decoded whole, then reopens.
+        let mut source = open(&directory, limit, &[]);
+        decode_one(&mut source);
+        assert_eq!(source.decoded_bytes, window + 1);
+        assert!(source.within_window().is_none());
+        assert!(pending.is_empty());
     }
 
     #[test]
