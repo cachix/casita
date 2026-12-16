@@ -18,14 +18,12 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   Applications can publish it under a local root to retain several objects
   together.
 
-- `MetadataError::ForeignSqliteLock` and `MetadataError::DatabaseReplaced`
-  report the two local-database conditions only the user can resolve: a
-  SQLite client to close, or processes to restart. The new
-  `RepositoryErrorCategory::RestartRequired` (`restart_required`) classifies
-  the second, and `MetadataError::retry_disposition` gives retry guidance for
-  any state failure. `RepositoryError` now reports a state failure as
-  `RepositoryError::Metadata` even when a payload or I/O operation carried it,
-  so its category and retry guidance no longer depend on where it surfaced.
+- `MetadataError::ForeignSqliteLock` reports a conflicting SQLite lock.
+  `MetadataError::DatabaseReplaced` reports a missing or replaced database
+  or write-ahead log and maps to the new `RestartRequired` error category
+  (`restart_required`). `MetadataError` now implements `Clone` and exposes
+  `retry_disposition()`. Repository operations preserve these errors as
+  `RepositoryError::Metadata` even through payload and I/O wrappers.
 
 - `GitClosureImport` imports selected native Git closures without named views or
   per-revision inventories. It reuses verified subtrees and returns a retained

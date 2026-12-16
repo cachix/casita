@@ -85,44 +85,13 @@ pub enum RepositoryError {
 /// opening the state database.
 impl From<crate::error::Error> for RepositoryError {
     fn from(error: crate::error::Error) -> Self {
-        match error {
-            crate::error::Error::Backend(inner) => match inner.downcast::<MetadataError>() {
-                Ok(error) => Self::Metadata(*error),
-                Err(inner) => Self::Payload(crate::error::Error::Backend(inner)),
-            },
-            crate::error::Error::Io(error) => match take_metadata(error) {
-                Ok(error) => Self::Metadata(error),
-                Err(error) => Self::Payload(crate::error::Error::Io(error)),
-            },
-            error => Self::Payload(error),
-        }
+        Self::Payload(error).with_metadata_cause()
     }
 }
 
 impl From<std::io::Error> for RepositoryError {
     fn from(error: std::io::Error) -> Self {
-        match take_metadata(error) {
-            Ok(error) => Self::Metadata(error),
-            Err(error) => Self::Io(error),
-        }
-    }
-}
-
-/// The state-engine failure an I/O error carries, or the I/O error itself.
-fn take_metadata(error: std::io::Error) -> Result<MetadataError, std::io::Error> {
-    if !error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<MetadataError>())
-    {
-        return Err(error);
-    }
-    let kind = error.kind();
-    match error.into_inner() {
-        Some(inner) => inner
-            .downcast::<MetadataError>()
-            .map(|error| *error)
-            .map_err(|inner| std::io::Error::new(kind, inner)),
-        None => Err(kind.into()),
+        Self::Io(error).with_metadata_cause()
     }
 }
 
@@ -186,16 +155,25 @@ impl RepositoryErrorCategory {
 /// error it carries only through `get_ref()`, so both boundaries are crossed
 /// explicitly.
 fn causes(error: &RepositoryError) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
-    let first: &(dyn std::error::Error + 'static) = match error {
-        RepositoryError::Metadata(error) => error,
-        RepositoryError::Io(error) | RepositoryError::Payload(crate::error::Error::Io(error)) => {
-            error
+    use crate::error::Error as PayloadError;
+
+    let first: &(dyn std::error::Error + 'static) = error;
+    std::iter::successors(Some(first), |&error| {
+        if let Some(repository) = error.downcast_ref::<RepositoryError>() {
+            return match repository {
+                RepositoryError::Metadata(inner) => Some(inner),
+                RepositoryError::Payload(inner) => Some(inner),
+                RepositoryError::Io(inner) => Some(inner),
+                _ => error.source(),
+            };
         }
-        RepositoryError::Payload(crate::error::Error::Backend(error)) => error.as_ref(),
-        RepositoryError::Payload(error) => error,
-        _ => error,
-    };
-    std::iter::successors(Some(first), |error| {
+        if let Some(payload) = error.downcast_ref::<PayloadError>() {
+            return match payload {
+                PayloadError::Io(inner) => Some(inner),
+                PayloadError::Backend(inner) => Some(inner.as_ref()),
+                _ => error.source(),
+            };
+        }
         match error.downcast_ref::<std::io::Error>() {
             Some(io) => io
                 .get_ref()
@@ -250,6 +228,16 @@ fn metadata_category(error: &MetadataError) -> RepositoryErrorCategory {
 }
 
 impl RepositoryError {
+    /// Loose deletes can cross several I/O and object-store wrappers. Use
+    /// the same typed cause as classification, preserving every other error
+    /// in its original wrapper.
+    fn with_metadata_cause(self) -> Self {
+        match metadata_cause(&self) {
+            Some(error) => Self::Metadata(error.clone()),
+            None => self,
+        }
+    }
+
     /// Classify this failure without parsing its display text.
     pub fn category(&self) -> RepositoryErrorCategory {
         use RepositoryErrorCategory as Category;

@@ -364,6 +364,15 @@ fn state_failures_stay_typed_whichever_layer_carried_them() {
         RepositoryError::from(crate::error::Error::Backend(Box::new(replaced()))),
         RepositoryError::from(crate::error::Error::Io(std::io::Error::other(replaced()))),
         RepositoryError::from(std::io::Error::other(replaced())),
+        RepositoryError::from(std::io::Error::other(crate::error::Error::Backend(
+            Box::new(replaced()),
+        ))),
+        RepositoryError::from(crate::error::Error::Backend(Box::new(
+            RepositoryError::Metadata(replaced()),
+        ))),
+        RepositoryError::from(std::io::Error::other(RepositoryError::Payload(
+            crate::error::Error::Io(std::io::Error::other(replaced())),
+        ))),
     ] {
         assert!(
             matches!(
@@ -396,15 +405,23 @@ fn state_failures_stay_typed_whichever_layer_carried_them() {
         "{payload:?}"
     );
 
-    // A state failure nested deeper than the lifted layers still classifies
-    // by what it is.
     let nested = object_store::Error::Generic {
-        store: "test",
-        source: Box::new(std::io::Error::other(replaced())),
+        store: "online-pins",
+        source: Box::new(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            MetadataError::ForeignSqliteLock {
+                path: "casita.sqlite".into(),
+            },
+        )),
     };
-    let deep = RepositoryError::Payload(crate::error::Error::Backend(Box::new(nested)));
-    assert_eq!(deep.category(), RepositoryErrorCategory::RestartRequired);
-    assert_eq!(deep.retry_disposition(), crate::RetryDisposition::Never);
+    let busy = RepositoryError::from(crate::error::Error::Backend(Box::new(nested)));
+    assert!(matches!(
+        &busy,
+        RepositoryError::Metadata(MetadataError::ForeignSqliteLock { path })
+            if path == Path::new("casita.sqlite")
+    ));
+    assert_eq!(busy.category(), RepositoryErrorCategory::Busy);
+    assert_eq!(busy.retry_disposition(), crate::RetryDisposition::Retry);
 }
 
 #[tokio::test]
