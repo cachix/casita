@@ -396,3 +396,11 @@ required-features = ["experimental"]
 name = "retention_set"
 harness = false
 required-features = ["native", "experimental"]
+
+[[example]]
+name = "packed_archive_read"
+required-features = ["native", "experimental"]
+
+[[example]]
+name = "packed_read_latency"
+required-features = ["native", "experimental"]
