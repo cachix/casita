@@ -16,7 +16,8 @@ use tokio::sync::{Notify, OwnedRwLockReadGuard, RwLock};
 
 use super::{
     BlobBatchGuard, BlobGc, BlobIntegrityError, BlobReader, BlobStore, BlobStreamReader,
-    BlobWriter, ChunkMeta, ChunkedBlobStore, is_integrity_error,
+    BlobWriter, CatalogMaintenance, CatalogPublication, CatalogRef, ChunkMeta, ChunkedBlobStore,
+    CommittedCatalog, PayloadPublication, PreparedCatalog, is_integrity_error,
 };
 use crate::digest::{BlobId, ChunkId};
 use crate::error::Error;
@@ -246,10 +247,10 @@ impl RepairingBlobStore {
         &self,
         digest: &BlobId,
         pin: Option<&DataPinLease>,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         let guard = self.gate.clone().read_owned().await;
-        let open = async |store: &ChunkedBlobStore, catalog: Option<&[u8]>| match pin {
+        let open = async |store: &ChunkedBlobStore, catalog: Option<CatalogRef<'_>>| match pin {
             Some(pin) => {
                 let reader = store.open_read_scoped(digest, pin.clone(), catalog).await?;
                 verify_and_rewind(reader, digest).await
@@ -273,7 +274,7 @@ impl RepairingBlobStore {
 }
 
 #[async_trait]
-impl super::CatalogPublication for RepairingBlobStore {
+impl CatalogPublication for RepairingBlobStore {
     async fn refresh_discovery(&self) -> Result<(), Error> {
         let _guard = self.gate.read().await;
         self.near.publication().refresh_discovery().await
@@ -284,19 +285,16 @@ impl super::CatalogPublication for RepairingBlobStore {
         self.near.publication().flush().await
     }
 
-    async fn synchronize_state_catalog(&self, catalog: Option<&[u8]>) -> Result<(), Error> {
+    async fn synchronize_catalog(&self, catalog: CommittedCatalog<'_>) -> Result<(), Error> {
         let _guard = self.gate.read().await;
-        self.near
-            .publication()
-            .synchronize_state_catalog(catalog)
-            .await
+        self.near.publication().synchronize_catalog(catalog).await
     }
 
     fn enable_state_catalog(&self) {
         self.near.publication().enable_state_catalog();
     }
 
-    async fn prepare_state_commit(&self) -> Result<super::PreparedCatalog, Error> {
+    async fn prepare_state_commit(&self) -> Result<PreparedCatalog, Error> {
         let guard = self.gate.clone().read_owned().await;
         Ok(self
             .near
@@ -306,7 +304,7 @@ impl super::CatalogPublication for RepairingBlobStore {
             .with_protection(guard))
     }
 
-    fn take_catalog_maintenance(&self) -> Option<super::CatalogMaintenance> {
+    fn take_catalog_maintenance(&self) -> Option<CatalogMaintenance> {
         self.near.publication().take_catalog_maintenance()
     }
 }
@@ -346,7 +344,7 @@ impl BlobStore for RepairingBlobStore {
         &self,
         digest: &BlobId,
         pin: DataPinLease,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         // Repair uploads belong to this reader, never to unrelated writers.
         self.near
@@ -361,7 +359,7 @@ impl BlobStore for RepairingBlobStore {
         digest: &BlobId,
         size: u64,
         pin: DataPinLease,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
         let guard = self.gate.clone().read_owned().await;
         let reader = super::CombinedBlobStore::new(&self.near, &self.far)
@@ -417,11 +415,11 @@ impl BlobStore for RepairingBlobStore {
 
     // Repairs replace near-tier representations, so sealing and catalog
     // publication run under the same gate as reads.
-    fn publication(&self) -> super::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         if self.near.publication().is_cataloged() {
-            super::PayloadPublication::Cataloged(self)
+            PayloadPublication::Cataloged(self)
         } else {
-            super::PayloadPublication::Immediate
+            PayloadPublication::Immediate
         }
     }
 

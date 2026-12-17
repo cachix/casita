@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Context;
 
 use super::*;
-use crate::blob::{BlobBatchGuard, BlobReader, BlobWriter};
+use crate::blob::{BlobBatchGuard, BlobReader, BlobWriter, CatalogRef, PayloadPublication};
 use crate::error::Error;
 use crate::metadata::DataPinLease;
 use crate::{
@@ -41,7 +41,7 @@ impl Drop for ActiveRead<'_> {
 
 #[async_trait::async_trait]
 impl BlobStore for GatedStore {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+    fn publication(&self) -> PayloadPublication<'_> {
         self.inner.publication()
     }
     fn write_scope(&self) -> crate::metadata::BackendWriteScope {
@@ -74,7 +74,7 @@ impl BlobStore for GatedStore {
         &self,
         digest: &BlobId,
         _pin: DataPinLease,
-        _catalog: Option<&[u8]>,
+        _catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         self.open_read(digest).await
     }

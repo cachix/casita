@@ -12,6 +12,7 @@ use futures::TryStreamExt;
 use futures::stream::{self, BoxStream};
 use imbl::{OrdMap, OrdSet};
 
+use crate::blob::{Catalog, CatalogRef, CommittedCatalog};
 use crate::format::VerifiedObject;
 use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootRecord};
 
@@ -119,7 +120,7 @@ pub struct MetadataMutation {
     roots: BTreeMap<RootName, RootChange>,
     retained_objects: Option<Arc<dyn RetainedObjects>>,
     validated_closures: Vec<ObjectKey>,
-    payload_catalog: Option<Vec<u8>>,
+    payload_catalog: Option<Catalog>,
 }
 
 /// A re-readable source of the exact object keys a collection retains.
@@ -238,8 +239,10 @@ impl MetadataMutation {
 
     /// Commit the physical payload-discovery catalog beside this logical
     /// mutation. Only coordinating state backends preserve this metadata.
-    pub(crate) fn set_payload_catalog(&mut self, catalog: Vec<u8>) -> &mut Self {
-        self.payload_catalog = Some(catalog);
+    /// Omitting the update leaves the existing catalog unchanged. Supply an
+    /// encoded empty catalog to publish an empty inventory.
+    pub(crate) fn set_payload_catalog(&mut self, catalog: impl Into<Catalog>) -> &mut Self {
+        self.payload_catalog = Some(catalog.into());
         self
     }
 
@@ -394,6 +397,9 @@ pub trait MetadataSnapshot: Send + Sync {
     /// Monotonic metadata generation at this revision. Object birth generations
     /// remain unchanged by idempotent insertion and checkpoint rewrites.
     /// Backends must persist the counter atomically with each successful commit.
+    /// Stores that coordinate the payload catalog must implement this
+    /// method and advance the generation on every successful commit.
+    /// Payload stores can use it to order snapshots of one repository.
     fn generation(&self) -> Result<u64, MetadataError> {
         Err(MetadataError::UnsupportedMetadata)
     }
@@ -412,7 +418,9 @@ pub trait MetadataSnapshot: Send + Sync {
 
     /// Physical payload catalog committed with this exact logical revision.
     /// Backends that do not coordinate payload discovery return `None`.
-    fn payload_catalog(&self) -> Option<&[u8]> {
+    /// A coordinating store may have no witness before its first publication.
+    /// An encoded empty catalog is present and requires a generation.
+    fn payload_catalog(&self) -> Option<CatalogRef<'_>> {
         None
     }
 
@@ -520,6 +528,21 @@ pub trait MetadataSnapshot: Send + Sync {
                 }
             }
         })
+    }
+}
+
+impl dyn MetadataSnapshot + '_ {
+    /// Pair the catalog with its generation from this exact revision.
+    /// An absent witness needs no generation. For any present witness,
+    /// propagate generation failures, including unsupported metadata.
+    pub(crate) fn committed_catalog(&self) -> Result<Option<CommittedCatalog<'_>>, MetadataError> {
+        let Some(catalog) = self.payload_catalog() else {
+            return Ok(None);
+        };
+        Ok(Some(CommittedCatalog {
+            catalog,
+            metadata_generation: self.generation()?,
+        }))
     }
 }
 
@@ -711,6 +734,9 @@ pub trait MetadataStore: Send + Sync {
     /// publication strategy; it must remain stable for the backend's lifetime.
     /// Wrappers must forward it: answering `false` for a coordinating store
     /// would publish records without their payload catalog.
+    /// A coordinating store's snapshots must also report
+    /// [`MetadataSnapshot::generation`] so payload stores can compare
+    /// catalogs from different revisions of the same repository.
     fn coordinates_payload_catalog(&self) -> bool;
 
     /// Open one immutable, internally consistent snapshot.
@@ -745,7 +771,7 @@ struct MemorySnapshot {
     objects: OrdMap<ObjectKey, ObjectRecord>,
     roots: OrdMap<RootName, ObjectKey>,
     validated: OrdSet<ObjectKey>,
-    payload_catalog: Option<Arc<Vec<u8>>>,
+    payload_catalog: Option<Catalog>,
 }
 
 #[async_trait]
@@ -829,8 +855,8 @@ impl MetadataSnapshot for MemorySnapshot {
         })
     }
 
-    fn payload_catalog(&self) -> Option<&[u8]> {
-        self.payload_catalog.as_deref().map(Vec::as_slice)
+    fn payload_catalog(&self) -> Option<CatalogRef<'_>> {
+        self.payload_catalog.as_ref().map(Catalog::as_catalog_ref)
     }
 
     async fn object(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, MetadataError> {
@@ -1045,7 +1071,6 @@ impl MemoryMetadataStore {
         let mut next_objects = state.objects.clone();
         let mut next_roots = state.roots.clone();
         let mut next_validated = state.validated.clone();
-        let mut next_payload_catalog = state.payload_catalog.clone();
         drop(preparing);
         let applying = tracing::debug_span!("state.memory.apply").entered();
         let mut objects_inserted = 0usize;
@@ -1128,9 +1153,6 @@ impl MemoryMetadataStore {
                 }
             }
         }
-        if let Some(payload_catalog) = mutation.payload_catalog {
-            next_payload_catalog = Some(Arc::new(payload_catalog));
-        }
 
         drop(applying);
         let _publishing = tracing::debug_span!("state.memory.publish").entered();
@@ -1168,7 +1190,9 @@ impl MemoryMetadataStore {
         state.objects = next_objects;
         state.roots = next_roots;
         state.validated = next_validated;
-        state.payload_catalog = next_payload_catalog;
+        if let Some(catalog) = mutation.payload_catalog {
+            state.payload_catalog = Some(catalog);
+        }
         Ok(CommitResult {
             revision,
             objects_inserted,
@@ -1380,12 +1404,19 @@ mod tests {
         mutation.add_object(object);
         mutation.set_root(name.clone(), key.clone());
         mutation.mark_validated_closures([key.clone()]);
-        mutation.set_payload_catalog(vec![1, 2, 3]);
+        let catalog = Catalog::from(vec![1, 2, 3]);
+        mutation.set_payload_catalog(catalog.clone());
         store
             .commit(&store.snapshot().await.unwrap().revision(), mutation)
             .await
             .unwrap();
         let held = store.snapshot().await.unwrap();
+        let published = held.committed_catalog().unwrap().unwrap();
+        assert_eq!(published.metadata_generation, held.generation().unwrap());
+        assert!(std::ptr::eq(
+            published.catalog.into_owned().as_bytes(),
+            catalog.as_bytes()
+        ));
 
         let missing = blob(b"missing object").await;
         let rejected = blob(b"rejected object").await;
@@ -1416,7 +1447,10 @@ mod tests {
         );
         assert_eq!(unchanged.get(&[record_key]).await.unwrap(), vec![None]);
         assert_eq!(unchanged.root(&name).await.unwrap(), Some(key.clone()));
-        assert_eq!(unchanged.payload_catalog(), Some([1, 2, 3].as_slice()));
+        assert_eq!(
+            unchanged.payload_catalog().map(CatalogRef::as_bytes),
+            Some([1, 2, 3].as_slice())
+        );
         drop(unchanged);
 
         let mut remove = MetadataMutation::new();
@@ -1444,11 +1478,17 @@ mod tests {
                 .unwrap(),
             vec![false]
         );
-        assert_eq!(current.payload_catalog(), Some([4].as_slice()));
+        assert_eq!(
+            current.payload_catalog().map(CatalogRef::as_bytes),
+            Some([4].as_slice())
+        );
         assert!(held.object(&key).await.unwrap().is_some());
         assert_eq!(held.root(&name).await.unwrap(), Some(key.clone()));
         assert_eq!(held.validated_closures(&[key]).await.unwrap(), vec![true]);
-        assert_eq!(held.payload_catalog(), Some([1, 2, 3].as_slice()));
+        assert_eq!(
+            held.payload_catalog().map(CatalogRef::as_bytes),
+            Some([1, 2, 3].as_slice())
+        );
         assert_eq!(
             held.objects_created_through(held.generation().unwrap())
                 .collect::<Vec<_>>()

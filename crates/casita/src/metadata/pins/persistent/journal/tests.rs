@@ -247,12 +247,12 @@ async fn cached_checkpoint_preserves_shared_protection_and_deletion_claims() {
     let shared = BTreeSet::from([
         PinResource::StorageObject("shared".into()),
         PinResource::MetadataObject("shared".into()),
-        PinResource::Catalog(vec![1, 2, 3]),
+        PinResource::Catalog(vec![1, 2, 3].into()),
     ]);
     let pin = DataPin {
         scope: PinScope::Staging,
         // A large catalog must survive checkpoints without becoming an addition.
-        catalog: Some(vec![7; WINDOW]),
+        catalog: Some(vec![7; WINDOW].into()),
         resources: shared.clone(),
     };
     let first = store.register(pin.clone()).await.unwrap().unwrap();
@@ -400,7 +400,7 @@ async fn checkpoint_and_gc_reuse_capacity_when_growth_is_denied() {
         (active.len(), spare.len())
     );
     let mut huge = staging("too-large-for-reserve");
-    huge.catalog = Some(vec![1; WINDOW * 3]);
+    huge.catalog = Some(vec![1; WINDOW * 3].into());
     assert!(matches!(
         store.register(huge).await,
         Err(MetadataError::StorageFull)
@@ -573,7 +573,7 @@ async fn boundary_case(kind: &str, position: usize) -> serde_json::Value {
         assert!(snapshot.cursor - snapshot.start < WINDOW / 2);
     } else if kind == "checkpoint-record-bytes" {
         let mut pin = staging("large-record");
-        pin.catalog = Some(vec![7; position]);
+        pin.catalog = Some(vec![7; position].into());
         tokens.push(store.register(pin).await.unwrap().unwrap());
         // Start with an empty journal to isolate the size of a single changed
         // record from accumulated frame bytes and the operation-count limit.
@@ -583,7 +583,7 @@ async fn boundary_case(kind: &str, position: usize) -> serde_json::Value {
         store.ensure_journal_capacity(WINDOW * 4).unwrap();
         for index in 1..position {
             let mut pin = staging("large");
-            pin.catalog = Some(vec![index as u8; WINDOW / 4]);
+            pin.catalog = Some(vec![index as u8; WINDOW / 4].into());
             tokens.push(store.register(pin).await.unwrap().unwrap());
         }
     } else if kind == "migration-space" {
@@ -620,7 +620,7 @@ async fn boundary_case(kind: &str, position: usize) -> serde_json::Value {
         }
         "checkpoint-bytes" => {
             let mut pin = staging("large");
-            pin.catalog = Some(vec![position as u8; WINDOW / 4]);
+            pin.catalog = Some(vec![position as u8; WINDOW / 4].into());
             tokens.push(store.register(pin).await.unwrap().unwrap());
         }
         "group-size" => {
@@ -712,7 +712,7 @@ async fn boundary_case(kind: &str, position: usize) -> serde_json::Value {
     }
     if kind == "checkpoint-record-bytes" {
         let pin = &state.pins[&tokens[0]];
-        assert_eq!(pin.catalog.as_deref(), Some(vec![7; position].as_slice()));
+        assert_eq!(pin.catalog, Some(vec![7; position].into()));
         for index in 0..3 {
             assert!(paths(&format!("tiny/{index}")).is_subset(&pin.resources));
         }

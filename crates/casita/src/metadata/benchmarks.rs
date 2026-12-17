@@ -348,7 +348,7 @@ async fn benchmark_memory_snapshots() {
                 state
                     .payload_catalog
                     .as_ref()
-                    .map(|value| (**value).clone()),
+                    .map(|value| value.as_bytes().to_vec()),
             );
             assert_eq!(black_box(&snapshot).1, original_revision);
             drop(snapshot);
@@ -386,7 +386,10 @@ async fn benchmark_memory_snapshots() {
         vec![true]
     );
     assert!(held.object(&key).await.unwrap().is_some());
-    assert_eq!(held.payload_catalog(), Some(vec![7; count].as_slice()));
+    assert_eq!(
+        held.payload_catalog().map(CatalogRef::as_bytes),
+        Some(vec![7; count].as_slice())
+    );
     assert_eq!(futures::StreamExt::count(current.objects()).await, count);
     println!(
         "memory_snapshot_sample {}",
@@ -521,7 +524,10 @@ async fn benchmark_memory_publication() {
     } else {
         vec![7; count]
     };
-    assert_eq!(current.payload_catalog(), Some(expected_catalog.as_slice()));
+    assert_eq!(
+        current.payload_catalog().map(CatalogRef::as_bytes),
+        Some(expected_catalog.as_slice())
+    );
     assert_eq!(
         current
             .get(std::slice::from_ref(&record_key))
@@ -548,7 +554,10 @@ async fn benchmark_memory_publication() {
             original.get(&[record_key]).await.unwrap(),
             vec![Some(bytes::Bytes::from_static(b"initial"))]
         );
-        assert_eq!(original.payload_catalog(), Some(vec![7; count].as_slice()));
+        assert_eq!(
+            original.payload_catalog().map(CatalogRef::as_bytes),
+            Some(vec![7; count].as_slice())
+        );
         assert_eq!(
             original
                 .objects()

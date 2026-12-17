@@ -397,8 +397,9 @@ fn sync_writer(explicit: Option<&str>) -> Result<String, Error> {
 }
 
 fn pin_inventory_json(inventory: &casita::experimental::PinInventory) -> serde_json::Value {
-    use casita::experimental::{PinResource, PinScope};
-    let catalog = |bytes: &[u8]| {
+    use casita::experimental::{Catalog, PinResource, PinScope};
+    let catalog = |witness: &Catalog| {
+        let bytes = witness.as_bytes();
         serde_json::json!({
             "digest": Digest::hash(bytes).to_string(), "bytes": bytes.len(),
         })
@@ -427,7 +428,7 @@ fn pin_inventory_json(inventory: &casita::experimental::PinInventory) -> serde_j
         serde_json::json!({
             "token": token.to_string(), "scope": scope,
             "released": inventory.retired.contains(token),
-            "catalog": pin.catalog.as_deref().map(catalog),
+            "catalog": pin.catalog.as_ref().map(catalog),
             "resources": pin.resources.iter().map(resource).collect::<Vec<_>>(),
         })
     }).collect::<Vec<_>>();

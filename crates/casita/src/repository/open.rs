@@ -1,6 +1,7 @@
 //! Built-in repository profiles and local mutation scheduling.
 
 use super::*;
+use crate::blob::CatalogRef;
 
 impl Repository<crate::MemoryBlobStore, crate::MemoryMetadataStore> {
     /// Create an ephemeral full repository.
@@ -62,7 +63,7 @@ impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
         .map_err(|error| RepositoryError::Payload(error.into()))??;
         let state = crate::TursoMetadataStore::from_db(db).await?;
         let snapshot = state.snapshot().await?;
-        let catalog = snapshot.payload_catalog().map(ToOwned::to_owned);
+        let catalog = snapshot.payload_catalog().map(CatalogRef::into_owned);
         if catalog.is_none() && snapshot.objects().next().await.is_some() {
             return Err(MetadataError::Corruption(
                 "local repository state does not contain a payload catalog".to_owned(),
@@ -71,13 +72,16 @@ impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
         }
         let revision = snapshot.revision();
         drop(snapshot);
-        let catalog = catalog.unwrap_or(crate::ChunkedBlobStore::empty_state_catalog()?);
+        let catalog = match catalog {
+            Some(catalog) => catalog,
+            None => crate::ChunkedBlobStore::empty_state_catalog()?,
+        };
         // The SQLite revision is authoritative, including after an interrupted
         // publication. Never fall back to a standalone pointer or inventory.
         let payloads = crate::ChunkedBlobStore::local_packed_with_catalog(
             payload_root,
             options,
-            Some(&catalog),
+            catalog.as_catalog_ref(),
         )
         .await?;
         // Schema 6 fences old publication SQL before this migration begins.
@@ -95,14 +99,20 @@ impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
                         #[cfg(test)]
                         crate::blob::crash_tests::checkpoint("before-catalog-migration");
                         let mut mutation = MetadataMutation::new();
-                        mutation.set_payload_catalog(external.clone());
+                        mutation.set_payload_catalog(external);
                         state.commit(&revision, mutation).await?;
                         #[cfg(test)]
                         crate::blob::crash_tests::checkpoint("after-catalog-migration");
-                        payloads
-                            .publication()
-                            .synchronize_state_catalog(Some(&external))
-                            .await?;
+                        // The exclusive lease admits no other commit, so the
+                        // current snapshot is the migration's own revision.
+                        let migrated = state.snapshot().await?;
+                        let Some(catalog) = migrated.committed_catalog()? else {
+                            return Err(MetadataError::Corruption(
+                                "local catalog missing after migration".into(),
+                            )
+                            .into());
+                        };
+                        payloads.publication().synchronize_catalog(catalog).await?;
                     }
                     Ok::<_, RepositoryError>((payloads, state))
                 }

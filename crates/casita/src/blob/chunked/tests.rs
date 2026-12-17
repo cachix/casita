@@ -51,10 +51,13 @@ async fn scoped_wrapper_reads_use_the_protected_near_catalog() {
     let key = staged.record().key().clone();
     mutation.publish_unrooted(vec![staged]).await.unwrap();
     drop(mutation);
-    // The shared backend can be synchronized to an older generation.
+    // Select an empty catalog at a fresh generation on the shared backend.
     // Both wrappers must resolve against the catalog supplied by the read.
     near.publication()
-        .synchronize_state_catalog(Some(empty.snapshot().payload_catalog().unwrap()))
+        .synchronize_catalog(CommittedCatalog {
+            catalog: empty.snapshot().payload_catalog().unwrap(),
+            metadata_generation: state.snapshot().await.unwrap().generation().unwrap() + 1,
+        })
         .await
         .unwrap();
     drop(empty);

@@ -1,5 +1,6 @@
 use super::*;
 use crate::MemoryBlobStore;
+use crate::blob::Catalog;
 use crate::metadata::{FilePinStore, MemoryMetadataStore, PinResource, PinScope, PinStore};
 
 #[tokio::test]
@@ -151,7 +152,7 @@ async fn catalog_boundary(count: usize) -> (u64, usize) {
             .pins
             .values()
             .map(|p| {
-                p.catalog.as_ref().map_or(0, Vec::len)
+                p.catalog.as_ref().map_or(0, Catalog::len)
                     + p.resources
                         .iter()
                         .map(|r| {
@@ -210,12 +211,11 @@ async fn cancelled_publisher_retains_catalog_until_commit_settles() {
     publisher.abort();
     assert!(publisher.await.unwrap_err().is_cancelled());
     let inventory = pins.inventory().await.unwrap();
-    assert!(
-        inventory
-            .pins
-            .values()
-            .any(|pin| pin.catalog.as_deref() == Some(&vec![7; 65536]))
-    );
+    assert!(inventory.pins.values().any(|pin| {
+        pin.catalog
+            .as_ref()
+            .is_some_and(|catalog| catalog.as_bytes() == vec![7; 65536])
+    }));
     gate.resume.notify_one();
     crate::metadata::flush_repository_leases().await.unwrap();
     assert!(pins.inventory().await.unwrap().pins.is_empty());

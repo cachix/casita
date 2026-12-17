@@ -671,7 +671,7 @@ async fn catalog_migration_writer(work: &Path) {
     )
     .await;
     let snapshot = repository.metadata().snapshot().await.unwrap();
-    let descriptor = snapshot.payload_catalog().unwrap();
+    let descriptor = snapshot.payload_catalog().unwrap().as_bytes();
     assert_eq!(descriptor.len(), 56);
     let digest = crate::Digest::from(<[u8; 32]>::try_from(&descriptor[24..]).unwrap());
     let path = super::chunked::sharded_path(&ObjectPath::default(), "pack-indexes", &digest);

@@ -153,6 +153,7 @@ async fn benchmark_catalog_wal() {
         );
         catalog
     };
+    let catalog = Catalog::from(catalog);
     let catalog_bytes = catalog.len();
     let directory = tempfile::tempdir().unwrap();
     let external_publisher = if mode == "external" {
@@ -179,7 +180,7 @@ async fn benchmark_catalog_wal() {
                 Path::from("wal-catalog"),
                 u64::MAX,
                 0,
-                Some(&catalog),
+                CatalogSource::Metadata(catalog.as_catalog_ref()),
                 Some(durability),
             )
             .await
@@ -193,10 +194,10 @@ async fn benchmark_catalog_wal() {
     let stored = if let Some(publisher) = &external_publisher {
         publisher.externalize_state_catalog(&catalog).await.unwrap()
     } else if mode == "reference" {
-        let mut reference = blake3::hash(&catalog).as_bytes().to_vec();
+        let mut reference = blake3::hash(catalog.as_bytes()).as_bytes().to_vec();
         reference.extend_from_slice(&1_u64.to_le_bytes());
         reference.extend_from_slice(&(catalog.len() as u64).to_le_bytes());
-        reference
+        Catalog::from(reference)
     } else {
         assert!(matches!(mode.as_str(), "resubmit" | "metadata-only"));
         catalog.clone()
@@ -251,7 +252,7 @@ async fn benchmark_catalog_wal() {
         .unwrap();
     if let Some(snapshot) = &retained {
         assert_eq!(snapshot.revision(), initial_revision);
-        assert_eq!(snapshot.payload_catalog(), Some(stored.as_slice()));
+        assert_eq!(snapshot.payload_catalog(), Some(stored.as_catalog_ref()));
     }
     drop(retained);
     metadata.compact_transient_state().await.unwrap();
@@ -264,15 +265,15 @@ async fn benchmark_catalog_wal() {
     let snapshot = reopened.snapshot().await.unwrap();
     assert_eq!(snapshot.revision(), revision);
     assert_eq!(snapshot.generation().unwrap(), 1 + iterations as u64);
-    assert_eq!(snapshot.payload_catalog(), Some(stored.as_slice()));
+    assert_eq!(snapshot.payload_catalog(), Some(stored.as_catalog_ref()));
     if let Some(publisher) = external_publisher {
+        let resolved = publisher
+            .resolve_state_catalog(snapshot.payload_catalog().unwrap())
+            .await
+            .unwrap();
         assert_eq!(
-            publisher
-                .resolve_state_catalog(snapshot.payload_catalog().unwrap())
-                .await
-                .unwrap()
-                .as_ref(),
-            catalog
+            resolved.external.unwrap().digest,
+            Digest::from(blake3::hash(catalog.as_bytes()))
         );
     }
     println!(
@@ -1958,7 +1959,7 @@ async fn benchmark_scoped_catalog() {
                     scope: PinScope::Snapshot {
                         generation: decode_delta_catalog(selected).unwrap().generation,
                     },
-                    catalog: Some(selected.clone()),
+                    catalog: Some(selected.clone().into()),
                     resources: BTreeSet::new(),
                 },
             )
@@ -1969,7 +1970,7 @@ async fn benchmark_scoped_catalog() {
     }
     let started = Instant::now();
     let snapshot = writer
-        .scoped_catalog(&catalog, pins[0].clone())
+        .scoped_catalog(CatalogRef::from_bytes(&catalog), pins[0].clone())
         .await
         .unwrap();
     let cold_nanos = started.elapsed().as_nanos() as u64;
@@ -1994,7 +1995,7 @@ async fn benchmark_scoped_catalog() {
             let selected = if index == 0 { &catalog } else { &previous };
             let started = Instant::now();
             let snapshot = writer
-                .scoped_catalog(selected, pins[index].clone())
+                .scoped_catalog(CatalogRef::from_bytes(selected), pins[index].clone())
                 .await
                 .unwrap();
             let nanos = started.elapsed().as_nanos() as u64;

@@ -83,7 +83,7 @@ async fn benchmark_seed_fsck_fixture() {
         catalog
             .catalog()
             .expect("local packed fixture has a payload catalog")
-            .to_vec(),
+            .into_owned(),
     );
     let revision = repository.state.snapshot().await.unwrap().revision();
     repository.state.commit(&revision, mutation).await.unwrap();

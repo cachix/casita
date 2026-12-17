@@ -36,7 +36,7 @@ pub(super) fn encode(state: &PinInventory) -> Result<Vec<u8>, MetadataError> {
         }
         out.0.push(u8::from(pin.catalog.is_some()));
         if let Some(catalog) = &pin.catalog {
-            out.bytes(catalog)?;
+            out.bytes(catalog.as_bytes())?;
         }
         out.resources(&pin.resources)?;
     }
@@ -110,7 +110,7 @@ impl Encoder {
                 }
                 PinResource::Catalog(catalog) => {
                     self.0.push(4);
-                    self.bytes(catalog)?;
+                    self.bytes(catalog.as_bytes())?;
                 }
                 PinResource::MetadataObject(path) => {
                     self.0.push(5);
@@ -166,7 +166,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<PinInventory, MetadataError> {
         };
         let catalog = match input.byte()? {
             0 => None,
-            1 => Some(input.bytes()?.to_vec()),
+            1 => Some(input.bytes()?.to_vec().into()),
             _ => return Err(invalid()),
         };
         let resources = input.resources()?;
@@ -304,7 +304,7 @@ impl<'a> Decoder<'a> {
                         .to_owned(),
                 ),
                 3 => PinResource::Object(ObjectKey::decode(self.bytes()?).map_err(|_| invalid())?),
-                4 => PinResource::Catalog(self.bytes()?.to_vec()),
+                4 => PinResource::Catalog(self.bytes()?.to_vec().into()),
                 5 => PinResource::MetadataObject(
                     std::str::from_utf8(self.bytes()?)
                         .map_err(|_| invalid())?

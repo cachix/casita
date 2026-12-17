@@ -28,6 +28,7 @@ use super::{
     CommitResult, MetadataError, MetadataMutation, MetadataSnapshot, MetadataStore, RETAINED_PAGE,
     RetainedObjects, RootChange, fresh_revision,
 };
+use crate::blob::{Catalog, CatalogRef};
 use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootRecord};
 
 #[cfg(test)]
@@ -1185,7 +1186,7 @@ struct StateData {
     // Validation additions since the base checkpoint. This can include keys
     // already in `base_objects` as well as newly inserted overlay objects.
     validated: BTreeSet<ObjectKey>,
-    payload_catalog: Vec<u8>,
+    payload_catalog: Catalog,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1195,7 +1196,7 @@ struct StateDelta {
     objects: Vec<ObjectRecord>,
     roots: Vec<RootChange>,
     validated: Vec<ObjectKey>,
-    payload_catalog: Option<Vec<u8>>,
+    payload_catalog: Option<Catalog>,
 }
 
 impl StateDelta {
@@ -1284,8 +1285,8 @@ impl MetadataSnapshot for Wal3Snapshot {
         })
     }
 
-    fn payload_catalog(&self) -> Option<&[u8]> {
-        Some(self.state.payload_catalog.as_slice())
+    fn payload_catalog(&self) -> Option<CatalogRef<'_>> {
+        Some(self.state.payload_catalog.as_catalog_ref())
     }
 
     fn retention_resources(&self) -> BTreeSet<super::PinResource> {
@@ -2670,7 +2671,7 @@ fn encode_delta(delta: &StateDelta) -> Vec<u8> {
         Some(catalog) => {
             out.push(1);
             out.extend_from_slice(&(catalog.len() as u64).to_le_bytes());
-            out.extend_from_slice(catalog);
+            out.extend_from_slice(catalog.as_bytes());
         }
         None => out.push(0),
     }
@@ -2783,7 +2784,7 @@ fn decode_delta(bytes: &[u8]) -> Result<StateDelta, MetadataError> {
                     "wal3 delta has an invalid payload catalog".to_owned(),
                 ));
             }
-            Some(input.take(len)?.to_vec())
+            Some(CatalogRef::from_bytes(input.take(len)?).into_owned())
         }
         _ => {
             return Err(MetadataError::Corruption(
@@ -2843,7 +2844,7 @@ fn encode_state(state: &StateData) -> Result<Vec<u8>, MetadataError> {
     })?;
     put_bytes(&mut out, &map);
     out.extend_from_slice(&(state.payload_catalog.len() as u64).to_le_bytes());
-    out.extend_from_slice(&state.payload_catalog);
+    out.extend_from_slice(state.payload_catalog.as_bytes());
     Ok(out)
 }
 
@@ -2885,7 +2886,7 @@ fn decode_state(bytes: &[u8]) -> Result<StateData, MetadataError> {
             "payload catalog has invalid length {len}"
         )));
     }
-    let payload_catalog = input.take(len)?.to_vec();
+    let payload_catalog = CatalogRef::from_bytes(input.take(len)?).into_owned();
     input.finish()?;
     let root_count = base_objects.root_count;
     Ok(StateData {
@@ -3297,7 +3298,7 @@ mod tests {
         assert!(decoded.objects.is_empty());
         assert!(decoded.roots.is_empty());
         assert!(decoded.validated.is_empty());
-        assert!(decoded.payload_catalog.starts_with(b"casitap1"));
+        assert!(decoded.payload_catalog.as_bytes().starts_with(b"casitap1"));
     }
 
     #[tokio::test]
@@ -3377,9 +3378,24 @@ mod tests {
     }
 
     #[test]
+    fn delta_shares_the_published_catalog_and_round_trips_its_bytes() {
+        let catalog = Catalog::from(b"catalog delta".to_vec());
+        let mut mutation = MetadataMutation::new();
+        mutation.set_payload_catalog(catalog.clone());
+        let expected = fresh_revision(None).unwrap();
+        let mut delta = StateDelta::for_mutation(expected, &mutation);
+        delta.revision = fresh_revision(Some(expected)).unwrap();
+        assert!(std::ptr::eq(
+            delta.payload_catalog.as_ref().unwrap().as_bytes(),
+            catalog.as_bytes()
+        ));
+        assert_eq!(decode_delta(&encode_delta(&delta)).unwrap(), delta);
+    }
+
+    #[test]
     fn state_encoding_round_trips_payload_catalog() {
         let mut original = StateData::empty().unwrap();
-        original.payload_catalog = b"exact v1 catalog root".to_vec();
+        original.payload_catalog = b"exact v1 catalog root".to_vec().into();
         let encoded = encode_state(&original).unwrap();
         assert!(encoded.starts_with(STATE_MAGIC_V4));
         let decoded = decode_state(&encoded).unwrap();

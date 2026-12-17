@@ -14,6 +14,7 @@ use super::{
     CommitResult, MetadataCheck, MetadataError, MetadataKey, MetadataMutation, MetadataRecord,
     MetadataSnapshot, MetadataStore, RETAINED_PAGE, RetainedObjects, RootChange, fresh_revision,
 };
+use crate::blob::{Catalog, CatalogRef};
 use crate::digest::{BlobId, Digest};
 use crate::error::Error as DatabaseError;
 use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootRecord};
@@ -142,14 +143,31 @@ impl TursoMetadataStore {
 }
 
 #[derive(Clone)]
-struct TursoSnapshot {
+struct SnapshotState {
     revision: RepositoryRevision,
     generation: u64,
-    payload_catalog: Option<Vec<u8>>,
+    payload_catalog: Option<Catalog>,
+}
+
+#[derive(Clone)]
+struct TursoSnapshot {
+    state: SnapshotState,
     connection: Arc<tokio::sync::Mutex<crate::sqlite::ReadConnection>>,
 }
 
 impl TursoSnapshot {
+    async fn open(connection: crate::sqlite::ReadConnection) -> Result<Self, MetadataError> {
+        tokio::task::spawn_blocking(move || {
+            let state = futures::executor::block_on(read_snapshot_state(&connection))?;
+            Ok(Self {
+                state,
+                connection: Arc::new(tokio::sync::Mutex::new(connection)),
+            })
+        })
+        .await
+        .map_err(|error| MetadataError::Backend(error.to_string()))?
+    }
+
     async fn read<T, F>(&self, operation: F) -> Result<T, MetadataError>
     where
         F: for<'a> FnOnce(&'a Connection) -> BoxFuture<'a, Result<T, MetadataError>>
@@ -164,9 +182,7 @@ impl TursoSnapshot {
     }
 }
 
-async fn read_snapshot_state(
-    connection: &Connection,
-) -> Result<(RepositoryRevision, Option<Vec<u8>>, u64), MetadataError> {
+async fn read_snapshot_state(connection: &Connection) -> Result<SnapshotState, MetadataError> {
     let mut statement = connection
         .prepare_cached(
             "SELECT revision, payload_catalog_ref, generation FROM repository_state WHERE singleton = 1",
@@ -180,11 +196,11 @@ async fn read_snapshot_state(
     let bytes: Vec<u8> = row.get(0)?;
     let generation = u64::try_from(row.get::<i64>(2)?)
         .map_err(|_| MetadataError::Corruption("negative metadata generation".into()))?;
-    Ok((
-        decode_revision(&bytes)?,
-        row.get::<Option<Vec<u8>>>(1)?,
+    Ok(SnapshotState {
+        revision: decode_revision(&bytes)?,
+        payload_catalog: row.get::<Option<Vec<u8>>>(1)?.map(Catalog::from),
         generation,
-    ))
+    })
 }
 
 async fn read_records(
@@ -268,15 +284,18 @@ impl MetadataSnapshot for TursoSnapshot {
     }
 
     fn revision(&self) -> RepositoryRevision {
-        self.revision
+        self.state.revision
     }
 
     fn generation(&self) -> Result<u64, MetadataError> {
-        Ok(self.generation)
+        Ok(self.state.generation)
     }
 
-    fn payload_catalog(&self) -> Option<&[u8]> {
-        self.payload_catalog.as_deref()
+    fn payload_catalog(&self) -> Option<CatalogRef<'_>> {
+        self.state
+            .payload_catalog
+            .as_ref()
+            .map(Catalog::as_catalog_ref)
     }
 
     async fn object(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, MetadataError> {
@@ -881,22 +900,9 @@ impl MetadataStore for TursoMetadataStore {
             .begin_read_snapshot()
             .await
             .map_err(from_database_error)?;
-        let snapshot = TursoSnapshot {
-            revision: RepositoryRevision::from_bytes([0; 32]),
-            generation: 0,
-            payload_catalog: None,
-            connection: Arc::new(tokio::sync::Mutex::new(connection)),
-        };
-        let (revision, payload_catalog, generation) = snapshot
-            .read(|connection| Box::pin(async move { read_snapshot_state(connection).await }))
-            .await?;
-        tracing::debug!(revision = %revision, "state snapshot opened");
-        Ok(Arc::new(TursoSnapshot {
-            revision,
-            generation,
-            payload_catalog,
-            ..snapshot
-        }))
+        let snapshot = TursoSnapshot::open(connection).await?;
+        tracing::debug!(revision = %snapshot.state.revision, "state snapshot opened");
+        Ok(Arc::new(snapshot))
     }
 
     #[tracing::instrument(
@@ -1104,7 +1110,7 @@ impl TursoMetadataStore {
                         .await?
                         .execute(params![
                             next_revision.as_bytes().as_slice(),
-                            mutation.payload_catalog,
+                            mutation.payload_catalog.map(Catalog::into_vec),
                             generation
                         ])
                         .await?;
@@ -2865,7 +2871,10 @@ mod tests {
         assert!(after.object(&key).await.unwrap().is_some());
         assert_eq!(after.objects().collect::<Vec<_>>().await.len(), 1);
         assert_eq!(after.roots().collect::<Vec<_>>().await.len(), 1);
-        assert_eq!(after.payload_catalog(), Some(b"first catalog".as_slice()));
+        assert_eq!(
+            after.payload_catalog().map(CatalogRef::as_bytes),
+            Some(b"first catalog".as_slice())
+        );
 
         let mut stale = MetadataMutation::new();
         stale.set_payload_catalog(b"stale catalog".to_vec());
@@ -2885,9 +2894,17 @@ mod tests {
             .commit(&unchanged.revision(), replacement)
             .await
             .unwrap();
-        assert_eq!(after.payload_catalog(), Some(b"first catalog".as_slice()));
         assert_eq!(
-            reopened.snapshot().await.unwrap().payload_catalog(),
+            after.payload_catalog().map(CatalogRef::as_bytes),
+            Some(b"first catalog".as_slice())
+        );
+        assert_eq!(
+            reopened
+                .snapshot()
+                .await
+                .unwrap()
+                .payload_catalog()
+                .map(CatalogRef::as_bytes),
             Some(b"next catalog".as_slice())
         );
     }
@@ -2955,14 +2972,9 @@ mod tests {
         let revision = store.snapshot().await.unwrap().revision();
         drop(store);
         let store = TursoMetadataStore::open(&path).await.unwrap();
-        let snapshot = TursoSnapshot {
-            revision,
-            generation: 0,
-            payload_catalog: None,
-            connection: Arc::new(tokio::sync::Mutex::new(
-                store.db.begin_read_snapshot().await.unwrap(),
-            )),
-        };
+        let snapshot = TursoSnapshot::open(store.db.begin_read_snapshot().await.unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             snapshot.objects().try_collect::<Vec<_>>().await.unwrap(),
             expected.values().cloned().collect::<Vec<_>>()

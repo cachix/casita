@@ -72,7 +72,7 @@ async fn benchmark_held_catalog_gc() {
         .resolve_state_catalog(snapshot.payload_catalog().unwrap())
         .await
         .unwrap();
-    let root = decode_delta_catalog(&catalog).unwrap();
+    let root = catalog.root;
     assert!(
         matches!(root.base, CatalogBase::Sharded { .. }),
         "setup must produce a sharded base"
@@ -121,7 +121,7 @@ async fn benchmark_held_catalog_gc() {
     let catalogs: BTreeSet<_> = inventory
         .pins
         .values()
-        .filter_map(|pin| pin.catalog.as_deref())
+        .filter_map(|pin| pin.catalog.as_ref())
         .collect();
     assert_eq!(
         catalogs.len(),
@@ -133,10 +133,10 @@ async fn benchmark_held_catalog_gc() {
         let resolved = source
             .payloads()
             .benchmark_packed()
-            .resolve_state_catalog(catalog)
+            .resolve_state_catalog(catalog.as_catalog_ref())
             .await
             .unwrap();
-        match decode_delta_catalog(&resolved).unwrap().base {
+        match resolved.root.base {
             CatalogBase::Sharded { root, .. } => {
                 bases.insert(root);
             }

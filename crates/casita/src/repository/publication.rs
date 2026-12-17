@@ -2,7 +2,7 @@
 
 use super::RepositoryError;
 use crate::RepositoryRevision;
-use crate::blob::BlobStore;
+use crate::blob::{BlobStore, CatalogMaintenance, PayloadPublication, PreparedCatalog};
 use crate::metadata::{CommitResult, MetadataMutation, MetadataSnapshot, MetadataStore};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
@@ -44,7 +44,7 @@ impl PublicationBase {
             revision: snapshot.revision(),
             catalog: snapshot
                 .payload_catalog()
-                .map(|bytes| blake3::hash(bytes).into()),
+                .map(|catalog| blake3::hash(catalog.as_bytes()).into()),
         }
     }
 }
@@ -127,14 +127,14 @@ impl Publication {
     #[tracing::instrument(name = "repository.catalog.synchronize", level = "debug", skip_all)]
     pub(super) async fn synchronize(
         &self,
-        payloads: &impl BlobStore,
+        payloads: &dyn BlobStore,
         snapshot: &dyn MetadataSnapshot,
     ) -> Result<(), RepositoryError> {
-        if self.lock.is_some() {
-            payloads
-                .publication()
-                .synchronize_state_catalog(snapshot.payload_catalog())
-                .await?;
+        if self.lock.is_some()
+            && let PayloadPublication::Cataloged(store) = payloads.publication()
+            && let Some(catalog) = snapshot.committed_catalog()?
+        {
+            store.synchronize_catalog(catalog).await?;
         }
         Ok(())
     }
@@ -152,7 +152,7 @@ impl Publication {
                 let snapshot = metadata.snapshot().await?;
                 let mut resources = snapshot.retention_resources();
                 if let Some(catalog) = snapshot.payload_catalog() {
-                    resources.insert(crate::metadata::PinResource::Catalog(catalog.to_vec()));
+                    resources.insert(crate::metadata::PinResource::Catalog(catalog.into_owned()));
                 }
                 pin.protect(resources).await?;
                 let current = metadata.snapshot().await?;
@@ -339,10 +339,7 @@ impl Publication {
     /// Only submit candidates built from the pinned revision. PreparedCatalog
     /// owns an immutable result, so a later synchronization cannot change the
     /// parent we checked. Abort restores pending changes before reselecting it.
-    async fn prepare(
-        &self,
-        base: PublicationBase,
-    ) -> Result<crate::blob::PreparedCatalog, RepositoryError> {
+    async fn prepare(&self, base: PublicationBase) -> Result<PreparedCatalog, RepositoryError> {
         let mut retry = PublicationRetry::new();
         loop {
             let prepared = self.payloads.publication().prepare_state_commit().await?;
@@ -396,12 +393,12 @@ impl Publication {
                     publication.prepare(base).await?
                 } else {
                     publication.payloads.publication().flush().await?;
-                    crate::blob::PreparedCatalog::unchanged()
+                    PreparedCatalog::unchanged()
                 }
                 .with_protection(_protection.clone());
                 match prepared.catalog() {
                     Some(catalog) => {
-                        mutation.set_payload_catalog(catalog.to_vec());
+                        mutation.set_payload_catalog(catalog.into_owned());
                     }
                     None if catalog_only => return Ok(None),
                     None => {}
@@ -467,7 +464,7 @@ impl Publication {
 
     async fn complete_maintenance(
         &self,
-        mut maintenance: crate::blob::CatalogMaintenance,
+        mut maintenance: CatalogMaintenance,
     ) -> Result<(), RepositoryError> {
         // Foreground publication continues while immutable shards are built.
         // The result remains owned until it is installed or explicitly dropped.
@@ -485,9 +482,7 @@ impl Publication {
             let mut retry = PublicationRetry::new();
             loop {
                 let snapshot = self.metadata.snapshot().await?;
-                self.payloads
-                    .publication()
-                    .synchronize_state_catalog(snapshot.payload_catalog())
+                self.synchronize(self.payloads.as_ref(), snapshot.as_ref())
                     .await?;
                 let base = PublicationBase::from_snapshot(snapshot.as_ref());
                 drop(snapshot);
@@ -496,7 +491,7 @@ impl Publication {
                     return Ok(());
                 };
                 let mut mutation = MetadataMutation::new();
-                mutation.set_payload_catalog(catalog.to_vec());
+                mutation.set_payload_catalog(catalog.into_owned());
                 let committed = self.metadata.commit(&base.revision, mutation).await;
                 if committed.is_ok() {
                     prepared.commit()?;
@@ -536,17 +531,28 @@ mod tests {
     use futures::stream::BoxStream;
 
     use super::super::Repository;
-    use crate::blob::{BlobGc, BlobReader, BlobWriter};
+    use crate::blob::{
+        BlobGc, BlobReader, BlobWriter, Catalog, CatalogOutcome, CatalogPublication, CatalogRef,
+        CommittedCatalog,
+    };
     use crate::error::Error;
     use crate::metadata::{CommitResult, MetadataError, MetadataMutation};
     use crate::{
-        BlobId, ChunkId, MemoryBlobStore, MemoryMetadataStore, RepositoryRevision, RootName,
+        BlobId, ChunkId, ChunkedBlobStore, MemoryBlobStore, MemoryMetadataStore, ObjectKey,
+        ObjectRecord, RepositoryRevision, RootName, RootRecord,
     };
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CatalogSync {
+        metadata_generation: u64,
+        catalog: Catalog,
+    }
 
     #[derive(Default)]
     struct Calls {
         capabilities: AtomicUsize,
         enable: AtomicUsize,
+        synchronize: std::sync::Mutex<Vec<CatalogSync>>,
         flush: AtomicUsize,
         prepare: AtomicUsize,
         finish: AtomicUsize,
@@ -573,8 +579,8 @@ mod tests {
             self.payloads.begin_pinned_batch(pin)
         }
 
-        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-            crate::blob::PayloadPublication::Cataloged(self)
+        fn publication(&self) -> PayloadPublication<'_> {
+            PayloadPublication::Cataloged(self)
         }
         async fn has(&self, digest: &BlobId) -> Result<bool, Error> {
             self.payloads.has(digest).await
@@ -592,7 +598,7 @@ mod tests {
     }
 
     #[async_trait]
-    impl crate::blob::CatalogPublication for Storage {
+    impl CatalogPublication for Storage {
         async fn refresh_discovery(&self) -> Result<(), Error> {
             Ok(())
         }
@@ -600,25 +606,29 @@ mod tests {
             self.calls.flush.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
-        async fn synchronize_state_catalog(&self, _catalog: Option<&[u8]>) -> Result<(), Error> {
+        async fn synchronize_catalog(&self, catalog: CommittedCatalog<'_>) -> Result<(), Error> {
+            self.calls.synchronize.lock().unwrap().push(CatalogSync {
+                metadata_generation: catalog.metadata_generation,
+                catalog: catalog.catalog.into_owned(),
+            });
             Ok(())
         }
         fn enable_state_catalog(&self) {
             assert_eq!(self.calls.enable.fetch_add(1, Ordering::SeqCst), 0);
         }
-        async fn prepare_state_commit(&self) -> Result<crate::blob::PreparedCatalog, Error> {
+        async fn prepare_state_commit(&self) -> Result<PreparedCatalog, Error> {
             self.calls.prepare.fetch_add(1, Ordering::SeqCst);
             let calls = self.calls.clone();
-            Ok(crate::blob::PreparedCatalog::new(
-                Some(b"committed catalog".to_vec()),
+            Ok(PreparedCatalog::new(
+                b"committed catalog".to_vec(),
                 move |outcome| {
-                    assert_eq!(outcome, crate::blob::CatalogOutcome::Committed);
+                    assert_eq!(outcome, CatalogOutcome::Committed);
                     calls.finish.fetch_add(1, Ordering::SeqCst);
                     Ok(())
                 },
             ))
         }
-        fn take_catalog_maintenance(&self) -> Option<crate::blob::CatalogMaintenance> {
+        fn take_catalog_maintenance(&self) -> Option<CatalogMaintenance> {
             None
         }
     }
@@ -725,6 +735,91 @@ mod tests {
         }
     }
 
+    struct CatalogSnapshot {
+        catalog: Option<Vec<u8>>,
+        generations: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MetadataSnapshot for CatalogSnapshot {
+        fn revision(&self) -> RepositoryRevision {
+            RepositoryRevision::from_bytes([1; 32])
+        }
+        fn generation(&self) -> Result<u64, MetadataError> {
+            self.generations.fetch_add(1, Ordering::SeqCst);
+            Err(MetadataError::UnsupportedMetadata)
+        }
+        fn payload_catalog(&self) -> Option<CatalogRef<'_>> {
+            self.catalog.as_deref().map(CatalogRef::from_bytes)
+        }
+        async fn object(&self, _: &ObjectKey) -> Result<Option<ObjectRecord>, MetadataError> {
+            unreachable!()
+        }
+        async fn root(&self, _: &RootName) -> Result<Option<ObjectKey>, MetadataError> {
+            unreachable!()
+        }
+        fn objects(&self) -> BoxStream<'static, Result<ObjectRecord, MetadataError>> {
+            unreachable!()
+        }
+        fn roots(&self) -> BoxStream<'static, Result<RootRecord, MetadataError>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_catalog_skips_generation_and_dispatch_without_disturbing_pending_writes() {
+        let calls = Arc::new(Calls::default());
+        let storage = Storage {
+            payloads: MemoryBlobStore::new(),
+            metadata: MemoryMetadataStore::new().unwrap(),
+            catalog: true,
+            calls: calls.clone(),
+        };
+        let repository = Repository::new(storage.clone(), storage);
+        let session = repository.mutation_session().await.unwrap();
+        let staged = session.stage_blob(b"pending").await.unwrap();
+        let mut snapshot = CatalogSnapshot {
+            catalog: None,
+            generations: AtomicUsize::new(0),
+        };
+        repository
+            .publication
+            .synchronize(repository.payloads(), &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.generations.load(Ordering::SeqCst), 0);
+        assert!(calls.synchronize.lock().unwrap().is_empty());
+        assert_eq!(calls.prepare.load(Ordering::SeqCst), 0);
+
+        snapshot.catalog = Some(ChunkedBlobStore::empty_state_catalog().unwrap().into_vec());
+        assert!(matches!(
+            repository
+                .publication
+                .synchronize(repository.payloads(), &snapshot)
+                .await,
+            Err(RepositoryError::Metadata(
+                MetadataError::UnsupportedMetadata
+            ))
+        ));
+        assert_eq!(snapshot.generations.load(Ordering::SeqCst), 1);
+        assert!(calls.synchronize.lock().unwrap().is_empty());
+        session.publish_unrooted(vec![staged]).await.unwrap();
+        assert_eq!(calls.finish.load(Ordering::SeqCst), 1);
+        let committed = repository.metadata().snapshot().await.unwrap();
+        repository
+            .publication
+            .synchronize(repository.payloads(), committed.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.synchronize.lock().unwrap().as_slice(),
+            &[CatalogSync {
+                metadata_generation: committed.generation().unwrap(),
+                catalog: committed.payload_catalog().unwrap().into_owned(),
+            }]
+        );
+    }
+
     #[tokio::test]
     async fn metadata_records_existing_roots_skip_payload_publication() {
         for catalog in [false, true] {
@@ -790,7 +885,7 @@ mod tests {
                 vec![Some("descriptor".into())]
             );
             assert_eq!(
-                snapshot.payload_catalog(),
+                snapshot.payload_catalog().map(CatalogRef::as_bytes),
                 catalog.then_some(b"committed catalog".as_slice())
             );
             drop(snapshot);
@@ -856,7 +951,7 @@ mod tests {
             erased.collect().await.unwrap();
             let snapshot = repository.metadata().snapshot().await.unwrap();
             assert_eq!(
-                snapshot.payload_catalog(),
+                snapshot.payload_catalog().map(CatalogRef::as_bytes),
                 catalog.then_some(b"committed catalog".as_slice())
             );
             assert_eq!(calls.capabilities.load(Ordering::SeqCst), 1);

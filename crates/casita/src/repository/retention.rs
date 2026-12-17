@@ -1,6 +1,7 @@
 //! Snapshot admission, durable pins, and retained reader lifetimes.
 
 use super::*;
+use crate::blob::CatalogRef;
 
 impl<PS, SS> Repository<PS, SS>
 where
@@ -150,7 +151,7 @@ pub(super) async fn pin_metadata_snapshot_kind(
         let candidate = state.snapshot().await?;
         let revision = candidate.revision();
         let generation = candidate.generation()?;
-        let catalog = candidate.payload_catalog().map(ToOwned::to_owned);
+        let catalog = candidate.payload_catalog().map(CatalogRef::into_owned);
         let resources = candidate.retention_resources();
         drop(candidate);
         let candidate_pin = crate::metadata::DataPin {
@@ -392,7 +393,7 @@ where
                     .snapshot
                     .as_ref()
                     .payload_catalog()
-                    .map(ToOwned::to_owned),
+                    .map(CatalogRef::into_owned),
                 resources: self.snapshot.as_ref().retention_resources(),
             },
         )

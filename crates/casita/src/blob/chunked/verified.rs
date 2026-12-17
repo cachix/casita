@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::{ChunkedBlobStore, put_object};
 use crate::blob::chunked_reader::{ChunkSource, ChunkedReader};
+use crate::blob::pack::SidecarView;
 use crate::blob::{BlobIntegrityError, BlobStore, ChunkMeta};
 use crate::digest::BlobId;
 use crate::error::Error;
@@ -58,17 +59,20 @@ impl ChunkedBlobStore {
     pub(super) async fn packed_outboard_root(
         &self,
         digest: &BlobId,
-        catalog: Option<&[u8]>,
+        view: SidecarView<'_>,
     ) -> io::Result<Option<Bytes>> {
         match &self.packed_chunks {
-            Some(packed) => packed.sidecar(*digest, catalog).await,
+            Some(packed) => packed.sidecar(*digest, view).await,
             None => Ok(None),
         }
     }
 
     /// Fetch the stored Bao outboard. Corrupt selected packs never fall back to loose data.
     pub async fn get_outboard(&self, digest: &BlobId) -> Result<Option<Bytes>, Error> {
-        let bytes = match self.packed_outboard_root(digest, None).await? {
+        let bytes = match self
+            .packed_outboard_root(digest, SidecarView::Current)
+            .await?
+        {
             Some(bytes) => bytes,
             None => match self.object_store.get(&self.outboard_path(digest)).await {
                 Ok(res) => res.bytes().await.map_err(io::Error::other)?,

@@ -33,7 +33,12 @@ struct CatalogLookup {
 /// cannot form a reference cycle through its own caches.
 #[derive(Default)]
 pub(super) struct CatalogLookupCache {
-    current: Mutex<Option<(Vec<u8>, Arc<CatalogLookup>)>>,
+    current: Mutex<Option<CachedCatalog>>,
+}
+
+struct CachedCatalog {
+    catalog: Catalog,
+    lookup: Arc<CatalogLookup>,
 }
 
 impl CatalogLookup {
@@ -88,18 +93,18 @@ pub(crate) struct CatalogSnapshot {
 impl CatalogSnapshot {
     pub(super) async fn open(
         storage: PackReader,
-        catalog: &[u8],
+        catalog: CatalogRef<'_>,
         pin: crate::metadata::DataPinLease,
         cache: &CatalogLookupCache,
     ) -> io::Result<Self> {
         // Serialize cold admission, including concurrent readers of one catalog.
         // Compare the complete protected catalog, not just its generation.
         let mut cached = cache.current.lock().await;
-        if let Some((selected, lookup)) = cached.as_ref()
-            && selected == catalog
+        if let Some(selected) = cached.as_ref()
+            && selected.catalog.as_catalog_ref() == catalog
         {
             return Ok(Self {
-                lookup: lookup.clone(),
+                lookup: selected.lookup.clone(),
                 storage,
                 pin,
             });
@@ -107,15 +112,8 @@ impl CatalogSnapshot {
         let mut reader = storage.clone();
         reader.read_counters = Arc::default();
         reader.catalog_run_indexes = Arc::default();
-        let loaded = reader
-            .decode_v1_index_catalog(
-                catalog,
-                UpdateVersion {
-                    e_tag: None,
-                    version: None,
-                },
-            )
-            .await?;
+        let catalog = catalog.into_owned();
+        let loaded = reader.decode_state_index_catalog(&catalog).await?;
         let index = loaded.index.ok_or_else(|| {
             io::Error::other("state-committed pack catalog could not be reconstructed")
         })?;
@@ -125,7 +123,10 @@ impl CatalogSnapshot {
             lazy: loaded.lazy,
             materialized: tokio::sync::OnceCell::new(),
         });
-        *cached = Some((catalog.to_vec(), lookup.clone()));
+        *cached = Some(CachedCatalog {
+            catalog,
+            lookup: lookup.clone(),
+        });
         Ok(Self {
             lookup,
             storage,
@@ -563,50 +564,75 @@ impl PackReader {
         Ok(bytes)
     }
 
-    pub(super) async fn decode_v1_index_catalog(
-        &self,
-        catalog: &[u8],
-        version: UpdateVersion,
-    ) -> io::Result<LoadedIndexCatalog> {
-        let external = external::ExternalCatalog::decode(catalog)?;
-        let resolved = if external.is_some() {
-            Some(self.resolve_state_catalog(catalog).await?)
-        } else {
-            None
-        };
-        let catalog = resolved.as_deref().unwrap_or(catalog);
+    fn decode_inline_root(&self, catalog: &Bytes) -> io::Result<DeltaCatalog> {
         self.read_counters
             .index_bytes
             .fetch_add(catalog.len() as u64, Ordering::Relaxed);
         let started = Instant::now();
-        let root = match decode_delta_catalog(catalog) {
-            Ok(root) => root,
-            Err(_) => {
-                return Ok(LoadedIndexCatalog {
-                    index: None,
-                    witness: IndexCatalogWitness {
-                        version: Some(version),
-                        pointer_digest: Some(blake3::hash(catalog).into()),
-                        ..IndexCatalogWitness::default()
-                    },
-                    lazy: LazyCatalogOverlay::default(),
-                });
-            }
-        };
+        let root = delta::decode_shared_delta_catalog(catalog);
         self.read_counters.index_hash_nanos.fetch_add(
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
-        let mut witness = IndexCatalogWitness {
-            external,
+        root
+    }
+
+    /// A standalone pointer can be repaired from inventory. Keep the digest
+    /// and version even on decode failure for conditional replacement.
+    pub(super) async fn decode_standalone_catalog(
+        &self,
+        catalog: &Bytes,
+        version: UpdateVersion,
+        digest: Digest,
+    ) -> io::Result<LoadedIndexCatalog> {
+        let witness = IndexCatalogWitness {
             version: Some(version),
-            pointer_digest: Some(blake3::hash(catalog).into()),
-            generation: root.generation,
-            root: Some(root.clone()),
-            runs: BTreeMap::new(),
-            prepared_rebase: None,
-            prepared_map: None,
+            pointer_digest: Some(digest),
+            ..IndexCatalogWitness::default()
         };
+        match self.decode_inline_root(catalog) {
+            Ok(root) => self.load_catalog_root(root, witness).await,
+            Err(_) => Ok(LoadedIndexCatalog {
+                index: None,
+                witness,
+                lazy: LazyCatalogOverlay::default(),
+            }),
+        }
+    }
+
+    /// Read-only views need no publication parent. External references already
+    /// supply the authenticated root digest. For inline roots the installer
+    /// supplies it before making the witness available to the next writer.
+    pub(super) async fn decode_state_index_catalog(
+        &self,
+        catalog: &Catalog,
+    ) -> io::Result<LoadedIndexCatalog> {
+        let catalog = catalog.shared_bytes();
+        let resolved = match external::ExternalCatalog::decode(catalog)? {
+            Some(reference) => {
+                self.resolve_external(reference, delta::decode_shared_delta_catalog)
+                    .await?
+            }
+            None => external::ResolvedCatalog {
+                root: self.decode_inline_root(catalog)?,
+                external: None,
+            },
+        };
+        let witness = IndexCatalogWitness {
+            external: resolved.external,
+            pointer_digest: resolved.external.map(|reference| reference.digest),
+            ..IndexCatalogWitness::default()
+        };
+        self.load_catalog_root(resolved.root, witness).await
+    }
+
+    async fn load_catalog_root(
+        &self,
+        root: DeltaCatalog,
+        mut witness: IndexCatalogWitness,
+    ) -> io::Result<LoadedIndexCatalog> {
+        witness.generation = root.generation;
+        let root = witness.root.insert(root);
         let (mut index, mut lazy) = match &root.base {
             CatalogBase::Inline(checkpoint) => {
                 let started = Instant::now();

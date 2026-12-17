@@ -14,6 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::digest::{BlobId, ChunkId};
 use crate::error::Error;
 
+mod catalog;
+pub use catalog::{Catalog, CatalogRef, CommittedCatalog};
 mod chunk_index;
 mod chunked;
 mod chunked_reader;
@@ -30,7 +32,9 @@ mod pack_options;
 pub use pack_options::PackOptions;
 mod pinned_store;
 mod publication;
-pub use publication::{CatalogOutcome, PreparedCatalog};
+pub use publication::{
+    CatalogMaintenance, CatalogOutcome, CatalogPublication, PayloadPublication, PreparedCatalog,
+};
 mod repairing;
 
 // the bucket layout and the object-store idioms every bucket-backed store
@@ -283,7 +287,7 @@ pub trait BlobStore: Send + Sync {
         &self,
         _digest: &BlobId,
         _pin: crate::metadata::DataPinLease,
-        _catalog: Option<&[u8]>,
+        _catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         Err(Error::Msg(
             "payload backend does not implement object-scoped reads".into(),
@@ -298,7 +302,7 @@ pub trait BlobStore: Send + Sync {
         _digest: &BlobId,
         _size: u64,
         _pin: crate::metadata::DataPinLease,
-        _catalog: Option<&[u8]>,
+        _catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
         Err(Error::Msg(
             "payload backend does not implement scoped Bao reads".into(),
@@ -420,145 +424,6 @@ pub trait BlobStore: Send + Sync {
     /// exposing destination mutation or collection operations.
     fn as_chunk_source(&self) -> Option<&dyn BlobChunkSource> {
         self.as_blob_sync().map(|sync| sync as &dyn BlobChunkSource)
-    }
-}
-
-/// The durability contract a [`BlobStore`] offers repository publication.
-#[derive(Clone, Copy)]
-pub enum PayloadPublication<'a> {
-    /// Every closed writer is durable and no physical catalog needs to be
-    /// coordinated with logical state.
-    Immediate,
-    /// Writes are staged and must be sealed, and optionally catalogued,
-    /// before logical state may reference them.
-    Cataloged(&'a dyn CatalogPublication),
-}
-
-/// Sealing and catalog coordination for stores that stage writes.
-///
-/// No method has a default, so an adapter cannot silently lose one of them.
-#[async_trait]
-pub trait CatalogPublication: Send + Sync {
-    /// Refresh mutable discovery metadata once before a repository mutation
-    /// begins.
-    #[doc(hidden)]
-    async fn refresh_discovery(&self) -> Result<(), Error>;
-
-    /// Make every payload staged by this process durable in the backing
-    /// store, sealing any partial pack.
-    async fn flush(&self) -> Result<(), Error>;
-
-    /// Synchronize physical discovery metadata to one exact state snapshot.
-    #[doc(hidden)]
-    async fn synchronize_state_catalog(&self, catalog: Option<&[u8]>) -> Result<(), Error>;
-
-    /// Select state-coordinated catalog publication for this store handle.
-    /// Repository construction calls this before admitting payload writes;
-    /// later reads and publications preserve that choice.
-    #[doc(hidden)]
-    fn enable_state_catalog(&self);
-
-    /// Make payload bytes durable and return an owned catalog candidate.
-    /// Keep the candidate until metadata acknowledges or rejects its commit;
-    /// dropping it restores unpublished changes. Deferred work is retrieved
-    /// through [`CatalogPublication::take_catalog_maintenance`] after completion.
-    #[doc(hidden)]
-    async fn prepare_state_commit(&self) -> Result<PreparedCatalog, Error>;
-
-    /// Take deferred catalog work while publication still owns collection
-    /// protection. The repository retains both the work and protection through
-    /// a subsequent catalog commit, or discards the result before releasing it.
-    #[doc(hidden)]
-    fn take_catalog_maintenance(&self) -> Option<CatalogMaintenance>;
-}
-
-impl PayloadPublication<'_> {
-    /// Whether writes must be sealed before publication.
-    pub fn is_cataloged(self) -> bool {
-        matches!(self, Self::Cataloged(_))
-    }
-
-    #[doc(hidden)]
-    pub async fn refresh_discovery(self) -> Result<(), Error> {
-        match self {
-            Self::Immediate => Ok(()),
-            Self::Cataloged(catalog) => catalog.refresh_discovery().await,
-        }
-    }
-
-    /// Make every payload staged by this process durable.
-    pub async fn flush(self) -> Result<(), Error> {
-        match self {
-            Self::Immediate => Ok(()),
-            Self::Cataloged(catalog) => catalog.flush().await,
-        }
-    }
-
-    #[doc(hidden)]
-    pub async fn synchronize_state_catalog(self, catalog: Option<&[u8]>) -> Result<(), Error> {
-        match self {
-            Self::Immediate => Ok(()),
-            Self::Cataloged(store) => store.synchronize_state_catalog(catalog).await,
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn enable_state_catalog(self) {
-        if let Self::Cataloged(catalog) = self {
-            catalog.enable_state_catalog();
-        }
-    }
-
-    #[doc(hidden)]
-    pub async fn prepare_state_commit(self) -> Result<PreparedCatalog, Error> {
-        match self {
-            Self::Immediate => Ok(PreparedCatalog::unchanged()),
-            Self::Cataloged(catalog) => catalog.prepare_state_commit().await,
-        }
-    }
-
-    #[doc(hidden)]
-    pub fn take_catalog_maintenance(self) -> Option<CatalogMaintenance> {
-        match self {
-            Self::Immediate => None,
-            Self::Cataloged(catalog) => catalog.take_catalog_maintenance(),
-        }
-    }
-}
-
-/// Deferred catalog construction and the lifetime of its unpublished result.
-/// Dropping this value discards any result that has not been published. Backends
-/// must scope cleanup to this job, leaving newer maintenance jobs untouched.
-#[doc(hidden)]
-pub struct CatalogMaintenance {
-    work: Option<futures::future::BoxFuture<'static, Result<(), Error>>>,
-    discard: Option<Box<dyn FnOnce() + Send>>,
-}
-
-impl CatalogMaintenance {
-    /// Construct work whose unpublished output remains owned until this value
-    /// is dropped, including after the construction future has completed.
-    pub fn new(
-        work: impl std::future::Future<Output = Result<(), Error>> + Send + 'static,
-        discard: impl FnOnce() + Send + 'static,
-    ) -> Self {
-        Self {
-            work: Some(Box::pin(work)),
-            discard: Some(Box::new(discard)),
-        }
-    }
-
-    pub(crate) async fn run(&mut self) -> Result<(), Error> {
-        self.work.take().expect("maintenance runs once").await
-    }
-}
-
-impl Drop for CatalogMaintenance {
-    fn drop(&mut self) {
-        drop(self.work.take());
-        if let Some(discard) = self.discard.take() {
-            discard();
-        }
     }
 }
 

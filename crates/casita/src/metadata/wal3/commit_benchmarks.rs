@@ -31,7 +31,7 @@ fn deltas(count: usize, catalog_bytes: usize) -> Vec<StateDelta> {
                 }],
                 validated: vec![objects[0].key().clone()],
                 objects,
-                payload_catalog: Some(vec![0x5a; catalog_bytes]),
+                payload_catalog: Some(vec![0x5a; catalog_bytes].into()),
             }
         })
         .collect()
@@ -90,7 +90,7 @@ fn legacy_encode_delta(delta: &StateDelta) -> Vec<u8> {
         Some(catalog) => {
             out.push(1);
             out.extend_from_slice(&(catalog.len() as u64).to_le_bytes());
-            out.extend_from_slice(catalog);
+            out.extend_from_slice(catalog.as_bytes());
         }
         None => out.push(0),
     }

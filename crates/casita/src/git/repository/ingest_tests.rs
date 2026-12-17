@@ -1,4 +1,7 @@
 use super::*;
+use crate::blob::{
+    CatalogMaintenance, CatalogPublication, CommittedCatalog, PayloadPublication, PreparedCatalog,
+};
 use async_trait::async_trait;
 use futures::FutureExt;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -132,7 +135,7 @@ struct MeasuredStore {
 }
 
 #[async_trait]
-impl crate::blob::CatalogPublication for MeasuredStore {
+impl CatalogPublication for MeasuredStore {
     async fn refresh_discovery(&self) -> Result<(), crate::error::Error> {
         self.inner.publication().refresh_discovery().await
     }
@@ -144,24 +147,19 @@ impl crate::blob::CatalogPublication for MeasuredStore {
         );
         self.inner.publication().flush().await
     }
-    async fn synchronize_state_catalog(
+    async fn synchronize_catalog(
         &self,
-        catalog: Option<&[u8]>,
+        catalog: CommittedCatalog<'_>,
     ) -> Result<(), crate::error::Error> {
-        self.inner
-            .publication()
-            .synchronize_state_catalog(catalog)
-            .await
+        self.inner.publication().synchronize_catalog(catalog).await
     }
     fn enable_state_catalog(&self) {
         self.inner.publication().enable_state_catalog();
     }
-    async fn prepare_state_commit(
-        &self,
-    ) -> Result<crate::blob::PreparedCatalog, crate::error::Error> {
+    async fn prepare_state_commit(&self) -> Result<PreparedCatalog, crate::error::Error> {
         self.inner.publication().prepare_state_commit().await
     }
-    fn take_catalog_maintenance(&self) -> Option<crate::blob::CatalogMaintenance> {
+    fn take_catalog_maintenance(&self) -> Option<CatalogMaintenance> {
         self.inner.publication().take_catalog_maintenance()
     }
 }
@@ -177,8 +175,8 @@ impl BlobStore for MeasuredStore {
     ) -> Result<crate::blob::BlobBatchGuard, crate::error::Error> {
         self.inner.begin_pinned_batch(pin)
     }
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        crate::blob::PayloadPublication::Cataloged(self)
+    fn publication(&self) -> PayloadPublication<'_> {
+        PayloadPublication::Cataloged(self)
     }
     async fn has(&self, id: &crate::BlobId) -> Result<bool, crate::error::Error> {
         self.inner.has(id).await

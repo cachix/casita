@@ -2,7 +2,8 @@
 
 use super::ChunkedBlobStore;
 use crate::blob::chunked_reader::ChunkSource;
-use crate::blob::{BlobReader, BlobStore};
+use crate::blob::pack::SidecarView;
+use crate::blob::{BlobReader, BlobStore, CatalogRef};
 use crate::error::Error;
 use crate::{
     BlobId, ChunkId, Digest,
@@ -23,11 +24,11 @@ pub(super) struct OutboardSource {
 }
 
 impl OutboardSource {
-    pub async fn new(
+    pub(super) async fn new(
         store: &ChunkedBlobStore,
         digest: &BlobId,
         size: u64,
-        catalog: Option<&[u8]>,
+        view: SidecarView<'_>,
     ) -> io::Result<Self> {
         let path = store.outboard_path(digest);
         // A single Bao group needs no outboard reads. Explicit preparation
@@ -41,7 +42,7 @@ impl OutboardSource {
                 paged: None,
             });
         }
-        let inline = store.packed_outboard_root(digest, catalog).await?;
+        let inline = store.packed_outboard_root(digest, view).await?;
         let root = match &inline {
             Some(bytes) => super::pages::Root::decode(bytes)?,
             None => super::pages::loose_descriptor(store, &path, super::pages::OUTBOARD).await?,
@@ -209,13 +210,14 @@ impl ChunkedBlobStore {
         digest: &BlobId,
         size: u64,
         pin: crate::metadata::DataPinLease,
-        catalog: Option<&[u8]>,
+        catalog: Option<CatalogRef<'_>>,
     ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
         let Some(reader) = self.open_read_scoped(digest, pin.clone(), catalog).await? else {
             return Ok(None);
         };
         let tree = BaoTree::new(size, crate::verified::BLOCK_SIZE);
-        let source = OutboardSource::new(self, digest, tree.outboard_size(), catalog).await?;
+        let sidecar_view = catalog.map_or(SidecarView::Current, SidecarView::Snapshot);
+        let source = OutboardSource::new(self, digest, tree.outboard_size(), sidecar_view).await?;
         let mut resources = std::collections::BTreeSet::new();
         if tree.outboard_size() > 0 {
             resources.insert(crate::metadata::PinResource::StorageObject(
@@ -303,7 +305,8 @@ impl ChunkedBlobStore {
         let outboard = PreOrderOutboard {
             root: bao_tree::blake3::Hash::from(*digest.digest().as_bytes()),
             tree,
-            data: OutboardSource::new(self, digest, tree.outboard_size(), None).await?,
+            data: OutboardSource::new(self, digest, tree.outboard_size(), SidecarView::Current)
+                .await?,
         };
         let data = ProofData {
             paged,

@@ -217,6 +217,18 @@ writer is durable. `PayloadPublication::Cataloged` points at a
 the physical catalog with logical commits. An adapter forwards the capability
 of the store that receives its writes; there is no default to inherit.
 
+A coordinating backend returns a `CatalogRef` from
+`MetadataSnapshot::payload_catalog`. Use `Catalog::as_catalog_ref()` when the
+snapshot owns a `Catalog` so `ChunkedBlobStore::packed_with_catalog` and scoped
+reads can share its storage. Use `CatalogRef::from_bytes` for a borrowed slice.
+`DataPin::catalog` and `PinResource::Catalog` retain an owned `Catalog`, which
+can be created from a `Vec<u8>` or `Bytes` without copying its contents.
+
+Forward `CatalogPublication::synchronize_catalog` with the complete
+`CommittedCatalog` from the same metadata revision. A snapshot without a
+catalog skips synchronization. An encoded empty catalog is present and
+requires a generation, just like any other catalog.
+
 `BlobGc: BlobStore` adds enumeration and deletion of payloads and chunks. It is
 required for physical collection and `fsck` because those operations compare
 logical reachability with physical coverage. Logical-only collection requires
