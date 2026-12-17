@@ -607,6 +607,71 @@ fn stored_blob_status_message(status: &StoredBlobStatus) -> String {
     }
 }
 
+struct FsckGraph {
+    reachable: SpillSet<ObjectKey>,
+    reported_missing: SpillSet<ObjectKey>,
+}
+
+/// Discover in breadth-first order, independent of the physical order used for
+/// payload verification. Consuming the queue releases its spill file and budget
+/// before the physical inventory starts.
+async fn discover_fsck_graph(
+    mut queue: TraversalQueue,
+    source: RecordSource<'_>,
+    area: &SpillArea,
+    max_objects: usize,
+    issues: &mut Vec<FsckIssue>,
+) -> Result<FsckGraph, RepositoryError> {
+    let mut reachable = SpillSet::new(area.clone(), "fsck-reachable");
+    let mut reported_missing = SpillSet::new(area.clone(), "fsck-missing");
+    let mut frontier = Frontier::default();
+    loop {
+        // Batched insertion may admit every key in the frontier. Keep its
+        // worst-case overrun to the single key that proves the limit.
+        let frontier_limit = TRAVERSAL_PAGE.min(
+            max_objects
+                .saturating_sub(reachable.len())
+                .saturating_add(1),
+        );
+        let Some(keys) = frontier.load(&mut queue, frontier_limit).await? else {
+            break;
+        };
+        let records = source.batch(keys).await?;
+        let inserted = reachable.insert_batch(keys).await?;
+        for (((from, key), record), inserted) in frontier.drain().zip(records).zip(inserted) {
+            if !inserted {
+                continue;
+            }
+            if reachable.len() > max_objects {
+                return Err(RepositoryError::LimitExceeded(format!(
+                    "fsck root traversal exceeded {max_objects} objects"
+                )));
+            }
+            let Some(record) = record else {
+                reported_missing.insert(key.clone()).await?;
+                issues.push(FsckIssue {
+                    disposition: FsckDisposition::Corrupt,
+                    kind: FsckIssueKind::MissingRecord,
+                    object: Some(key.clone()),
+                    message: match from {
+                        Some(from) => {
+                            format!("reachable object {from} links to missing {key}")
+                        }
+                        None => format!("named root targets missing object {key}"),
+                    },
+                });
+                continue;
+            };
+            queue.push_links(Some(&key), record.links()).await?;
+        }
+    }
+
+    Ok(FsckGraph {
+        reachable,
+        reported_missing,
+    })
+}
+
 impl<PS, SS> Repository<PS, SS>
 where
     PS: BlobGc + 'static,
@@ -628,8 +693,6 @@ where
         // records here would make fsck's memory depend on the number of names
         // rather than its traversal limits.
         let area = self.spill_area();
-        let mut reachable = SpillSet::new(area.clone(), "fsck-reachable");
-        let mut reported_missing = SpillSet::new(area.clone(), "fsck-missing");
         let mut queue = TraversalQueue::new(area.clone());
         let mut roots_checked = 0usize;
         let mut root_stream = snapshot.roots();
@@ -686,68 +749,21 @@ where
             keys
         });
 
-        // Graph discovery itself does not open payloads, so it stays in
-        // canonical breadth-first order. Payload verification below uses a
-        // bounded physical-order window to avoid cycling the pack cache.
-        loop {
-            // Batched insertion may admit every key in the frontier. Keep its
-            // worst-case overrun to the single key that proves the limit.
-            let frontier_limit = CLOSURE_FRONTIER.min(
-                self.limits
-                    .max_traversal_objects
-                    .saturating_sub(reachable.len())
-                    .saturating_add(1),
-            );
-            let mut frontier = Vec::with_capacity(frontier_limit);
-            while frontier.len() < frontier_limit {
-                let Some(step) = queue.pop().await? else {
-                    break;
-                };
-                frontier.push(step);
-            }
-            if frontier.is_empty() {
-                break;
-            }
-            let keys = frontier
-                .iter()
-                .map(|(_, key)| key.clone())
-                .collect::<Vec<_>>();
-            let records = match &cached_records {
-                Some(cached) => keys.iter().map(|key| cached.get(key).cloned()).collect(),
-                None => snapshot.object_batch(&keys).await?,
-            };
-            let inserted = reachable.insert_batch(&keys).await?;
-            for (((from, key), record), inserted) in frontier.into_iter().zip(records).zip(inserted)
-            {
-                if !inserted {
-                    continue;
-                }
-                if reachable.len() > self.limits.max_traversal_objects {
-                    return Err(RepositoryError::LimitExceeded(format!(
-                        "fsck root traversal exceeded {} objects",
-                        self.limits.max_traversal_objects
-                    )));
-                }
-                let Some(record) = record else {
-                    reported_missing.insert(key.clone()).await?;
-                    issues.push(FsckIssue {
-                        disposition: FsckDisposition::Corrupt,
-                        kind: FsckIssueKind::MissingRecord,
-                        object: Some(key.clone()),
-                        message: match from {
-                            Some(from) => {
-                                format!("reachable object {from} links to missing {key}")
-                            }
-                            None => format!("named root targets missing object {key}"),
-                        },
-                    });
-                    continue;
-                };
-                for target in record.links() {
-                    queue.push((Some(key.clone()), target.clone())).await?;
-                }
-            }
-        }
+        let source = match &cached_records {
+            Some(records) => RecordSource::Cached(records),
+            None => RecordSource::Snapshot(snapshot.as_ref()),
+        };
+        let FsckGraph {
+            reachable,
+            mut reported_missing,
+        } = discover_fsck_graph(
+            queue,
+            source,
+            &area,
+            self.limits.max_traversal_objects,
+            &mut issues,
+        )
+        .await?;
 
         // Capture physical manifests before validating payloads. The same
         // inventory selects both the bytes fsck reads and the chunks it marks,
@@ -862,33 +878,21 @@ where
                     record_payloads.insert_batch(&pending_payloads).await?;
                     pending_payloads.clear();
                 }
-                let mut missing_links = Vec::new();
-                // The rooted traversal above already proved every direct
-                // target exists. Only collectible records outside that graph
-                // need a separate link-existence check.
+                // Rooted links were checked during discovery. For unrooted
+                // objects report every miss before verifying the payload.
+                let mut has_missing_links = false;
                 if !rooted {
-                    let targets = record.links();
-                    let linked = match &cached_records {
-                        Some(cached) => targets
-                            .iter()
-                            .map(|target| cached.get(target).cloned())
-                            .collect(),
-                        None => snapshot.object_batch(targets).await?,
-                    };
-                    for (target, found) in targets.iter().zip(linked) {
-                        if found.is_none() {
-                            missing_links.push(target.clone());
+                    let mut missing = std::pin::pin!(source.missing_links(record.links()));
+                    while let Some(target) = missing.try_next().await? {
+                        has_missing_links = true;
+                        if reported_missing.insert(target.clone()).await? {
+                            issues.push(FsckIssue {
+                                disposition,
+                                kind: FsckIssueKind::MissingRecord,
+                                object: Some(target.clone()),
+                                message: format!("object {key} links to missing {target}"),
+                            });
                         }
-                    }
-                }
-                for missing in &missing_links {
-                    if reported_missing.insert(missing.clone()).await? {
-                        issues.push(FsckIssue {
-                            disposition,
-                            kind: FsckIssueKind::MissingRecord,
-                            object: Some(missing.clone()),
-                            message: format!("object {key} links to missing {missing}"),
-                        });
                     }
                 }
 
@@ -918,14 +922,11 @@ where
                     continue;
                 };
                 let mut payload = BlobPayloadReader::new(payload.as_mut(), record.payload_size());
-                let verification = if missing_links.is_empty() {
-                    let allowed: BTreeSet<_> = record.links().iter().cloned().collect();
+                let verification = if !has_missing_links {
                     let view = RepositoryDirectLinkView {
                         payloads: &self.payloads,
-                        snapshot: snapshot.as_ref(),
-                        overlay: &BTreeMap::new(),
-                        cached: cached_records.as_ref(),
-                        allowed: &allowed,
+                        records: source,
+                        allowed: record.links(),
                     };
                     format
                         .verify_links(

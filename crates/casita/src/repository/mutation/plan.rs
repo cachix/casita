@@ -222,7 +222,9 @@ impl<'hold> PublicationPlan<'hold> {
         // only the targets themselves gain witnesses: recording every object
         // a walk visits would accumulate the transitive inventory.
         let requested: Vec<_> = closures.requested.iter().cloned().collect();
-        let records = overlay_records(snapshot, overlay, &requested).await?;
+        let records = RecordSource::Overlay(snapshot, overlay)
+            .batch(&requested)
+            .await?;
         for (target, record) in requested.into_iter().zip(records) {
             let Some(record) = record else {
                 return Err(RepositoryError::RootNotPublishable {

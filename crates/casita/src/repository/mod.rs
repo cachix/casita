@@ -47,12 +47,13 @@ mod profile;
 mod read;
 mod retention;
 pub(crate) mod root_policy;
+mod traversal;
 
 pub(crate) use closure::ClosureAudit;
 pub use closure::ClosureStatus;
 use closure::{
-    BlobPayloadReader, CLOSURE_FRONTIER, ClosureVerifier, RepositoryDirectLinkView,
-    overlay_records, verify_closure_against, verify_closure_with,
+    BlobPayloadReader, ClosureVerifier, RepositoryDirectLinkView, verify_closure_against,
+    verify_closure_with,
 };
 use collection::METADATA_RECLAIM_INTERVAL;
 pub use collection::{
@@ -79,6 +80,7 @@ pub(crate) use read::ObjectReadProfile;
 use retention::{DataProtection, HeldReader, pin_metadata_snapshot_kind};
 pub use retention::{OwnedRetentionHold, RetentionHold};
 pub use root_policy::RootRetention;
+use traversal::{Frontier, RecordSource, TRAVERSAL_PAGE};
 
 mod collection_timing;
 #[cfg(test)]

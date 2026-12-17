@@ -1088,7 +1088,7 @@ where
         loop {
             let keys = logical
                 .live_objects
-                .page(after.clone(), CLOSURE_FRONTIER)
+                .page(after.clone(), TRAVERSAL_PAGE)
                 .await?;
             let Some(last) = keys.last().cloned() else {
                 break;
@@ -1128,7 +1128,7 @@ where
 
         let mut after = None;
         loop {
-            let payloads = live_payloads.page(after, CLOSURE_FRONTIER).await?;
+            let payloads = live_payloads.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = payloads.last().copied() else {
                 break;
             };
@@ -1176,7 +1176,7 @@ where
         let pinned_payloads = pinned_payloads.freeze().await?;
         let mut after = None;
         loop {
-            let page = pinned_payloads.page(after, CLOSURE_FRONTIER).await?;
+            let page = pinned_payloads.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = page.last().copied() else {
                 break;
             };
@@ -1197,7 +1197,7 @@ where
         let mut stale_blobs = SpillSet::new(area.clone(), "stale-blobs");
         let mut after = None;
         loop {
-            let blobs = physical_blobs.page(after, CLOSURE_FRONTIER).await?;
+            let blobs = physical_blobs.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = blobs.last().copied() else {
                 break;
             };
@@ -1332,24 +1332,10 @@ pub(super) async fn mark_named_roots(
         queue.push((None, root.target().clone())).await?;
     }
     drop(roots);
-    loop {
-        // Resolved a frontier at a time for the same reason the closure walk
-        // is: the mark pass reads every live record, and a per-record state
-        // call costs far more than the record.
-        let mut frontier = Vec::new();
-        while frontier.len() < CLOSURE_FRONTIER {
-            let Some(step) = queue.pop().await? else {
-                break;
-            };
-            frontier.push(step);
-        }
-        if frontier.is_empty() {
-            break;
-        }
-        let keys: Vec<_> = frontier.iter().map(|(_, key)| key.clone()).collect();
-        let found = snapshot.object_batch(&keys).await?;
-
-        for ((from, key), record) in frontier.into_iter().zip(found) {
+    let mut frontier = Frontier::default();
+    while let Some(keys) = frontier.load(&mut queue, TRAVERSAL_PAGE).await? {
+        let found = RecordSource::Snapshot(snapshot).batch(keys).await?;
+        for ((from, key), record) in frontier.drain().zip(found) {
             if !marked.insert(key.clone()).await? {
                 continue;
             }
@@ -1364,9 +1350,7 @@ pub(super) async fn mark_named_roots(
                     None => format!("named root targets missing object {key}"),
                 })
             })?;
-            for target in record.links() {
-                queue.push((Some(key.clone()), target.clone())).await?;
-            }
+            queue.push_links(Some(&key), record.links()).await?;
         }
     }
     Ok(marked)
@@ -1400,9 +1384,7 @@ pub(super) async fn mark_pin_scopes(
             if marked.insert(record.key().clone()).await? {
                 // An old incomplete object can gain a committed dependency
                 // later. Retain that dependency to keep the current graph valid.
-                for target in record.links() {
-                    queue.push((None, target.clone())).await?;
-                }
+                queue.push_links(None, record.links()).await?;
             }
             if marked.len() > max_objects {
                 return Err(RepositoryError::LimitExceeded(format!(
@@ -1424,19 +1406,10 @@ pub(super) async fn mark_pin_scopes(
             }
         }
     }
-    loop {
-        let mut keys = Vec::new();
-        while keys.len() < CLOSURE_FRONTIER {
-            let Some((_, key)) = queue.pop().await? else {
-                break;
-            };
-            keys.push(key);
-        }
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let records = snapshot.object_batch(&keys).await?;
-        for (key, record) in keys.into_iter().zip(records) {
+    let mut frontier = Frontier::default();
+    while let Some(keys) = frontier.load(&mut queue, TRAVERSAL_PAGE).await? {
+        let records = RecordSource::Snapshot(snapshot).batch(keys).await?;
+        for ((_, key), record) in frontier.drain().zip(records) {
             let Some(record) = record else { continue };
             if !marked.insert(key).await? {
                 continue;
@@ -1446,9 +1419,8 @@ pub(super) async fn mark_pin_scopes(
                     "collection mark exceeded {max_objects} objects"
                 )));
             }
-            for target in record.links() {
-                queue.push((None, target.clone())).await?;
-            }
+            queue.push_links(None, record.links()).await?;
         }
     }
+    Ok(())
 }
