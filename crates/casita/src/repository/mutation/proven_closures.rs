@@ -126,7 +126,8 @@ where
         roots: &[ObjectKey],
         pending: &FrozenSpillSet<Discovered>,
     ) -> Result<(), RepositoryError> {
-        let (snapshot, _snapshot_pin) = self.pinned_snapshot().await?;
+        let admitted = self.pinned_snapshot().await?;
+        let snapshot = admitted.view();
         let overlay = BTreeMap::new();
         let mut proven = SpillSet::new(self.repository.spill_area(), "git-closure-proofs");
         // Root walks prove nearly every owed object, so the pass over them
@@ -152,7 +153,7 @@ where
             };
             let status = verify_closure_with(
                 self.repository.closure_verifier().with_proofs(&mut proven),
-                snapshot.as_ref(),
+                snapshot,
                 &overlay,
                 &target,
                 None,

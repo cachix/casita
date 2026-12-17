@@ -169,13 +169,14 @@ where
         let process_readers = true;
         #[cfg(test)]
         let process_readers = !profile.durable_readers;
-        let (snapshot, snapshot_pin) = pin_metadata_snapshot_kind(
+        let admitted = pin_metadata_snapshot_kind(
             self.state.as_ref(),
             true,
             process_readers,
             Some(&BTreeSet::from([key.clone()])),
         )
         .await?;
+        let snapshot = admitted.view();
         #[cfg(test)]
         if let Some((entered, resume)) = profile.pause_after_pin.take() {
             let _ = entered.send(());
@@ -220,8 +221,7 @@ where
         // Neither a lazy metadata snapshot nor its catalog escapes into this
         // reader. The candidate-catalog pin can be released only after the
         // read pin and all physical dependencies have been admitted.
-        drop(snapshot);
-        drop(snapshot_pin);
+        drop(admitted);
         Ok(Some((
             record,
             HeldReader {

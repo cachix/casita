@@ -190,7 +190,43 @@ pub(crate) async fn flush_pin_releases() {
 #[derive(Clone)]
 pub struct DataPinLease(Arc<OwnedPin>);
 
+/// Only a live lease from this exact ledger can replace a new registration.
+/// A backend may forward or cache a mutation, so the hint itself owns no pin.
+#[cfg(feature = "s3")]
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotPin {
+    revision: crate::RepositoryRevision,
+    pin: Weak<OwnedPin>,
+}
+
+#[cfg(feature = "s3")]
+impl SnapshotPin {
+    pub(crate) fn acquire(
+        &self,
+        store: &Arc<dyn PinStore>,
+        revision: crate::RepositoryRevision,
+        resources: &BTreeSet<PinResource>,
+    ) -> Option<DataPinLease> {
+        let pin = self.pin.upgrade()?;
+        if self.revision != revision
+            || !Arc::ptr_eq(&pin.store, store)
+            || *pin.confirmed.lock().unwrap() != *resources
+        {
+            return None;
+        }
+        Some(DataPinLease(pin))
+    }
+}
+
 impl DataPinLease {
+    #[cfg(feature = "s3")]
+    pub(crate) fn snapshot_pin(&self, revision: crate::RepositoryRevision) -> SnapshotPin {
+        SnapshotPin {
+            revision,
+            pin: Arc::downgrade(&self.0),
+        }
+    }
+
     /// Attempt admission without waiting for a conflicting prune or deletion.
     /// Acquisition itself settles after caller cancellation, then releases any
     /// pin the cancelled caller can no longer receive.

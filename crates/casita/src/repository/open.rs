@@ -257,7 +257,9 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::Wal3MetadataStore> {
             // and retain the very records that recovery needs to prune.
             (state.snapshot().await?, None, Some(remote))
         } else {
-            let (snapshot, pin) = retention::pin_metadata_snapshot(&state, true, None).await?;
+            let (snapshot, pin) = pin_metadata_snapshot_kind(&state, true, false, None)
+                .await?
+                .into_parts();
             (snapshot, Some(pin), None)
         };
         let catalog = snapshot.payload_catalog().ok_or_else(|| {
