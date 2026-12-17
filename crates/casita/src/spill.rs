@@ -29,6 +29,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use futures::{StreamExt, future::BoxFuture};
 use turso::{Builder, Connection, Database, params};
@@ -49,7 +50,8 @@ const BATCH: usize = 1024;
 /// spilled structures created for one repository operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpillLimits {
-    /// Entries one structure holds in memory before spilling.
+    /// Entries per structure. A set spills on the next distinct key after
+    /// reaching capacity. The traversal queue flushes when its tail fills.
     pub max_memory_objects: usize,
     /// Aggregate temporary bytes one operation may occupy.
     pub max_spill_bytes: u64,
@@ -392,14 +394,26 @@ impl<K: SpillKey> SpillSet<K> {
         self.storage.is_some()
     }
 
+    // Keep an exactly full set resident. Once it spills, keep flushing full
+    // write buffers as before. A zero limit always requires storage.
+    fn should_flush_buffer(&self) -> bool {
+        let limit = self.area.limits.max_memory_objects;
+        self.memory.len() >= limit && (self.storage.is_some() || limit == 0)
+    }
+
     /// Insert `key`, reporting whether it was new.
     pub(crate) async fn insert(&mut self, key: K) -> Result<bool, Error> {
         if self.contains(&key).await? {
             return Ok(false);
         }
+        // Check membership first so duplicates cannot force a spill. Make
+        // space before insertion so the resident set never exceeds its bound.
+        if self.memory.len() >= self.area.limits.max_memory_objects {
+            self.spill().await?;
+        }
         self.memory.insert(key);
         self.len += 1;
-        if self.memory.len() >= self.area.limits.max_memory_objects {
+        if self.should_flush_buffer() {
             self.spill().await?;
         }
         Ok(true)
@@ -411,9 +425,14 @@ impl<K: SpillKey> SpillSet<K> {
         let limit = self.area.limits.max_memory_objects.max(1);
         let mut inserted = Vec::with_capacity(keys.len());
         while !keys.is_empty() {
-            // A cancelled flush can leave a full buffer. Retry it before
-            // accepting more keys, keeping both the buffer and probes bounded.
             if self.memory.len() >= limit {
+                // At capacity, only a new key justifies opening the database.
+                // A cancelled write can also leave a full buffer to retry.
+                if self.storage.is_none() && self.memory.contains(&keys[0]) {
+                    inserted.push(false);
+                    keys = &keys[1..];
+                    continue;
+                }
                 self.spill().await?;
             }
             let count = keys.len().min(BATCH).min(limit - self.memory.len());
@@ -426,7 +445,7 @@ impl<K: SpillKey> SpillSet<K> {
                 self.len += usize::from(new);
                 inserted.push(new);
             }
-            if self.memory.len() >= limit {
+            if self.should_flush_buffer() {
                 self.spill().await?;
             }
             keys = rest;
@@ -444,7 +463,7 @@ impl<K: SpillKey> SpillSet<K> {
         };
         let encoded = key.encode_spill();
         storage
-            .with_connection(move |connection| {
+            .with_connection(SpillOp::Read, move |connection| {
                 Box::pin(async move {
                     let mut rows = connection
                         .prepare_cached("SELECT 1 FROM entries WHERE key = ?1")
@@ -491,7 +510,7 @@ impl<K: SpillKey> SpillSet<K> {
                 continue;
             }
             let found = storage
-                .with_connection(move |connection| {
+                .with_connection(SpillOp::Read, move |connection| {
                     Box::pin(async move {
                         let mut statement = connection
                             .prepare_cached("SELECT 1 FROM entries WHERE key = ?1")
@@ -618,7 +637,7 @@ impl<K: SpillKey> SpillSet<K> {
         let storage = self.storage.as_ref().expect("the set is spilled");
         let limit = limit as i64;
         storage
-            .with_connection(move |connection| {
+            .with_connection(SpillOp::Read, move |connection| {
                 Box::pin(async move {
                     let mut rows =
                         match &bound {
@@ -676,7 +695,7 @@ impl<K: SpillKey> SpillSet<K> {
             .map(|key| key.encode_spill())
             .collect::<Vec<_>>();
         storage
-            .with_connection(move |connection| {
+            .with_connection(SpillOp::Write, move |connection| {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     let mut insert = transaction
@@ -893,7 +912,7 @@ impl TraversalQueue {
             .collect();
         self.next_position = position;
         storage
-            .with_connection(move |connection| {
+            .with_connection(SpillOp::Write, move |connection| {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     for (position, from, key) in &pending {
@@ -932,7 +951,7 @@ impl TraversalQueue {
         let storage = self.storage.as_ref().expect("storage holds queued steps");
         let from_position = self.read_position;
         let rows = storage
-            .with_connection(move |connection| {
+            .with_connection(SpillOp::Read, move |connection| {
                 Box::pin(async move {
                     let mut rows = connection
                         .query(
@@ -969,7 +988,7 @@ impl TraversalQueue {
         // Rows already served are dead weight; deleting them keeps the
         // temporary file proportional to the queue, not to the whole walk.
         storage
-            .with_connection(move |connection| {
+            .with_connection(SpillOp::Write, move |connection| {
                 Box::pin(async move {
                     connection
                         .execute("DELETE FROM queue WHERE position <= ?1", params![last])
@@ -1032,6 +1051,30 @@ struct SpillFiles {
     lock: Option<std::fs::File>,
 }
 
+/// Optional wall times for the database calls, including lock and pool waits.
+/// Keep timing outside the blocking task so it uses the caller's subscriber.
+enum SpillOp {
+    Open,
+    Read,
+    Write,
+}
+
+impl SpillOp {
+    fn start() -> Option<Instant> {
+        tracing::enabled!(target: "casita::spill_timing", tracing::Level::DEBUG).then(Instant::now)
+    }
+
+    fn finish(self, start: Option<Instant>) {
+        let Some(start) = start else { return };
+        let ns = start.elapsed().as_nanos() as u64;
+        match self {
+            Self::Open => tracing::debug!(target: "casita::spill_timing", open_ns = ns),
+            Self::Read => tracing::debug!(target: "casita::spill_timing", read_ns = ns),
+            Self::Write => tracing::debug!(target: "casita::spill_timing", write_ns = ns),
+        }
+    }
+}
+
 impl SpillDb {
     /// Create the temporary database on the blocking pool.
     ///
@@ -1039,6 +1082,7 @@ impl SpillDb {
     /// opening follows the same rule as every statement: off the executor and
     /// off the caller's stack, which a deep traversal may have mostly spent.
     async fn open(area: &SpillArea, kind: &'static str, schema: &str) -> Result<Self, Error> {
+        let start = SpillOp::start();
         let (path, lock) = area.reserve(kind)?;
         // The guard is built before the database, so an open that fails part
         // way (a full filesystem is the obvious way) still removes what it
@@ -1068,6 +1112,7 @@ impl SpillDb {
             })
         })
         .await??;
+        SpillOp::Open.finish(start);
         area.budget.files_opened.fetch_add(1, Ordering::AcqRel);
         #[cfg(test)]
         pause_after_spill_open(&path);
@@ -1084,13 +1129,14 @@ impl SpillDb {
     /// Turso performs its file I/O synchronously inside `poll`, so spilled
     /// operations follow the same rule as repository state: off the executor,
     /// and run to completion even if the caller is cancelled.
-    async fn with_connection<T, F>(&self, f: F) -> Result<T, Error>
+    async fn with_connection<T, F>(&self, op: SpillOp, f: F) -> Result<T, Error>
     where
         F: for<'a> FnOnce(&'a mut Connection) -> BoxFuture<'a, Result<T, Error>> + Send + 'static,
         T: Send + 'static,
     {
+        let start = SpillOp::start();
         let mut guard = self.connection.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             futures::executor::block_on(async move {
                 // Cached preparation skips Turso's dangling-transaction
                 // cleanup. An empty batch performs that cleanup without
@@ -1100,7 +1146,9 @@ impl SpillDb {
                 f(&mut guard).await
             })
         })
-        .await?
+        .await?;
+        op.finish(start);
+        result
     }
 
     /// Fail once the temporary file outgrows its budget.
@@ -1197,12 +1245,84 @@ mod tests {
                         .collect();
                     assert_eq!(set.insert_batch(batch).await.unwrap(), flags);
                     assert_eq!(set.len(), expected.len());
-                    assert!(set.memory.len() < limit);
+                    assert!(set.memory.len() <= limit);
+                    assert_eq!(set.spilled(), expected.len() > limit);
                 }
             }
             let actual: Vec<_> = set.into_stream().try_collect().await.unwrap();
             assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
             assert!(files(&temp).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn full_sets_accept_duplicates_and_freeze_without_storage() {
+        for limit in [1, 4] {
+            let temp = tempfile::tempdir().unwrap();
+            let area = SpillArea::new(
+                Some(temp.path().to_path_buf()),
+                SpillLimits {
+                    max_memory_objects: limit,
+                    max_spill_bytes: 0,
+                },
+            );
+            let mut set = SpillSet::new(area.clone(), "exact");
+            let keys: Vec<_> = (0..limit as u8).map(key).collect();
+            assert!(set.insert(keys[0].clone()).await.unwrap());
+            let mut batch = keys[1..].to_vec();
+            batch.extend_from_slice(&keys);
+            let mut flags = vec![true; limit - 1];
+            flags.extend(vec![false; limit]);
+            assert_eq!(set.insert_batch(&batch).await.unwrap(), flags);
+            assert!(!set.insert(keys[0].clone()).await.unwrap());
+            assert_eq!(set.insert_batch(&keys).await.unwrap(), vec![false; limit]);
+            assert_eq!(set.len(), limit);
+            let frozen = set.freeze().await.unwrap();
+            assert_eq!(frozen.page(None, limit + 1).await.unwrap(), keys);
+            assert_eq!(area.metrics(), SpillMetrics::default());
+            assert!(files(&temp).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_first_distinct_key_beyond_capacity_triggers_spill() {
+        for batched in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut set = SpillSet::new(area(&temp, 2), "overflow");
+            assert!(set.insert(key(1)).await.unwrap());
+            assert!(set.insert(key(2)).await.unwrap());
+            assert!(!set.spilled());
+            if batched {
+                assert_eq!(
+                    set.insert_batch(&[key(1), key(3), key(3), key(2)])
+                        .await
+                        .unwrap(),
+                    vec![false, true, false, false]
+                );
+            } else {
+                assert!(set.insert(key(3)).await.unwrap());
+            }
+            assert!(set.spilled());
+            assert_eq!(set.len(), 3);
+            let actual: Vec<_> = set.into_stream().try_collect().await.unwrap();
+            assert_eq!(actual, vec![key(1), key(2), key(3)]);
+            assert!(files(&temp).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_memory_limit_still_spills_the_first_key() {
+        for batched in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut set = SpillSet::new(area(&temp, 0), "zero");
+            if batched {
+                assert_eq!(set.insert_batch(&[key(1)]).await.unwrap(), vec![true]);
+            } else {
+                assert!(set.insert(key(1)).await.unwrap());
+            }
+            assert!(set.spilled());
+            assert!(set.memory.is_empty());
+            assert!(set.contains(&key(1)).await.unwrap());
         }
     }
 
@@ -1457,7 +1577,7 @@ mod tests {
             for item in &expected {
                 set.insert(item.clone()).await.unwrap();
             }
-            assert_eq!(set.spilled(), expected.len() >= limit);
+            assert_eq!(set.spilled(), expected.len() > limit);
             // Spilled cases have both persisted keys and unflushed entries.
             assert!(!set.memory.is_empty());
             for _ in 0..2 {
@@ -1480,11 +1600,12 @@ mod tests {
         let mut set = SpillSet::new(area(&temp, 2), "visited");
         set.insert(key(1)).await.unwrap();
         set.insert(key(2)).await.unwrap();
+        set.spill().await.unwrap();
         assert!(set.contains(&key(1)).await.unwrap());
         assert!(!set.contains(&key(3)).await.unwrap());
         let storage = set.storage.as_ref().unwrap();
         let failure = storage
-            .with_connection(|connection| {
+            .with_connection(SpillOp::Write, |connection| {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     let mut insert = transaction
