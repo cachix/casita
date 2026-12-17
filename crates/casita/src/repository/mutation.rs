@@ -4,9 +4,13 @@ use super::publication::Discovery;
 use super::*;
 use crate::linked::LinkedObject;
 
+mod checked;
+mod plan;
 #[cfg(feature = "git")]
 mod proven_closures;
 mod verified_stream;
+
+use plan::PublicationPlan;
 
 #[cfg(feature = "git")]
 pub(crate) use proven_closures::PendingGitWitnesses;
@@ -368,17 +372,17 @@ where
     // catalog and a long import eventually fills the pin inventory.
     pub(super) async fn pinned_snapshot(
         &self,
-    ) -> Result<(Arc<dyn MetadataSnapshot>, crate::metadata::DataPinLease), RepositoryError> {
+    ) -> Result<crate::metadata::AdmittedSnapshot, RepositoryError> {
         self.write_scope()
             .run(async {
-                let (snapshot, pin) =
+                let admitted =
                     pin_metadata_snapshot_kind(self.repository.state.as_ref(), true, true, None)
                         .await?;
                 self.repository
                     .publication
-                    .synchronize(&self.repository.payloads, snapshot.as_ref())
+                    .synchronize(&self.repository.payloads, admitted.view())
                     .await?;
-                Ok((snapshot, pin))
+                Ok(admitted)
             })
             .await
     }
@@ -437,7 +441,8 @@ where
         self.write_scope()
             .run(async {
                 self.retain_objects([key.clone()]).await?;
-                let (snapshot, _snapshot_pin) = self.pinned_snapshot().await?;
+                let admitted = self.pinned_snapshot().await?;
+                let snapshot = admitted.view();
                 let record = snapshot
                     .object(key)
                     .await?
@@ -1108,7 +1113,15 @@ where
         if !self.repository.state.supports_metadata_records() {
             return Err(MetadataError::UnsupportedMetadata.into());
         }
-        let mut mutation = MetadataMutation::with_metadata(checks, changes)?;
+        let mutation = MetadataMutation::with_metadata(checks, changes)?;
+        self.publish_metadata_mutation(staged, mutation).await
+    }
+
+    async fn publish_metadata_mutation(
+        &self,
+        staged: Vec<StagedObject<'_>>,
+        mut mutation: MetadataMutation,
+    ) -> Result<CommitResult, RepositoryError> {
         let roots = mutation.take_root_changes();
         match self
             .publish_inner_with_metadata(
@@ -1171,97 +1184,16 @@ where
     ) -> Result<ConditionalPublishResult, RepositoryError> {
         self.write_scope()
             .run(async {
-                if staged.len() > self.repository.limits.max_batch_objects {
-                    return Err(RepositoryError::LimitExceeded(format!(
-                        "mutation has {} objects, limit is {}",
-                        staged.len(),
-                        self.repository.limits.max_batch_objects
-                    )));
-                }
-                if closures.requested.len() > self.repository.limits.max_batch_objects {
-                    return Err(RepositoryError::LimitExceeded(format!(
-                        "mutation checks {} closures, limit is {}",
-                        closures.requested.len(),
-                        self.repository.limits.max_batch_objects
-                    )));
-                }
-                if closures.proven.len() > self.repository.limits.max_batch_objects {
-                    return Err(RepositoryError::LimitExceeded(format!(
-                        "mutation witnesses {} proven closures, limit is {}",
-                        closures.proven.len(),
-                        self.repository.limits.max_batch_objects
-                    )));
-                }
-                if root_changes.len() > self.repository.limits.max_root_changes {
-                    return Err(RepositoryError::LimitExceeded(format!(
-                        "mutation has {} root changes, limit is {}",
-                        root_changes.len(),
-                        self.repository.limits.max_root_changes
-                    )));
-                }
-                if expectations.len() > self.repository.limits.max_root_changes {
-                    return Err(RepositoryError::LimitExceeded(format!(
-                        "mutation has {} root expectations, limit is {}",
-                        expectations.len(),
-                        self.repository.limits.max_root_changes
-                    )));
-                }
-                let mut expectations_by_name = BTreeMap::new();
-                for expectation in expectations {
-                    let name = expectation.name.clone();
-                    if expectations_by_name
-                        .insert(name.clone(), expectation)
-                        .is_some()
-                    {
-                        return Err(RepositoryError::InvalidInput(format!(
-                            "mutation has duplicate root expectation for {name}"
-                        )));
-                    }
-                }
-                let mut overlay = BTreeMap::new();
-                for object in &staged {
-                    let record = object.record();
-                    if !Arc::ptr_eq(&object.repository, &self.repository.staging_identity) {
-                        return Err(RepositoryError::ForeignStagedObject(record.key().clone()));
-                    }
-                    match overlay.get(record.key()) {
-                        Some(existing) if existing == record => {}
-                        Some(_) => {
-                            return Err(RepositoryError::StagedConflict(record.key().clone()));
-                        }
-                        None => {
-                            overlay.insert(record.key().clone(), record.clone());
-                        }
-                    }
-                }
-                let verified: Vec<_> = staged
-                    .iter()
-                    .map(|object| object.verified.clone())
-                    .collect();
-                let mut inputs = BTreeSet::new();
-                for record in overlay.values() {
-                    inputs.insert(crate::metadata::PinResource::Object(record.key().clone()));
-                    inputs.extend(
-                        record
-                            .links()
-                            .iter()
-                            .cloned()
-                            .map(crate::metadata::PinResource::Object),
-                    );
-                }
-                for change in &root_changes {
-                    if let RootChange::Set { target, .. } = change {
-                        inputs.insert(crate::metadata::PinResource::Object(target.clone()));
-                    }
-                }
-                inputs.extend(
-                    closures
-                        .requested
-                        .iter()
-                        .cloned()
-                        .map(crate::metadata::PinResource::Object),
-                );
-                self.pin.protect(inputs).await?;
+                let plan = PublicationPlan::new(
+                    self.repository,
+                    staged,
+                    expectations,
+                    root_changes,
+                    exact_revision,
+                    closures,
+                    metadata,
+                )?;
+                self.pin.protect(plan.inputs()).await?;
                 #[cfg(test)]
                 let phase = self.repository.time_publication_phase(0);
                 let mut state_commit = self.repository.publication.lock().await;
@@ -1273,63 +1205,30 @@ where
                 // same state backend and slow every writer. The pins above
                 // retain every closure a walk reaches, so a retry against a
                 // newer revision reuses the proofs instead of walking again.
-                let mut newly_verified = None;
+                let mut cached = None;
                 let mut retry = publication::PublicationRetry::new();
                 loop {
                     #[cfg(test)]
                     let phase = self.repository.time_publication_phase(1);
-                    let (snapshot, _snapshot_pin) = self.pinned_snapshot().await?;
+                    let admitted = self.pinned_snapshot().await?;
                     #[cfg(test)]
                     drop(phase);
                     #[cfg(test)]
                     let phase = self.repository.time_publication_phase(2);
-                    if let Some(mismatch) = publication_preconditions(
-                        snapshot.as_ref(),
-                        exact_revision,
-                        &expectations_by_name,
-                    )
-                    .await?
-                    {
+                    if let Some(mismatch) = plan.check(admitted.view()).await? {
                         return Ok(mismatch);
                     }
-                    let newly_verified = match &mut newly_verified {
-                        Some(proofs) => proofs,
-                        None => newly_verified.insert(
-                            self.verify_publication(
-                                snapshot.as_ref(),
-                                &overlay,
-                                &staged,
-                                &root_changes,
-                                &closures,
-                            )
-                            .await?,
-                        ),
+                    let verified = match &cached {
+                        Some(verified) => verified,
+                        None => cached.insert(plan.verify(self.repository, admitted.view()).await?),
                     };
-
-                    let mut mutation = metadata.clone().unwrap_or_default();
-                    mutation.add_objects(verified.iter().cloned());
-                    // Recorded in the same transaction that publishes them, so a
-                    // shortcut can never outlive the objects it vouches for.
-                    mutation.mark_validated_closures(newly_verified.iter().cloned());
-                    for change in &root_changes {
-                        match change {
-                            RootChange::Set { name, target } => {
-                                mutation.set_root(name.clone(), target.clone());
-                            }
-                            RootChange::Remove { name } => {
-                                mutation.remove_root(name.clone());
-                            }
-                        }
-                    }
-                    // Release the metadata connection before committing, but move
-                    // its catalog pin into the cancellation-safe publication task.
-                    // The task keeps it until its storage work has settled.
-                    let base = publication::PublicationBase::from_snapshot(snapshot.as_ref());
-                    drop(snapshot);
-                    let protection = Arc::new((self.protection.clone(), _snapshot_pin));
+                    let mut mutation = verified.mutation();
+                    let base = publication::PublicationBase::from_snapshot(admitted.view());
+                    let (_, snapshot_pin) = admitted.into_commit(&mut mutation);
+                    let protection = Arc::new((self.protection.clone(), snapshot_pin));
                     #[cfg(test)]
                     drop(phase);
-                    let (guard, committed) = if staged.is_empty() && metadata.is_some() {
+                    let (guard, committed) = if verified.metadata_only() {
                         self.repository
                             .publication
                             .commit_existing(
@@ -1365,16 +1264,7 @@ where
                             );
                             return Ok(ConditionalPublishResult::Committed(result));
                         }
-                        Err(
-                            error @ RepositoryError::Metadata(MetadataError::StaleRevision {
-                                ..
-                            }),
-                        ) if exact_revision.is_some() => {
-                            return Err(error);
-                        }
-                        Err(error @ RepositoryError::Metadata(
-                            MetadataError::StaleRevision { .. } | MetadataError::MaintenanceFenced,
-                        )) => {
+                        Err(error) if plan.can_retry(&error) => {
                             if !retry.wait().await {
                                 return Err(error);
                             }
@@ -1385,121 +1275,6 @@ where
                 }
             })
             .await
-    }
-
-    /// Prove every closure this publication records a witness for, and
-    /// every closure it names, against one snapshot.
-    async fn verify_publication(
-        &self,
-        snapshot: &dyn MetadataSnapshot,
-        overlay: &BTreeMap<ObjectKey, ObjectRecord>,
-        staged: &[StagedObject<'_>],
-        root_changes: &[RootChange],
-        closures: &ClosurePublication,
-    ) -> Result<Vec<ObjectKey>, RepositoryError> {
-        let constructed_closures = &closures.constructed;
-        let formats = &self.repository.formats;
-        let trust_construction = formats.is_builtin();
-        // Proved under this registry's own rules by this session, which has
-        // retained them since, so they need no walk.
-        let mut newly_verified: Vec<_> = closures.proven.iter().cloned().collect();
-        // Every walk is planned first and driven by one await: a debug build
-        // reserves frame space per await point, and publication already runs
-        // beneath deep import and command futures. `true` witnesses every
-        // object the walk verifies; `false` only the target, planned below.
-        let mut walks = Vec::new();
-        if trust_construction {
-            // A blob's record already proves its closure, so a witness
-            // per file would only add metadata writes.
-            newly_verified.extend(
-                constructed_closures
-                    .iter()
-                    .filter(|key| {
-                        !overlay
-                            .get(*key)
-                            .is_some_and(|record| formats.intrinsically_complete(record))
-                    })
-                    .cloned(),
-            );
-        } else {
-            // Construction proves the built-in rules, not those a replacement
-            // verifier adds under the same namespace. Staging order is
-            // bottom-up, so parents stop at their already proven children.
-            walks.extend(
-                staged
-                    .iter()
-                    .map(|object| object.record().key())
-                    .filter(|key| constructed_closures.contains(*key))
-                    .map(|key| (key.clone(), true)),
-            );
-        }
-        for change in root_changes {
-            if let RootChange::Set { target, .. } = change {
-                // Named targets keep a stored witness even where completeness
-                // is derived: fast application root changes accept only a
-                // persisted one.
-                newly_verified.push(target.clone());
-                if trust_construction && constructed_closures.contains(target) {
-                    // The target record is part of this exact overlay, and the
-                    // private caller established its complete closure while
-                    // constructing the filesystem graph bottom-up.
-                    debug_assert!(overlay.contains_key(target));
-                    continue;
-                }
-                walks.push((target.clone(), true));
-            }
-        }
-        // Requested targets always pass normal format and link checks, but
-        // only the targets themselves gain witnesses: recording every object
-        // a walk visits would accumulate the transitive inventory.
-        let requested: Vec<_> = closures.requested.iter().cloned().collect();
-        let records = overlay_records(snapshot, overlay, &requested).await?;
-        for (target, record) in requested.into_iter().zip(records) {
-            let Some(record) = record else {
-                return Err(RepositoryError::RootNotPublishable {
-                    root: target.clone(),
-                    status: ClosureStatus::Missing {
-                        from: None,
-                        missing: target,
-                    },
-                });
-            };
-            // A present built-in blob is complete; the pins keep its payload.
-            if !formats.intrinsically_complete(&record) {
-                newly_verified.push(target.clone());
-                walks.push((target, false));
-            }
-        }
-        // Every walk shares the objects earlier walks proved, so each object
-        // is read at most once per publication.
-        // Only walks that witness what they visit collect it: the proof set
-        // spills, but this list stays in memory until the commit.
-        let mut proven = SpillSet::new(self.repository.spill_area(), "publication");
-        let mut visited = Vec::new();
-        for (target, witness_visited) in walks {
-            let status = verify_closure_with(
-                self.repository.closure_verifier().with_proofs(&mut proven),
-                snapshot,
-                overlay,
-                &target,
-                None,
-                ClosureAudit::Incremental,
-                witness_visited.then_some(&mut visited),
-            )
-            .await?;
-            #[cfg(test)]
-            self.repository.record_witness_inventory(visited.len());
-            match status {
-                ClosureStatus::Complete { .. } => newly_verified.append(&mut visited),
-                status => {
-                    return Err(RepositoryError::RootNotPublishable {
-                        root: target,
-                        status,
-                    });
-                }
-            }
-        }
-        Ok(newly_verified)
     }
 
     /// Publish staged records without naming them. They remain collectible and
@@ -1574,51 +1349,18 @@ where
         expected: &ObjectKey,
     ) -> Result<Option<CommitResult>, RepositoryError> {
         loop {
-            let (snapshot, _snapshot_pin) = self.pinned_snapshot().await?;
-            if snapshot.root(name).await?.as_ref() != Some(expected) {
+            let admitted = self.pinned_snapshot().await?;
+            if admitted.view().root(name).await?.as_ref() != Some(expected) {
                 return Ok(None);
             }
             let mut mutation = MetadataMutation::new();
             mutation.remove_root(name.clone());
-            match self
-                .repository
-                .state
-                .commit(&snapshot.revision(), mutation)
-                .await
-            {
+            let (revision, _snapshot_pin) = admitted.into_commit(&mut mutation);
+            match self.repository.state.commit(&revision, mutation).await {
                 Ok(result) => return Ok(Some(result)),
                 Err(MetadataError::StaleRevision { .. }) => continue,
                 Err(error) => return Err(error.into()),
             }
         }
     }
-}
-
-/// Refuse a publication whose exact revision or root expectations no longer
-/// hold. A stale exact revision is final; a root mismatch is a result.
-async fn publication_preconditions(
-    snapshot: &dyn MetadataSnapshot,
-    exact_revision: Option<crate::RepositoryRevision>,
-    expectations: &BTreeMap<RootName, RootExpectation>,
-) -> Result<Option<ConditionalPublishResult>, RepositoryError> {
-    if let Some(expected) = exact_revision
-        && snapshot.revision() != expected
-    {
-        return Err(MetadataError::StaleRevision {
-            expected,
-            actual: snapshot.revision(),
-        }
-        .into());
-    }
-    for expectation in expectations.values() {
-        let actual = snapshot.root(&expectation.name).await?;
-        if actual != expectation.target {
-            return Ok(Some(ConditionalPublishResult::RootMismatch {
-                name: expectation.name.clone(),
-                expected: expectation.target.clone(),
-                actual,
-            }));
-        }
-    }
-    Ok(None)
 }

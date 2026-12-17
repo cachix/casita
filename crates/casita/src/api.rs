@@ -10,7 +10,6 @@ use futures::TryStreamExt;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
 use crate::blob::{BlobGc, BlobReader};
-use crate::metadata::{MetadataStore, RootChange};
 use crate::repository::{
     OwnedRetentionHold, Repository as CoreRepository, RepositoryError, RootRetention,
 };
@@ -20,7 +19,7 @@ use crate::{
     RepositoryRevision, RetryDisposition, RootName, RootRecord,
 };
 
-use crate::metadata::{MetadataError, MetadataMutation, MetadataSnapshot};
+use crate::metadata::{MetadataError, MetadataSnapshot, MetadataStore};
 use crate::{
     MetadataChange, MetadataCheck, MetadataCommitResult, MetadataCursor, MetadataKey, MetadataPage,
 };
@@ -698,88 +697,7 @@ impl Repository {
         checks: Vec<MetadataCheck>,
         changes: Vec<MetadataChange>,
     ) -> Result<MetadataCommitResult, Error> {
-        let mut mutation =
-            MetadataMutation::with_metadata(checks.clone(), changes.clone()).app()?;
-        if !self.inner.metadata().supports_metadata_records() {
-            if checks
-                .iter()
-                .any(|check| matches!(check, MetadataCheck::Record { .. }))
-                || changes.iter().any(|change| {
-                    matches!(
-                        change,
-                        MetadataChange::Set { .. } | MetadataChange::Delete { .. }
-                    )
-                })
-            {
-                return Err(MetadataError::UnsupportedMetadata.into_application_error());
-            }
-            return self
-                .commit_roots(&checks, mutation.take_root_changes())
-                .await;
-        }
-        // Fast root changes require a persisted verification witness AND a
-        // current root of the same target, checked under the state write lock.
-        // That root (or the pin history of its publisher) protects the graph
-        // from a concurrent collector's frozen victim set, even during ENOSPC
-        // recovery, which can delete unrooted bytes before logical pruning.
-        // A rootless target must instead pass ordinary pinned admission.
-        mutation.require_validated_roots = true;
-        let result = match self.inner.metadata().commit_checked(mutation).await {
-            Err(MetadataError::RootVerificationRequired) => {
-                self.inner
-                    .mutation_session()
-                    .await
-                    .app()?
-                    .publish_with_metadata(Vec::new(), checks, changes)
-                    .await
-            }
-            other => other.map_err(RepositoryError::Metadata),
-        };
-        match result {
-            Ok(result) => Ok(MetadataCommitResult::Committed {
-                revision: result.revision,
-            }),
-            Err(RepositoryError::Metadata(MetadataError::CheckFailed { index })) => {
-                Ok(MetadataCommitResult::Conflict { check_index: index })
-            }
-            Err(error) => Err(error.into_application_error()),
-        }
-    }
-
-    // Backends without application records retain their existing durable root
-    // publication protocol. Check in caller order, then publish at precisely
-    // that revision; an unrelated writer retries the entire check/read pair.
-    async fn commit_roots(
-        &self,
-        checks: &[MetadataCheck],
-        changes: Vec<RootChange>,
-    ) -> Result<MetadataCommitResult, Error> {
-        let session = self.inner.mutation_session().await.app()?;
-        loop {
-            let snapshot = self.inner.metadata().snapshot().await.app()?;
-            let revision = snapshot.revision();
-            for (check_index, check) in checks.iter().enumerate() {
-                let MetadataCheck::Root { name, expected } = check else {
-                    return Err(MetadataError::UnsupportedMetadata.into_application_error());
-                };
-                if snapshot.root(name).await.app()?.as_ref() != expected.as_ref() {
-                    return Ok(MetadataCommitResult::Conflict { check_index });
-                }
-            }
-            drop(snapshot);
-            match session
-                .publish_at_revision(revision, Vec::new(), changes.clone())
-                .await
-            {
-                Ok(result) => {
-                    return Ok(MetadataCommitResult::Committed {
-                        revision: result.revision,
-                    });
-                }
-                Err(RepositoryError::Metadata(MetadataError::StaleRevision { .. })) => continue,
-                Err(error) => return Err(error.into_application_error()),
-            }
-        }
+        self.inner.commit_metadata(checks, changes).await.app()
     }
 
     /// Read one root name at a stable revision; absence returns `None`.

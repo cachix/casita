@@ -1,6 +1,8 @@
 use super::*;
-use crate::MemoryBlobStore;
 use crate::metadata::{MemoryMetadataStore, PinResource};
+use crate::{
+    MemoryBlobStore, MetadataChange, MetadataCheck, MetadataCommitResult, MetadataKey, NamespaceId,
+};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,12 +24,25 @@ struct Script {
 
 #[derive(Clone)]
 struct RetryStore {
+    records: bool,
     inner: MemoryMetadataStore,
     script: Arc<Script>,
 }
 
 #[async_trait]
 impl MetadataStore for RetryStore {
+    fn supports_metadata_records(&self) -> bool {
+        self.records
+    }
+
+    async fn commit_checked(
+        &self,
+        mutation: MetadataMutation,
+    ) -> Result<CommitResult, MetadataError> {
+        assert!(self.records);
+        self.inner.commit_checked(mutation).await
+    }
+
     async fn try_collection_lease(
         &self,
     ) -> Result<Option<crate::metadata::RepositoryLease>, MetadataError> {
@@ -110,18 +125,110 @@ fn repository(
 ) -> Repository<MemoryBlobStore, RetryStore> {
     Repository::new(
         MemoryBlobStore::new(),
-        RetryStore {
-            inner: MemoryMetadataStore::new().unwrap(),
-            script: Arc::new(Script {
-                remaining: AtomicUsize::new(failures),
-                attempts: AtomicUsize::new(0),
-                failure,
-                payload: Mutex::new(None),
-                repoint: Mutex::new(None),
-                pause,
-            }),
-        },
+        retry_store(failure, failures, pause),
     )
+}
+
+fn retry_store(
+    failure: Failure,
+    failures: usize,
+    pause: Option<Arc<publication::MaintenancePause>>,
+) -> RetryStore {
+    RetryStore {
+        records: false,
+        inner: MemoryMetadataStore::new().unwrap(),
+        script: Arc::new(Script {
+            remaining: AtomicUsize::new(failures),
+            attempts: AtomicUsize::new(0),
+            failure,
+            payload: Mutex::new(None),
+            repoint: Mutex::new(None),
+            pause,
+        }),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn checked_commit_rechecks_in_caller_order_after_a_competing_write() {
+    for records in [false, true] {
+        let mut store = retry_store(Failure::Fenced, 0, None);
+        store.records = records;
+        let repository = Repository::new(MemoryBlobStore::new(), store);
+        let session = repository.mutation_session().await.unwrap();
+        let blob = session.stage_blob(b"unrooted").await.unwrap();
+        let key = blob.record().key().clone();
+        session.publish_unrooted(vec![blob]).await.unwrap();
+        drop(session);
+
+        // A rootless target forces even a record-capable store through
+        // pinned publication. Change a watched value before that commit.
+        let watched = RootName::try_from("a").unwrap();
+        let destination = RootName::try_from("z").unwrap();
+        let script = &repository.state.script;
+        script.remaining.store(1, Ordering::SeqCst);
+        *script.repoint.lock().unwrap() = Some((watched.clone(), key.clone()));
+        let absent = |name| MetadataCheck::Root {
+            name,
+            expected: None,
+        };
+        let outcome = repository
+            .commit_metadata(
+                vec![
+                    absent(destination.clone()),
+                    absent(watched.clone()),
+                    absent(watched.clone()),
+                ],
+                vec![MetadataChange::SetRoot {
+                    name: destination.clone(),
+                    target: key.clone(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, MetadataCommitResult::Conflict { check_index: 1 });
+        let snapshot = repository.state.snapshot().await.unwrap();
+        assert_eq!(snapshot.root(&watched).await.unwrap(), Some(key));
+        assert_eq!(snapshot.root(&destination).await.unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn checked_commit_rejects_record_operations_before_comparing_roots() {
+    let repository = repository(Failure::Fenced, 0, None);
+    let name = RootName::try_from("absent").unwrap();
+    let mismatch = MetadataCheck::Root {
+        name: name.clone(),
+        expected: Some(ObjectKey::blob(BlobId::new(crate::Digest::hash(b"absent")))),
+    };
+    let key = MetadataKey::new(NamespaceId::try_from("test.v1").unwrap(), "k");
+    for (checks, changes) in [
+        (
+            vec![
+                mismatch.clone(),
+                MetadataCheck::Record {
+                    key: key.clone(),
+                    expected: None,
+                },
+            ],
+            vec![],
+        ),
+        (vec![mismatch], vec![MetadataChange::Delete { key }]),
+    ] {
+        assert!(matches!(
+            repository.commit_metadata(checks, changes).await,
+            Err(RepositoryError::Metadata(
+                MetadataError::UnsupportedMetadata
+            ))
+        ));
+    }
+    let remove = MetadataChange::RemoveRoot { name };
+    assert!(matches!(
+        repository
+            .commit_metadata(vec![], vec![remove.clone(), remove])
+            .await,
+        Err(RepositoryError::Metadata(MetadataError::InvalidMetadata(_)))
+    ));
+    assert_eq!(repository.state.script.attempts.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]

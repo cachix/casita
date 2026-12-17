@@ -825,6 +825,7 @@ impl S3WalMetadataStore {
     async fn pin_state_shards(
         &self,
         state: &StateData,
+        admitted: Option<&super::pins::SnapshotPin>,
     ) -> Result<Option<super::DataPinLease>, MetadataError> {
         let resources = self
             .object_shards
@@ -834,6 +835,11 @@ impl S3WalMetadataStore {
             .collect::<BTreeSet<_>>();
         if resources.is_empty() {
             return Ok(None);
+        }
+        if let Some(pin) = admitted
+            .and_then(|hint| hint.acquire(&self.object_shards.pins, state.revision, &resources))
+        {
+            return Ok(Some(pin));
         }
         super::DataPinLease::try_acquire(
             self.object_shards.pins.clone(),
@@ -909,7 +915,7 @@ impl S3WalMetadataStore {
             }
             let checkpoint_bytes = checkpoint.len() as u64;
             let mut state = decode_state(&checkpoint)?;
-            let _read_pin = self.pin_state_shards(&state).await?;
+            let _read_pin = self.pin_state_shards(&state, None).await?;
             if _read_pin.is_some()
                 && !self
                     .manifest_is_current(&reader, &manifest_and_witness)
@@ -1641,7 +1647,12 @@ impl S3WalMetadataStore {
         retained: Option<Arc<dyn RetainedObjects>>,
         loaded: LoadedState,
     ) -> Result<CommitResult, MetadataError> {
-        let (mut view, read_pin) = self.admit_loaded(expected, loaded).await?;
+        let admitted = if retained.is_none() {
+            mutation.snapshot_pin.as_ref()
+        } else {
+            None
+        };
+        let (mut view, read_pin) = self.admit_loaded(expected, loaded, admitted).await?;
         // Every view a record is built on keeps its shards pinned until the
         // commit settles, because a checkpoint record may reference them.
         let mut read_pins = Vec::from_iter(read_pin);
@@ -1760,7 +1771,7 @@ impl S3WalMetadataStore {
                             // collection deletes, and a checkpoint would be
                             // cached at a position it no longer lands at.
                             let (admitted, read_pin) =
-                                self.admit_loaded(expected, reloaded).await?;
+                                self.admit_loaded(expected, reloaded, None).await?;
                             read_pins.extend(read_pin);
                             view = admitted;
                             let next = match &intent {
@@ -1813,6 +1824,7 @@ impl S3WalMetadataStore {
         &self,
         expected: RepositoryRevision,
         mut loaded: LoadedState,
+        mut admitted: Option<&super::pins::SnapshotPin>,
     ) -> Result<(LoadedState, Option<super::DataPinLease>), MetadataError> {
         for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
             let state = loaded.state.as_ref().ok_or_else(|| {
@@ -1824,7 +1836,9 @@ impl S3WalMetadataStore {
                     actual: state.revision,
                 });
             }
-            let pin = match self.pin_state_shards(state).await {
+            // Reuse is limited to the initial view. A reload admits its own
+            // shards, even when WAL compaction preserved the logical revision.
+            let pin = match self.pin_state_shards(state, admitted.take()).await {
                 Ok(pin) => pin,
                 Err(error) => {
                     if matches!(

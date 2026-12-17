@@ -139,7 +139,32 @@ pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// Root-only backends must retain the position of every check, including
+/// repeated names. Changes are unique and ordered by name.
+pub(crate) struct RootCommit {
+    pub checks: Vec<(RootName, Option<ObjectKey>)>,
+    pub changes: Vec<RootChange>,
+}
+
 impl MetadataMutation {
+    pub(crate) fn into_root_commit(self) -> Result<RootCommit, MetadataError> {
+        if !self.records.is_empty() {
+            return Err(MetadataError::UnsupportedMetadata);
+        }
+        let checks = self
+            .checks
+            .into_iter()
+            .map(|check| match check {
+                MetadataCheck::Root { name, expected } => Ok((name, expected)),
+                MetadataCheck::Record { .. } => Err(MetadataError::UnsupportedMetadata),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(RootCommit {
+            checks,
+            changes: self.roots.into_values().collect(),
+        })
+    }
+
     /// Build checked record/root changes for an atomic logical commit.
     /// Limits: 4096 checks/changes, 4 KiB keys, 1 MiB values, 16 MiB input bytes.
     pub fn with_metadata(

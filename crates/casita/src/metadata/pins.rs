@@ -18,6 +18,8 @@ mod persistent;
 pub use persistent::{FilePinStore, ObjectPinStore};
 mod runtime;
 pub(crate) use runtime::PruningPinStore;
+#[cfg(feature = "s3")]
+pub(super) use runtime::SnapshotPin;
 pub use runtime::{BackendWriteScope, DataPinLease};
 pub(crate) use runtime::{CollectorLease, PinBindings, WritePins, flush_pin_releases};
 
