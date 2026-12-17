@@ -44,41 +44,8 @@ mod wal3_shard;
 #[cfg(feature = "s3")]
 pub use wal3::{Wal3MetadataStore, Wal3ReadStats, Wal3RepositoryHold};
 
-/// Admit a stable metadata view without retaining its logical objects or payloads.
-pub(crate) async fn read_snapshot(
-    store: &(impl MetadataStore + ?Sized),
-) -> Result<(Arc<dyn MetadataSnapshot>, Option<DataPinLease>), MetadataError> {
-    for attempt in 0..32 {
-        let candidate = store.snapshot().await?;
-        let revision = candidate.revision();
-        let resources = candidate.retention_resources();
-        if resources.is_empty() {
-            return Ok((candidate, None));
-        }
-        drop(candidate);
-        if let Some(pin) = DataPinLease::try_acquire(
-            store.pin_store().await?,
-            DataPin {
-                scope: PinScope::Metadata,
-                catalog: None,
-                resources: resources.clone(),
-            },
-        )
-        .await?
-        {
-            let snapshot = store.snapshot().await?;
-            if snapshot.revision() == revision && snapshot.retention_resources() == resources {
-                return Ok((snapshot, Some(pin)));
-            }
-        }
-        // A denied claim may already have deleted this candidate. Reload
-        // instead of waiting to register its obsolete shard paths.
-        tokio::time::sleep(std::time::Duration::from_millis(1 << attempt.min(6))).await;
-    }
-    Err(MetadataError::Transient(
-        "metadata snapshot remained contended".to_owned(),
-    ))
-}
+mod admission;
+pub(crate) use admission::{AdmittedSnapshot, read_snapshot};
 
 /// A change to one durable named root.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +79,10 @@ impl RootChange {
 /// combined with mutation or root changes.
 #[derive(Debug, Clone, Default)]
 pub struct MetadataMutation {
+    // A weak, in-process hint. Forwarding or cloning a mutation must never
+    // extend a snapshot's lifetime or persist admission in the logical state.
+    #[cfg(feature = "s3")]
+    snapshot_pin: Option<pins::SnapshotPin>,
     objects: Vec<VerifiedObject>,
     records: BTreeMap<MetadataKey, Option<bytes::Bytes>>,
     checks: Vec<MetadataCheck>,

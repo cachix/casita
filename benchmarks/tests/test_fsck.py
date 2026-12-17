@@ -49,8 +49,8 @@ class FsckTests(unittest.TestCase):
                 invocation = command.steps[0]
                 threshold = int(invocation[invocation.index("--spill-memory-objects") + 1])
                 output = summary()
-                if threshold > 321:
-                    output = output.replace("files-opened 2", "files-opened 0")
+                if threshold >= 321:
+                    output = output.replace("files-opened 2", "files-opened 0").replace("bytes 32768", "bytes 0")
                 stdout.write_text(output)
                 stderr.write_text("")
                 return dict(exit_code=0, wall_seconds=0.1, max_rss_bytes=1024)

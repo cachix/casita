@@ -1095,7 +1095,7 @@ where
         loop {
             let keys = logical
                 .live_objects
-                .page(after.clone(), CLOSURE_FRONTIER)
+                .page(after.clone(), TRAVERSAL_PAGE)
                 .await?;
             let Some(last) = keys.last().cloned() else {
                 break;
@@ -1135,7 +1135,7 @@ where
 
         let mut after = None;
         loop {
-            let payloads = live_payloads.page(after, CLOSURE_FRONTIER).await?;
+            let payloads = live_payloads.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = payloads.last().copied() else {
                 break;
             };
@@ -1183,7 +1183,7 @@ where
         let pinned_payloads = pinned_payloads.freeze().await?;
         let mut after = None;
         loop {
-            let page = pinned_payloads.page(after, CLOSURE_FRONTIER).await?;
+            let page = pinned_payloads.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = page.last().copied() else {
                 break;
             };
@@ -1204,7 +1204,7 @@ where
         let mut stale_blobs = SpillSet::new(area.clone(), "stale-blobs");
         let mut after = None;
         loop {
-            let blobs = physical_blobs.page(after, CLOSURE_FRONTIER).await?;
+            let blobs = physical_blobs.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = blobs.last().copied() else {
                 break;
             };
@@ -1321,23 +1321,6 @@ pub(super) struct CollectionPlan {
     pub(super) preview: CollectionPreview,
 }
 
-/// An absent record still needs a slot. Otherwise a zip can silently skip
-/// the object limit, validation and link expansion for the remaining keys.
-async fn mark_records(
-    snapshot: &dyn MetadataSnapshot,
-    keys: &[ObjectKey],
-) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
-    let records = snapshot.object_batch(keys).await?;
-    if records.len() != keys.len() {
-        return Err(MetadataError::Backend(format!(
-            "collection marking requested {} records but received {} results",
-            keys.len(),
-            records.len()
-        )));
-    }
-    Ok(records)
-}
-
 /// Mark everything reachable from every named root.
 ///
 /// The marked set spills like any other traversal, so collection on a
@@ -1356,25 +1339,13 @@ pub(super) async fn mark_named_roots(
         queue.push((None, root.target().clone())).await?;
     }
     drop(roots);
-    loop {
-        // Resolved a frontier at a time for the same reason the closure walk
-        // is: the mark pass reads every live record, and a per-record state
-        // call costs far more than the record.
-        let mut frontier = Vec::new();
-        while frontier.len() < CLOSURE_FRONTIER {
-            let Some(step) = queue.pop().await? else {
-                break;
-            };
-            frontier.push(step);
-        }
-        if frontier.is_empty() {
-            break;
-        }
+    let mut frontier = Frontier::default();
+    while frontier.load(&mut queue, TRAVERSAL_PAGE).await?.is_some() {
         // Mark before fetching so repeated edges are read once. Validate
         // earlier records before the next insertion can spend spill budget
         // shared with the queue. Keep the original FIFO frontier intact.
-        let mut steps = frontier.into_iter();
-        while !steps.as_slice().is_empty() {
+        let mut steps = frontier.drain().peekable();
+        while steps.peek().is_some() {
             let mut visited = marked.len();
             let mut pending = Vec::new();
             for (from, key) in steps.by_ref() {
@@ -1389,7 +1360,7 @@ pub(super) async fn mark_named_roots(
                 break;
             }
             let keys: Vec<_> = pending.iter().map(|(_, key)| key.clone()).collect();
-            let found = mark_records(snapshot, &keys).await?;
+            let found = RecordSource::Snapshot(snapshot).batch(&keys).await?;
 
             for ((from, key), record) in pending.into_iter().zip(found) {
                 visited += 1;
@@ -1442,9 +1413,7 @@ pub(super) async fn mark_pin_scopes(
             if marked.insert(record.key().clone()).await? {
                 // An old incomplete object can gain a committed dependency
                 // later. Retain that dependency to keep the current graph valid.
-                for target in record.links() {
-                    queue.push((None, target.clone())).await?;
-                }
+                queue.push_links(None, record.links()).await?;
             }
             if marked.len() > max_objects {
                 return Err(RepositoryError::LimitExceeded(format!(
@@ -1475,7 +1444,7 @@ pub(super) async fn mark_pin_scopes(
     };
     loop {
         let mut keys = Vec::new();
-        while keys.len() < CLOSURE_FRONTIER {
+        while keys.len() < TRAVERSAL_PAGE {
             let Some((_, key)) = queue.pop().await? else {
                 break;
             };
@@ -1488,7 +1457,9 @@ pub(super) async fn mark_pin_scopes(
         if pending.keys().is_empty() {
             continue;
         }
-        let records = mark_records(snapshot, pending.keys()).await?;
+        let records = RecordSource::Snapshot(snapshot)
+            .batch(pending.keys())
+            .await?;
         for record in records {
             let Some((record, count)) = pending.insert_next(record).await? else {
                 continue;
@@ -1498,9 +1469,7 @@ pub(super) async fn mark_pin_scopes(
                     "collection mark exceeded {max_objects} objects"
                 )));
             }
-            for target in record.links() {
-                queue.push((None, target.clone())).await?;
-            }
+            queue.push_links(None, record.links()).await?;
         }
     }
 }

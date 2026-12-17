@@ -239,6 +239,7 @@ pub struct Wal3MetadataStore {
     object_shards: ObjectShardStorage,
     coordination: Arc<tokio::sync::OnceCell<Arc<coordination::Coordination>>>,
     is_coordination: bool,
+    pins: Arc<dyn super::PinStore>,
     #[cfg(test)]
     checkpoint_pause: Option<Arc<CheckpointPause>>,
 }
@@ -318,6 +319,10 @@ impl Wal3MetadataStore {
         let store = Self {
             coordination: Arc::new(tokio::sync::OnceCell::new()),
             is_coordination: false,
+            pins: super::pins::chroma_pin_store(
+                storage.clone(),
+                format!("{prefix}/online-pins-v1"),
+            ),
             object_shards: ObjectShardStorage::new(
                 storage.clone(),
                 prefix.clone(),
@@ -804,6 +809,7 @@ impl Wal3MetadataStore {
     async fn pin_state_shards(
         &self,
         state: &StateData,
+        admitted: Option<&super::pins::SnapshotPin>,
     ) -> Result<Option<super::DataPinLease>, MetadataError> {
         let resources = self
             .object_shards
@@ -814,8 +820,13 @@ impl Wal3MetadataStore {
         if resources.is_empty() {
             return Ok(None);
         }
+        if let Some(pin) =
+            admitted.and_then(|hint| hint.acquire(&self.pins, state.revision, &resources))
+        {
+            return Ok(Some(pin));
+        }
         super::DataPinLease::try_acquire(
-            self.pin_store().await?,
+            self.pins.clone(),
             super::DataPin {
                 scope: super::PinScope::Metadata,
                 catalog: None,
@@ -888,7 +899,7 @@ impl Wal3MetadataStore {
             }
             let checkpoint_bytes = checkpoint.len() as u64;
             let mut state = decode_state(&checkpoint)?;
-            let _read_pin = self.pin_state_shards(&state).await?;
+            let _read_pin = self.pin_state_shards(&state, None).await?;
             if _read_pin.is_some()
                 && !self
                     .manifest_is_current(&reader, &manifest_and_witness)
@@ -1404,10 +1415,7 @@ impl MetadataSnapshot for Wal3Snapshot {
 #[async_trait]
 impl MetadataStore for Wal3MetadataStore {
     async fn pin_store(&self) -> Result<Arc<dyn super::PinStore>, MetadataError> {
-        Ok(super::pins::chroma_pin_store(
-            self.storage.clone(),
-            format!("{}/online-pins-v1", self.prefix),
-        ))
+        Ok(self.pins.clone())
     }
     async fn try_collection_lease(&self) -> Result<Option<super::RepositoryLease>, MetadataError> {
         if self.is_coordination {
@@ -1568,7 +1576,12 @@ impl Wal3MetadataStore {
         retained: Option<Arc<dyn RetainedObjects>>,
         loaded: LoadedState,
     ) -> Result<CommitResult, MetadataError> {
-        let (mut view, read_pin) = self.admit_loaded(expected, loaded).await?;
+        let admitted = if retained.is_none() {
+            mutation.snapshot_pin.as_ref()
+        } else {
+            None
+        };
+        let (mut view, read_pin) = self.admit_loaded(expected, loaded, admitted).await?;
         // Every view a record is built on keeps its shards pinned until the
         // commit settles, because a checkpoint record may reference them.
         let mut read_pins = Vec::from_iter(read_pin);
@@ -1698,7 +1711,7 @@ impl Wal3MetadataStore {
                             // collection deletes, and a checkpoint would be
                             // cached at a position it no longer lands at.
                             let (admitted, read_pin) =
-                                self.admit_loaded(expected, reloaded).await?;
+                                self.admit_loaded(expected, reloaded, None).await?;
                             read_pins.extend(read_pin);
                             view = admitted;
                             let next = match &intent {
@@ -1751,6 +1764,7 @@ impl Wal3MetadataStore {
         &self,
         expected: RepositoryRevision,
         mut loaded: LoadedState,
+        mut admitted: Option<&super::pins::SnapshotPin>,
     ) -> Result<(LoadedState, Option<super::DataPinLease>), MetadataError> {
         for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
             let state = loaded.state.as_ref().ok_or_else(|| {
@@ -1762,7 +1776,9 @@ impl Wal3MetadataStore {
                     actual: state.revision,
                 });
             }
-            let pin = match self.pin_state_shards(state).await {
+            // Reuse is limited to the initial view. A reload admits its own
+            // shards, even when WAL compaction preserved the logical revision.
+            let pin = match self.pin_state_shards(state, admitted.take()).await {
                 Ok(pin) => pin,
                 Err(error) => {
                     if matches!(

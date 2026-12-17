@@ -76,6 +76,55 @@ fn store(race_once: bool) -> Arc<SnapshotCheckingStore> {
 }
 
 #[tokio::test]
+async fn identical_records_still_require_the_same_staging_repository() {
+    let state = store(false);
+    let repository = Repository::new(MemoryBlobStore::new(), state.clone());
+    let other = Repository::memory().unwrap();
+    let session = repository.mutation_session().await.unwrap();
+    let foreign = other.mutation_session().await.unwrap();
+    let first = session.stage_blob(b"same bytes").await.unwrap();
+    let duplicate = foreign.stage_blob(b"same bytes").await.unwrap();
+    let key = first.record().key().clone();
+    assert_eq!(first.record(), duplicate.record());
+    assert!(matches!(
+        session.publish_unrooted(vec![first, duplicate]).await,
+        Err(RepositoryError::ForeignStagedObject(rejected)) if rejected == key
+    ));
+    assert_eq!(state.commits.load(Ordering::SeqCst), 0);
+    assert!(
+        state
+            .inner
+            .snapshot()
+            .await
+            .unwrap()
+            .object(&key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn repeated_staged_records_publish_one_object_across_a_retry() {
+    let state = store(true);
+    let repository = Repository::new(MemoryBlobStore::new(), state.clone());
+    let session = repository.mutation_session().await.unwrap();
+    let first = session.stage_blob(b"same bytes").await.unwrap();
+    let duplicate = session.stage_blob(b"same bytes").await.unwrap();
+    let key = first.record().key().clone();
+    let name = RootName::try_from("repeated").unwrap();
+    let result = session
+        .publish_rooted(vec![first, duplicate], name.clone(), key.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.objects_inserted, 1);
+    assert_eq!(state.commits.load(Ordering::SeqCst), 2);
+    let snapshot = state.inner.snapshot().await.unwrap();
+    assert_eq!(snapshot.root(&name).await.unwrap(), Some(key.clone()));
+    assert_eq!(snapshot.validated_closures(&[key]).await.unwrap(), [true]);
+}
+
+#[tokio::test]
 async fn publication_releases_its_snapshot_before_commit_and_each_retry() {
     for race in [false, true] {
         let state = store(race);

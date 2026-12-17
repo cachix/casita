@@ -855,8 +855,10 @@ Frontier uses 249,755 files and 244 branches, giving exactly 250,000 records, th
 in-memory object limit. `--files` accepts an explicit comma-separated sweep.
 
 Each fixture runs with the memory limit set to N−1, N, and N+1, where N is its
-exact record count. N−1 exercises streamed metadata and spilled traversal sets;
-N keeps the metadata cache but spills traversal sets; N+1 keeps both in memory.
+exact record count. N−1 exercises streamed metadata and spilled traversal sets.
+At N and N+1 both the metadata cache and the sets fit in memory. When comparing
+with an older build that spills at N, pass `--baseline-spills-at-limit` as
+well as `--baseline-casita` to check the earlier behavior on that build.
 Standard and frontier also use limits of 1,024 and 4,096 objects, exercising
 sustained spilling after the first buffer fills. Smoke includes 32 and 128.
 `--memory-objects` replaces the default limits for explicit sweeps, for example:
@@ -1699,19 +1701,94 @@ without publishing sensitive names.
 
 ## Graph traversal and spill
 
-`graph-traversal` measures closure verification and collection with a small
-explicit spill frontier. It records peak RSS through the shared `wait4` timer,
-the object count, actual spill databases opened, peak temporary bytes,
-temporary-byte budget, and cleanup result. Start with:
+`graph-traversal` times `fsck --audit-only` and collection on a tree with
+up to 64 branches. Its historical `verify-closure` label refers to the full
+integrity check. Both commands report actual spill files and peak temporary
+bytes. The timer also records wall time and peak process RSS.
+
+`graph-fanout` measures exhaustive closure verification through `object show`
+and collection. The root has one child directory so inspection output stays
+small while the child grows. Smoke covers 255, 256 and 257 distinct links.
+Standard adds 2,048 links. Both profiles run with limits of 32 and 250,000
+objects per traversal structure. Use `--links` and `--memory-objects` to
+choose other comma-separated counts.
 
 ```console
-$ benchmark run graph-traversal --profile smoke \
+$ benchmark run graph-traversal --profile smoke --spill-thresholds 4,1024,250000 \
     --repetitions 1 --output benchmarks/results/graph-traversal-smoke.json
+$ benchmark run graph-fanout --profile standard --casita target/release/casita \
+    --baseline-casita /path/to/previous/casita --repetitions 8 \
+    --output benchmarks/results/graph-fanout.json
 ```
 
-Use `standard` for a scaling point and `frontier` for a manual cliff run.
-The default 512 MiB spill budget is shared by every traversal structure in one
-operation; lower it deliberately to record a limit cliff as a failed result.
+Omit `--baseline-casita` for a single build. Paired runs use the same local
+repository and alternate binary order each round. Each inspection must
+report exactly the files plus two directories. An untimed one-byte spill
+budget verifies the expected failure or success because `object show` has
+no spill counters. Collection must remove nothing and report the expected
+spill behavior. Checks before and after timing verify revision, root,
+inventory and checkout contents. Both suites reject leftover spill files.
+The [December traversal comparison](reports/2026-12-16-graph-traversal/README.md)
+includes paired timings and peak spill usage for both builds.
+
+`collection-phases` uses the same fixtures for ordinary GC, traced GC and
+a `root ls` control that never walks the graph. The traced samples separate
+repository open, collector admission, logical and physical marking, payload
+sweep, CLI teardown and process exit. Use the untraced pairs to compare
+end-to-end latency. The [phase report](reports/2026-12-16-collection-phases/README.md)
+explains the timing boundaries and summarizes the controls.
+
+```sh
+benchmark run collection-phases --profile smoke --memory-objects 250000 \
+  --casita target/release/casita --baseline-casita /path/to/previous/casita \
+  --repetitions 40 --output benchmarks/results/collection-phases.json
+```
+
+`collection-reuse` times only `Repository::collect()` on a local repository.
+Each repetition opens one handle per build and memory limit, reads the
+retained root, then measures one first call and `--iterations` more calls
+without reopening. `collect-first` records the first duration and
+`collect-reused` records the median of the subsequent calls on that handle.
+Both keep the raw timings and spill counters in order. The probe checks for
+zero removals and no new revision on every pass. The runner checks spill
+behavior, file cleanup, a clean fsck with exact counts and both checkouts.
+
+```sh
+cargo build --release -p casita --example collection_reuse
+benchmark run collection-reuse --profile standard \
+  --probe-binary target/release/examples/collection_reuse \
+  --iterations 10 --repetitions 3 --output benchmarks/results/collection-reuse.json
+benchmark all --suites collection-reuse --profile smoke
+```
+
+Add `--baseline-binary /path/to/previous/collection_reuse` to pair builds
+on the same fixture, alternating which runs first. Both profiles cover 255,
+256 and 257 links. Standard adds 2,048 links. Each fixture uses limits of
+32 and 250,000 objects plus N minus one, N and N plus one for N records
+(links plus two directories). Use `--memory-objects` to replace the limits.
+The [open repository comparison](reports/2026-12-16-collection-reuse/README.md)
+includes the build commands and individual timings.
+
+`spill-phases` runs the same matrix with database timing enabled. Each
+call records elapsed nanoseconds for opening spill databases, reading
+entries and writing entries. The timers include waiting for the blocking
+pool and connection lock. Queue deletions count as writes. The probe checks
+the number of open events against the collector's file count. The runner
+checks the three intervals against each call's elapsed time and requires
+zeroes for in-memory controls. Use `collection-reuse` for unprofiled latency.
+
+```sh
+benchmark run spill-phases --probe-binary target/release/examples/collection_reuse \
+  --links 257 --memory-objects 32,258,259,260,250000 --iterations 3 --repetitions 6 \
+  --output benchmarks/results/spill-phases.json
+benchmark all --suites collection-reuse,spill-phases --profile smoke
+```
+
+By default both builds must keep a set of exactly N objects in memory
+at limit N. For an older baseline that spills at N, add
+`--baseline-spills-at-limit` to the paired command. This option also works
+with `graph-fanout` and `collection-phases`. The [spill comparison](reports/2026-12-16-spill-phases/README.md)
+includes the boundary tests and phase measurements.
 
 ## History, cache, and network scale matrix
 
