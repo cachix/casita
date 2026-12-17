@@ -77,7 +77,7 @@ impl ChunkedBlobStore {
             },
         };
         if let Some(root) = super::pages::Root::decode(&bytes)? {
-            if root.kind != super::pages::OUTBOARD {
+            if root.kind != super::pages::PageKind::Outboard {
                 return Err(super::pages::invalid().into());
             }
             let mut cursor = super::pages::Cursor::new(self, root).await?;

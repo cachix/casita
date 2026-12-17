@@ -1,10 +1,11 @@
 //! Immutable, content-addressed metadata trees. References carry subtree byte
 //! spans, so chunk lookup and copy-on-write edits visit only the affected paths.
 
-use super::{ChunkedBlobStore, put_object, sharded_path};
+use super::{ChunkedBlobStore, manifest, put_object, sharded_path};
 use crate::{
     ChunkId, Digest,
     blob::{ChunkMeta, MAX_CHUNK_SIZE},
+    digest::DIGEST_LEN,
 };
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -16,6 +17,10 @@ use std::{
 };
 
 pub(super) const FANOUT: usize = 64;
+/// One page entry: `u64le` byte span, then the child's 32-byte digest. Unlike a
+/// flat manifest row, the span comes first.
+const ENTRY_BYTES: usize = SPAN_BYTES + DIGEST_LEN;
+const SPAN_BYTES: usize = size_of::<u64>();
 const LEAF_READ_CONCURRENCY: usize = 8;
 pub(super) const LEAF_BYTES: usize = 4096;
 const HEADER: usize = 24;
@@ -23,12 +28,30 @@ const MAX_PAGE: usize = HEADER + LEAF_BYTES;
 const MAGIC: &[u8; 8] = b"CASPAGE1";
 const NODE_MAGIC: &[u8; 8] = b"CASNODE1";
 pub(super) const DESCRIPTOR_BYTES: usize = 56;
-pub(super) const CHUNKS: u8 = 0;
-pub(super) const OUTBOARD: u8 = 1;
+/// What a metadata page tree indexes. The discriminant is byte 8 of every
+/// descriptor and node header, so the values are part of the stored format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum PageKind {
+    /// A chunk manifest: entries are chunk spans and digests.
+    Chunks = 0,
+    /// A Bao outboard: leaves hold the outboard's bytes.
+    Outboard = 1,
+}
+
+impl PageKind {
+    pub(super) fn decode(byte: u8) -> io::Result<Self> {
+        match byte {
+            0 => Ok(Self::Chunks),
+            1 => Ok(Self::Outboard),
+            _ => Err(invalid()),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Root {
-    pub kind: u8,
+    pub kind: PageKind,
     pub height: u8,
     pub span: u64,
     pub hash: Digest,
@@ -42,9 +65,9 @@ pub(super) fn invalid() -> io::Error {
 fn integer(bytes: &[u8]) -> io::Result<u64> {
     Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| invalid())?))
 }
-fn header(magic: &[u8; 8], kind: u8, height: u8, span: u64) -> Vec<u8> {
+fn header(magic: &[u8; 8], kind: PageKind, height: u8, span: u64) -> Vec<u8> {
     let mut bytes = Vec::from(magic.as_slice());
-    bytes.extend_from_slice(&[kind, height, 0, 0, 0, 0, 0, 0]);
+    bytes.extend_from_slice(&[kind as u8, height, 0, 0, 0, 0, 0, 0]);
     bytes.extend_from_slice(&span.to_le_bytes());
     bytes
 }
@@ -62,12 +85,12 @@ impl Root {
             return Err(invalid());
         }
         let root = Self {
-            kind: bytes[8],
+            kind: PageKind::decode(bytes[8])?,
             height: bytes[9],
             span: integer(&bytes[16..24])?,
             hash: Digest::try_from(&bytes[24..]).map_err(|_| invalid())?,
         };
-        if root.kind > OUTBOARD || root.height > 11 || root.span == 0 || bytes[10..16] != [0; 6] {
+        if root.height > 11 || root.span == 0 || bytes[10..16] != [0; 6] {
             return Err(invalid());
         }
         Ok(Some(root))
@@ -117,8 +140,7 @@ impl Pages {
         self.decode(root, bytes)
     }
     pub fn decode(&self, root: Root, bytes: Bytes) -> io::Result<Node> {
-        if root.kind > OUTBOARD
-            || root.height > 11
+        if root.height > 11
             || root.span == 0
             || bytes.len() < HEADER
             || bytes.len() > MAX_PAGE
@@ -128,24 +150,28 @@ impl Pages {
             return Err(invalid());
         }
         let payload = bytes.slice(HEADER..);
-        if root.height == 0 && root.kind == OUTBOARD {
+        if root.height == 0 && root.kind == PageKind::Outboard {
             if payload.len() as u64 != root.span || payload.is_empty() {
                 return Err(invalid());
             }
             return Ok(Node::Bytes(payload));
         }
-        if payload.is_empty() || !payload.len().is_multiple_of(40) || payload.len() / 40 > FANOUT {
+        if payload.is_empty()
+            || !payload.len().is_multiple_of(ENTRY_BYTES)
+            || payload.len() / ENTRY_BYTES > FANOUT
+        {
             return Err(invalid());
         }
         let mut sum = 0u64;
         let mut entries = Vec::new();
-        for entry in payload.chunks_exact(40) {
-            let span = integer(&entry[..8])?;
+        for entry in payload.chunks_exact(ENTRY_BYTES) {
+            let (span, digest) = entry.split_at(SPAN_BYTES);
+            let span = integer(span)?;
             if span == 0 || (root.height == 0 && span > MAX_CHUNK_SIZE) {
                 return Err(invalid());
             }
             sum = sum.checked_add(span).ok_or_else(invalid)?;
-            entries.push((span, Digest::try_from(&entry[8..]).map_err(|_| invalid())?));
+            entries.push((span, Digest::try_from(digest).map_err(|_| invalid())?));
         }
         if sum != root.span {
             return Err(invalid());
@@ -174,7 +200,13 @@ impl Pages {
             )
         })
     }
-    async fn save(&self, kind: u8, height: u8, span: u64, payload: &[u8]) -> io::Result<Root> {
+    async fn save(
+        &self,
+        kind: PageKind,
+        height: u8,
+        span: u64,
+        payload: &[u8],
+    ) -> io::Result<Root> {
         let mut bytes = header(NODE_MAGIC, kind, height, span);
         bytes.extend_from_slice(payload);
         let root = Root {
@@ -198,10 +230,11 @@ impl Pages {
             payload.extend_from_slice(&c.size.to_le_bytes());
             payload.extend_from_slice(c.digest.digest().as_bytes());
         }
-        self.save(CHUNKS, 0, span, &payload).await
+        self.save(PageKind::Chunks, 0, span, &payload).await
     }
     pub async fn bytes_leaf(&self, bytes: &[u8]) -> io::Result<Root> {
-        self.save(OUTBOARD, 0, bytes.len() as u64, bytes).await
+        self.save(PageKind::Outboard, 0, bytes.len() as u64, bytes)
+            .await
     }
     async fn branch(&self, children: &[Root]) -> io::Result<Root> {
         let first = children.first().ok_or_else(invalid)?;
@@ -565,9 +598,9 @@ impl iroh_io::AsyncSliceReader for Cursor {
 pub(super) async fn descriptor(
     store: &ChunkedBlobStore,
     path: &Path,
-    kind: u8,
+    kind: PageKind,
 ) -> io::Result<Option<Root>> {
-    if kind == OUTBOARD {
+    if kind == PageKind::Outboard {
         let digest = crate::BlobId::new(super::digest_from_location(path)?);
         if let Some(bytes) = store.packed_outboard_root(&digest, None).await? {
             let root = Root::decode(&bytes)?;
@@ -583,22 +616,104 @@ pub(super) async fn descriptor(
 pub(super) async fn loose_descriptor(
     store: &ChunkedBlobStore,
     path: &Path,
-    kind: u8,
+    kind: PageKind,
 ) -> io::Result<Option<Root>> {
-    let bytes = match store
-        .object_store
-        .get_range(path, 0..(DESCRIPTOR_BYTES + 1) as u64)
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+    Ok(
+        match probe_loose_descriptor(store, path, Probe::Descriptor(kind)).await? {
+            LooseDescriptor::Paged(root) => Some(root),
+            LooseDescriptor::Missing | LooseDescriptor::Flat { .. } => None,
+        },
+    )
+}
+
+/// Length of a flat chunk manifest at the flat/page boundary: a header and
+/// [`FANOUT`] rows. A probe this long reads any manifest the writer keeps flat
+/// whole, and is still bounded.
+pub(super) const FLAT_MANIFEST_BYTES: usize =
+    crate::wire::MANIFEST_HEADER_BYTES + crate::wire::MANIFEST_ROW_BYTES * FANOUT;
+
+pub(super) enum Probe<'a> {
+    Descriptor(PageKind),
+    VerifiedManifest(&'a crate::BlobId),
+}
+
+/// Identity from the GET, retained only until the flat header is checked.
+pub(super) struct ProbeMetadata {
+    pub length: u64,
+    pub version: Option<String>,
+    pub e_tag: Option<String>,
+}
+
+/// One bounded observation of loose metadata. Only an actual NotFound permits
+/// a bare-chunk fallback; flat metadata is still unvalidated.
+pub(super) enum LooseDescriptor {
+    Missing,
+    /// The object's metadata and bounded prefix from the same response.
+    Flat {
+        observation: ProbeMetadata,
+        prefix: Bytes,
+    },
+    Paged(Root),
+}
+
+/// One byte beyond a descriptor rules out a longer object. Verified reads
+/// request enough for the largest flat manifest the writer produces.
+pub(super) async fn probe_loose_descriptor(
+    store: &ChunkedBlobStore,
+    path: &Path,
+    probe: Probe<'_>,
+) -> io::Result<LooseDescriptor> {
+    let (kind, max_bytes) = match probe {
+        Probe::Descriptor(kind) => (kind, DESCRIPTOR_BYTES + 1),
+        Probe::VerifiedManifest(_) => (PageKind::Chunks, FLAT_MANIFEST_BYTES),
+    };
+    let options = object_store::GetOptions::new().with_range(Some(0..max_bytes as u64));
+    let mut result = match store.object_store.get_opts(path, options).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(LooseDescriptor::Missing),
+        Err(error @ object_store::Error::Generic { .. }) => {
+            // Some stores reject every range on a zero-byte object. Only a
+            // confirmed empty manifest establishes damage. A failed HEAD,
+            // including NotFound, must never turn this GET into a miss.
+            if let Probe::VerifiedManifest(blob) = probe
+                && manifest::may_be_empty(&error)
+                && manifest::diagnostic_head(store, path)
+                    .await
+                    .is_ok_and(|meta| meta.size == 0)
+            {
+                return Err(manifest::invalid(*blob, "empty manifest object"));
+            }
+            return Err(io::Error::other(error));
+        }
         Err(e) => return Err(io::Error::other(e)),
     };
-    let root = Root::decode(&bytes)?;
+    let length = result.meta.size;
+    // An inconsistent range response is a backend failure. It does not
+    // establish that the stored descriptor or manifest is corrupt.
+    let expected = 0..length.min(max_bytes as u64);
+    if result.range != expected {
+        return Err(io::Error::other("unexpected metadata probe range"));
+    }
+    let observation = ProbeMetadata {
+        length,
+        version: result.meta.version.take(),
+        e_tag: result.meta.e_tag.take(),
+    };
+    let prefix = result.bytes().await.map_err(io::Error::other)?;
+    if prefix.len() as u64 != expected.end {
+        return Err(io::Error::other("unexpected metadata probe length"));
+    }
+    let root = Root::decode(&prefix)?;
     if root.is_some_and(|root| root.kind != kind) {
         return Err(invalid());
     }
-    Ok(root)
+    Ok(match root {
+        Some(root) => LooseDescriptor::Paged(root),
+        None => LooseDescriptor::Flat {
+            observation,
+            prefix,
+        },
+    })
 }
 
 /// Random-access plaintext through the indexed chunk tree, retaining one chunk.
@@ -610,7 +725,7 @@ pub(super) struct Data {
 }
 impl Data {
     pub async fn new(store: &ChunkedBlobStore, root: Root) -> io::Result<Self> {
-        if root.kind != CHUNKS {
+        if root.kind != PageKind::Chunks {
             return Err(invalid());
         }
         Ok(Self {
@@ -652,6 +767,28 @@ impl iroh_io::AsyncSliceReader for Data {
 mod tests {
     use super::*;
     use iroh_io::AsyncSliceReader;
+
+    /// Each kind keeps its stored byte through a descriptor, and a byte naming
+    /// no kind is rejected rather than decoded.
+    #[test]
+    fn page_kinds_keep_their_stored_bytes() {
+        let descriptor = |kind| Root {
+            kind,
+            height: 0,
+            span: 1,
+            hash: blake3::hash(b"page").into(),
+        };
+        for (kind, byte) in [(PageKind::Chunks, 0), (PageKind::Outboard, 1)] {
+            let bytes = descriptor(kind).encode();
+            assert_eq!(bytes[8], byte);
+            assert_eq!(Root::decode(&bytes).unwrap(), Some(descriptor(kind)));
+        }
+        let mut unknown = descriptor(PageKind::Chunks).encode();
+        for byte in [2, u8::MAX] {
+            unknown[8] = byte;
+            assert!(Root::decode(&unknown).is_err(), "kind byte {byte}");
+        }
+    }
 
     #[tokio::test]
     async fn chunk_tree_boundaries_share_unchanged_pages_and_bound_the_cache() {

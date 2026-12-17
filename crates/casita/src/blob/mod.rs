@@ -131,6 +131,12 @@ fn damaged_in_chain(error: &(dyn std::error::Error + 'static)) -> bool {
         if error.is::<BlobIntegrityError>() {
             return true;
         }
+        // I/O errors inside an HTTP transport failure describe the
+        // connection. Even an unexpected EOF here leaves damage unproven.
+        #[cfg(feature = "s3")]
+        if error.is::<object_store::client::HttpError>() {
+            return false;
+        }
         if let Some(decode) = error.downcast_ref::<bao_tree::io::DecodeError>()
             && !matches!(decode, bao_tree::io::DecodeError::Io(_))
         {
