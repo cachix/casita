@@ -3,6 +3,7 @@
 #[cfg(any(feature = "ssh", test))]
 use bytes::Bytes;
 
+use crate::binary::{ReadError, Reader, put_len_prefixed, put_u64};
 #[cfg(any(feature = "ssh", feature = "fuzzing", test))]
 use crate::object::ObjectRecord;
 #[cfg(any(feature = "ssh", test))]
@@ -84,7 +85,7 @@ pub fn encode_records(records: &[ObjectRecord]) -> Vec<u8> {
     output.extend_from_slice(RECORDS_MAGIC);
     put_u64(&mut output, records.len() as u64);
     for record in records {
-        put_bytes(&mut output, &record.encode());
+        put_len_prefixed(&mut output, &record.encode());
     }
     output
 }
@@ -97,7 +98,7 @@ pub fn decode_records(
     max_message_bytes: usize,
 ) -> Result<Vec<ObjectRecord>, TransferWireError> {
     check_message_limit(encoded, max_message_bytes)?;
-    let mut decoder = Decoder::new(encoded);
+    let mut decoder = decoder(encoded);
     decoder.magic(RECORDS_MAGIC)?;
     let count = decoder.count(max_records)?;
     let mut records = Vec::with_capacity(count.min(1024));
@@ -116,10 +117,10 @@ pub fn decode_records(
 pub(crate) fn encode_path_proof_request(root: &RootName, components: &[PathComponent]) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(PATH_PROOF_REQUEST_MAGIC);
-    put_bytes(&mut output, root.as_str().as_bytes());
+    put_len_prefixed(&mut output, root.as_str().as_bytes());
     put_u64(&mut output, components.len() as u64);
     for component in components {
-        put_bytes(&mut output, component.as_bytes());
+        put_len_prefixed(&mut output, component.as_bytes());
     }
     output
 }
@@ -130,7 +131,7 @@ pub(crate) fn decode_path_proof_request(
     encoded: &[u8],
 ) -> Result<(RootName, Vec<PathComponent>), TransferWireError> {
     check_message_limit(encoded, MAX_TRANSFER_REQUEST_BYTES)?;
-    let mut decoder = Decoder::new(encoded);
+    let mut decoder = decoder(encoded);
     decoder.magic(PATH_PROOF_REQUEST_MAGIC)?;
     let root = std::str::from_utf8(decoder.bytes(MAX_TRANSFER_REQUEST_BYTES)?)
         .map_err(|error| TransferWireError::Logical(error.to_string()))?;
@@ -155,12 +156,12 @@ pub(crate) fn encode_path_proof(proof: &PathProof) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(PATH_PROOF_MAGIC);
     output.extend_from_slice(proof.revision.as_bytes());
-    put_bytes(&mut output, proof.root_name.as_str().as_bytes());
-    put_bytes(&mut output, &proof.root.encode());
+    put_len_prefixed(&mut output, proof.root_name.as_str().as_bytes());
+    put_len_prefixed(&mut output, &proof.root.encode());
     put_u64(&mut output, proof.directories.len() as u64);
     for entry in &proof.directories {
-        put_bytes(&mut output, &entry.record.encode());
-        put_bytes(&mut output, &entry.payload);
+        put_len_prefixed(&mut output, &entry.record.encode());
+        put_len_prefixed(&mut output, &entry.payload);
     }
     output
 }
@@ -173,12 +174,9 @@ pub(crate) fn decode_path_proof(
     max_message_bytes: usize,
 ) -> Result<PathProof, TransferWireError> {
     check_message_limit(encoded, max_message_bytes)?;
-    let mut decoder = Decoder::new(encoded);
+    let mut decoder = decoder(encoded);
     decoder.magic(PATH_PROOF_MAGIC)?;
-    let revision: [u8; 32] = decoder
-        .take(32)?
-        .try_into()
-        .expect("the exact revision width was requested");
+    let revision: [u8; 32] = decoder.read_array()?;
     let root_name = std::str::from_utf8(decoder.bytes(max_message_bytes)?)
         .map_err(|error| TransferWireError::Logical(error.to_string()))?;
     let root_name = RootName::try_from(root_name)
@@ -208,7 +206,7 @@ pub fn encode_presence(entries: &[RecordPresence]) -> Vec<u8> {
     output.extend_from_slice(PRESENCE_MAGIC);
     put_u64(&mut output, entries.len() as u64);
     for entry in entries {
-        put_bytes(&mut output, &entry.key.encode());
+        put_len_prefixed(&mut output, &entry.key.encode());
         output.push(u8::from(entry.exact_record));
         output.push(u8::from(entry.payload));
     }
@@ -223,7 +221,7 @@ pub fn decode_presence(
     max_message_bytes: usize,
 ) -> Result<Vec<RecordPresence>, TransferWireError> {
     check_message_limit(encoded, max_message_bytes)?;
-    let mut decoder = Decoder::new(encoded);
+    let mut decoder = decoder(encoded);
     decoder.magic(PRESENCE_MAGIC)?;
     let count = decoder.count(max_entries)?;
     let mut entries = Vec::with_capacity(count.min(1024));
@@ -244,12 +242,12 @@ pub(super) fn encode_request(request: &TransferRequest) -> Vec<u8> {
     output.extend_from_slice(REQUEST_MAGIC);
     put_u64(&mut output, request.objects.len() as u64);
     for object in &request.objects {
-        put_bytes(&mut output, &object.key.encode());
+        put_len_prefixed(&mut output, &object.key.encode());
         output.push(u8::from(object.recursive));
     }
     put_u64(&mut output, request.roots.len() as u64);
     for root in &request.roots {
-        put_bytes(
+        put_len_prefixed(
             &mut output,
             &RootRecord::new(root.name.clone(), root.target.clone()).encode(),
         );
@@ -259,7 +257,7 @@ pub(super) fn encode_request(request: &TransferRequest) -> Vec<u8> {
 
 pub(super) fn decode_request(encoded: &[u8]) -> Result<TransferRequest, TransferWireError> {
     check_message_limit(encoded, MAX_TRANSFER_REQUEST_BYTES)?;
-    let mut decoder = Decoder::new(encoded);
+    let mut decoder = decoder(encoded);
     decoder.magic(REQUEST_MAGIC)?;
     let object_count = decoder.count(MAX_TRANSFER_REQUEST_OBJECTS)?;
     let mut objects = Vec::with_capacity(object_count.min(1024));
@@ -307,31 +305,28 @@ pub(super) fn encode_progress(progress: &TransferProgress) -> Vec<u8> {
             RequestedStatus::Complete(key) => (3, key),
         };
         output.push(tag);
-        put_bytes(&mut output, &key.encode());
+        put_len_prefixed(&mut output, &key.encode());
     }
     output
 }
 
 pub(super) fn decode_progress(encoded: &[u8]) -> Result<TransferProgress, TransferWireError> {
     check_message_limit(encoded, MAX_TRANSFER_REQUEST_BYTES)?;
-    let mut decoder = Decoder::new(encoded);
+    let mut decoder = decoder(encoded);
     decoder.magic(PROGRESS_MAGIC)?;
-    let revision: [u8; 32] = decoder
-        .take(32)?
-        .try_into()
-        .expect("the exact revision width was requested");
+    let revision: [u8; 32] = decoder.read_array()?;
     let destination_revision = RepositoryRevision::from_bytes(revision);
-    let published_objects = decoder.u64()?;
-    let payloads_sent = decoder.u64()?;
-    let payloads_reused = decoder.u64()?;
-    let chunks_sent = decoder.u64()?;
-    let chunks_reused = decoder.u64()?;
-    let slice_copy_bytes = decoder.u64()?;
-    let slice_literal_bytes = decoder.u64()?;
+    let published_objects = decoder.read_u64()?;
+    let payloads_sent = decoder.read_u64()?;
+    let payloads_reused = decoder.read_u64()?;
+    let chunks_sent = decoder.read_u64()?;
+    let chunks_reused = decoder.read_u64()?;
+    let slice_copy_bytes = decoder.read_u64()?;
+    let slice_literal_bytes = decoder.read_u64()?;
     let status_count = decoder.count(MAX_TRANSFER_REQUEST_OBJECTS)?;
     let mut requested = Vec::with_capacity(status_count.min(1024));
     for _ in 0..status_count {
-        let tag = decoder.byte()?;
+        let tag = decoder.read_u8()?;
         let key = decode_key(decoder.bytes(MAX_TRANSFER_REQUEST_BYTES)?)?;
         requested.push(match tag {
             0 => RequestedStatus::Missing(key),
@@ -370,67 +365,33 @@ fn check_message_limit(encoded: &[u8], limit: usize) -> Result<(), TransferWireE
     }
 }
 
-fn put_u64(output: &mut Vec<u8>, value: u64) {
-    output.extend_from_slice(&value.to_le_bytes());
+fn decoder(input: &[u8]) -> Reader<'_, TransferWireError> {
+    Reader::new(input, |error| match error {
+        ReadError::UnexpectedEof => TransferWireError::Truncated,
+        ReadError::LengthOverflow => TransferWireError::LengthOverflow,
+        ReadError::TrailingBytes => TransferWireError::TrailingBytes,
+    })
 }
 
-fn put_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
-    put_u64(output, bytes.len() as u64);
-    output.extend_from_slice(bytes);
-}
-
-struct Decoder<'a> {
-    input: &'a [u8],
-    cursor: usize,
-}
-
-impl<'a> Decoder<'a> {
-    fn new(input: &'a [u8]) -> Self {
-        Self { input, cursor: 0 }
-    }
-
+impl<'a> Reader<'a, TransferWireError> {
     fn magic(&mut self, expected: &[u8]) -> Result<(), TransferWireError> {
-        if self.take(expected.len())? != expected {
+        if self.read(expected.len())? != expected {
             return Err(TransferWireError::InvalidMagic);
         }
         Ok(())
     }
 
-    fn take(&mut self, len: usize) -> Result<&'a [u8], TransferWireError> {
-        let end = self
-            .cursor
-            .checked_add(len)
-            .ok_or(TransferWireError::LengthOverflow)?;
-        let bytes = self
-            .input
-            .get(self.cursor..end)
-            .ok_or(TransferWireError::Truncated)?;
-        self.cursor = end;
-        Ok(bytes)
-    }
-
-    fn byte(&mut self) -> Result<u8, TransferWireError> {
-        Ok(self.take(1)?[0])
-    }
-
     fn boolean(&mut self) -> Result<bool, TransferWireError> {
-        match self.byte()? {
+        match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
             byte => Err(TransferWireError::InvalidBoolean(byte)),
         }
     }
 
-    fn u64(&mut self) -> Result<u64, TransferWireError> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?
-                .try_into()
-                .expect("the exact integer width was requested"),
-        ))
-    }
-
     fn count(&mut self, limit: usize) -> Result<usize, TransferWireError> {
-        let count = usize::try_from(self.u64()?).map_err(|_| TransferWireError::LengthOverflow)?;
+        let count =
+            usize::try_from(self.read_u64()?).map_err(|_| TransferWireError::LengthOverflow)?;
         if count > limit {
             return Err(TransferWireError::LengthLimit {
                 actual: count,
@@ -442,15 +403,7 @@ impl<'a> Decoder<'a> {
 
     fn bytes(&mut self, limit: usize) -> Result<&'a [u8], TransferWireError> {
         let len = self.count(limit)?;
-        self.take(len)
-    }
-
-    fn finish(self) -> Result<(), TransferWireError> {
-        if self.cursor == self.input.len() {
-            Ok(())
-        } else {
-            Err(TransferWireError::TrailingBytes)
-        }
+        self.read(len)
     }
 }
 
@@ -495,6 +448,26 @@ mod tests {
         assert_eq!(
             TransferProgress::decode(&progress.encode()).unwrap(),
             progress
+        );
+    }
+
+    #[test]
+    fn request_checks_declared_limits_before_reading_the_field() {
+        let mut encoded = REQUEST_MAGIC.to_vec();
+        encoded.extend_from_slice(&1u64.to_le_bytes());
+        let actual = MAX_TRANSFER_REQUEST_BYTES + 1;
+        encoded.extend_from_slice(&(actual as u64).to_le_bytes());
+        assert_eq!(
+            decode_request(&encoded).unwrap_err(),
+            TransferWireError::LengthLimit {
+                actual,
+                limit: MAX_TRANSFER_REQUEST_BYTES,
+            }
+        );
+        encoded.pop();
+        assert_eq!(
+            decode_request(&encoded).unwrap_err(),
+            TransferWireError::Truncated
         );
     }
 

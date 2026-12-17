@@ -14,6 +14,21 @@ const EXEC: &[u8] = include_bytes!("../../tests/fixtures/nar/hello-executable.na
 #[path = "tests/invalidation_recovery.rs"]
 mod invalidation_recovery;
 
+#[test]
+fn association_checks_both_fact_lengths_before_accepting_a_record() {
+    let facts = Facts {
+        size: 42,
+        values: BTreeMap::from([(vec![0, 2], vec![7; 32])]),
+    };
+    let encoded = facts.encode();
+    for end in 0..encoded.len() {
+        assert!(Facts::decode(&encoded[..end]).is_err());
+    }
+    let decoded = Facts::decode(&encoded).unwrap();
+    assert_eq!(decoded.size, facts.size);
+    assert_eq!(decoded.values, facts.values);
+}
+
 /// Store-path hash parts, the only reference needles Nix looks for.
 const NAME_HASH: &str = "dc04vv14dak1c1r48qa0m23vr9jy8sm0";
 const CONTENT_HASH: &str = "zc842j0rz61mjsp3h3wp5ly71ak6qgdn";

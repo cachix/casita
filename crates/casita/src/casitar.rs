@@ -5,6 +5,7 @@
 //! adapters. Repository traversal, namespace verification, and final root
 //! mutation remain higher-level workflows.
 
+use crate::binary::{ReadError, Reader, put_len_prefixed, put_u64};
 use crate::{BlobId, Digest, ObjectKey, ObjectRecord};
 
 #[cfg(feature = "native")]
@@ -78,10 +79,10 @@ impl CasitarHeader {
             .expect("a constructed Casitar header has a representable length");
         let mut encoded = Vec::with_capacity(PROLOGUE_BYTES + body_len);
         encoded.extend_from_slice(CASITAR_MAGIC);
-        encoded.extend_from_slice(&(body_len as u64).to_le_bytes());
-        encoded.extend_from_slice(&(self.roots.len() as u64).to_le_bytes());
+        put_u64(&mut encoded, body_len as u64);
+        put_u64(&mut encoded, self.roots.len() as u64);
         for root in &self.roots {
-            put_bytes(&mut encoded, &root.encode());
+            put_len_prefixed(&mut encoded, &root.encode());
         }
         encoded
     }
@@ -94,26 +95,13 @@ impl CasitarHeader {
         if encoded.len() < PROLOGUE_BYTES {
             return Err(CasitarError::Truncated);
         }
-        if &encoded[..CASITAR_MAGIC.len()] != CASITAR_MAGIC {
+        let mut archive = reader(encoded);
+        if archive.read(CASITAR_MAGIC.len())? != CASITAR_MAGIC {
             return Err(CasitarError::InvalidMagic);
         }
-
-        let declared = u64::from_le_bytes(
-            encoded[CASITAR_MAGIC.len()..PROLOGUE_BYTES]
-                .try_into()
-                .expect("the prologue contains an exact u64"),
-        );
-        check_limit("header bytes", declared, MAX_CASITAR_HEADER_BYTES)?;
-        let body_len = usize::try_from(declared).map_err(|_| CasitarError::LengthOverflow)?;
-        let end = PROLOGUE_BYTES
-            .checked_add(body_len)
-            .ok_or(CasitarError::LengthOverflow)?;
-        if encoded.len() < end {
-            return Err(CasitarError::Truncated);
-        }
-
-        let mut decoder = Decoder::new(&encoded[PROLOGUE_BYTES..end]);
-        let count = decoder.u64()?;
+        let body = read_bounded(&mut archive, "header bytes", MAX_CASITAR_HEADER_BYTES)?;
+        let mut decoder = reader(body);
+        let count = decoder.read_u64()?;
         check_limit("root count", count, MAX_CASITAR_ROOTS)?;
         let count = usize::try_from(count).map_err(|_| CasitarError::LengthOverflow)?;
         if count == 0 {
@@ -122,15 +110,19 @@ impl CasitarHeader {
 
         let mut roots = Vec::with_capacity(count.min(1_024));
         for _ in 0..count {
-            let root = ObjectKey::decode(decoder.bytes(MAX_OBJECT_KEY_BYTES)?)
-                .map_err(|error| CasitarError::Logical(error.to_string()))?;
+            let root = ObjectKey::decode(read_bounded(
+                &mut decoder,
+                "embedded value bytes",
+                MAX_OBJECT_KEY_BYTES,
+            )?)
+            .map_err(|error| CasitarError::Logical(error.to_string()))?;
             if roots.last().is_some_and(|previous| previous >= &root) {
                 return Err(CasitarError::NonCanonicalRoots);
             }
             roots.push(root);
         }
         decoder.finish()?;
-        Ok((Self { roots }, end))
+        Ok((Self { roots }, encoded.len() - archive.remaining()))
     }
 }
 
@@ -162,7 +154,7 @@ impl CasitarFrameHeader {
                 let mut encoded = Vec::with_capacity(PAYLOAD_FRAME_HEADER_BYTES);
                 encoded.push(TAG_PAYLOAD);
                 encoded.extend_from_slice(payload.digest().as_bytes());
-                encoded.extend_from_slice(&size.to_le_bytes());
+                put_u64(&mut encoded, *size);
                 Ok(encoded)
             }
             Self::Record(record) => {
@@ -174,8 +166,7 @@ impl CasitarFrameHeader {
                 )?;
                 let mut encoded = Vec::with_capacity(RECORD_FRAME_PREFIX_BYTES + record.len());
                 encoded.push(TAG_RECORD);
-                encoded.extend_from_slice(&(record.len() as u64).to_le_bytes());
-                encoded.extend_from_slice(&record);
+                put_len_prefixed(&mut encoded, &record);
                 Ok(encoded)
             }
         }
@@ -187,50 +178,22 @@ impl CasitarFrameHeader {
     /// plaintext body. The caller must read or skip exactly the declared size
     /// before decoding the next frame.
     pub fn decode_prefix(encoded: &[u8]) -> Result<(Self, usize), CasitarError> {
-        let Some(&tag) = encoded.first() else {
-            return Err(CasitarError::Truncated);
-        };
-        match tag {
-            TAG_END => Ok((Self::End, 1)),
-            TAG_PAYLOAD => {
-                if encoded.len() < PAYLOAD_FRAME_HEADER_BYTES {
-                    return Err(CasitarError::Truncated);
-                }
-                let payload = BlobId::new(
-                    Digest::try_from(&encoded[1..33])
-                        .expect("the payload frame requests exactly one digest"),
-                );
-                let size = u64::from_le_bytes(
-                    encoded[33..41]
-                        .try_into()
-                        .expect("the payload frame requests exactly one u64"),
-                );
-                Ok((Self::Payload { payload, size }, PAYLOAD_FRAME_HEADER_BYTES))
-            }
+        let mut frame = reader(encoded);
+        let header = match frame.read_u8()? {
+            TAG_END => Self::End,
+            TAG_PAYLOAD => Self::Payload {
+                payload: BlobId::new(Digest::from(frame.read_array::<32>()?)),
+                size: frame.read_u64()?,
+            },
             TAG_RECORD => {
-                if encoded.len() < RECORD_FRAME_PREFIX_BYTES {
-                    return Err(CasitarError::Truncated);
-                }
-                let declared = u64::from_le_bytes(
-                    encoded[1..9]
-                        .try_into()
-                        .expect("the record frame requests exactly one u64"),
-                );
-                check_limit("record bytes", declared, MAX_CASITAR_RECORD_BYTES)?;
-                let record_len =
-                    usize::try_from(declared).map_err(|_| CasitarError::LengthOverflow)?;
-                let end = RECORD_FRAME_PREFIX_BYTES
-                    .checked_add(record_len)
-                    .ok_or(CasitarError::LengthOverflow)?;
-                if encoded.len() < end {
-                    return Err(CasitarError::Truncated);
-                }
-                let record = ObjectRecord::decode(&encoded[RECORD_FRAME_PREFIX_BYTES..end])
+                let bytes = read_bounded(&mut frame, "record bytes", MAX_CASITAR_RECORD_BYTES)?;
+                let record = ObjectRecord::decode(bytes)
                     .map_err(|error| CasitarError::Logical(error.to_string()))?;
-                Ok((Self::Record(record), end))
+                Self::Record(record)
             }
-            other => Err(CasitarError::InvalidFrameTag(other)),
-        }
+            other => return Err(CasitarError::InvalidFrameTag(other)),
+        };
+        Ok((header, encoded.len() - frame.remaining()))
     }
 }
 
@@ -305,59 +268,22 @@ fn check_limit(field: &'static str, actual: u64, limit: usize) -> Result<(), Cas
     }
 }
 
-fn put_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
-    output.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    output.extend_from_slice(bytes);
+fn reader(encoded: &[u8]) -> Reader<'_, CasitarError> {
+    Reader::new(encoded, |error| match error {
+        ReadError::UnexpectedEof => CasitarError::Truncated,
+        ReadError::LengthOverflow => CasitarError::LengthOverflow,
+        ReadError::TrailingBytes => CasitarError::TrailingHeaderBytes,
+    })
 }
 
-struct Decoder<'a> {
-    encoded: &'a [u8],
-    position: usize,
-}
-
-impl<'a> Decoder<'a> {
-    fn new(encoded: &'a [u8]) -> Self {
-        Self {
-            encoded,
-            position: 0,
-        }
-    }
-
-    fn read(&mut self, length: usize) -> Result<&'a [u8], CasitarError> {
-        let end = self
-            .position
-            .checked_add(length)
-            .ok_or(CasitarError::LengthOverflow)?;
-        if end > self.encoded.len() {
-            return Err(CasitarError::Truncated);
-        }
-        let value = &self.encoded[self.position..end];
-        self.position = end;
-        Ok(value)
-    }
-
-    fn u64(&mut self) -> Result<u64, CasitarError> {
-        Ok(u64::from_le_bytes(
-            self.read(8)?
-                .try_into()
-                .expect("eight bytes were requested"),
-        ))
-    }
-
-    fn bytes(&mut self, limit: usize) -> Result<&'a [u8], CasitarError> {
-        let length = self.u64()?;
-        check_limit("embedded value bytes", length, limit)?;
-        let length = usize::try_from(length).map_err(|_| CasitarError::LengthOverflow)?;
-        self.read(length)
-    }
-
-    fn finish(self) -> Result<(), CasitarError> {
-        if self.position == self.encoded.len() {
-            Ok(())
-        } else {
-            Err(CasitarError::TrailingHeaderBytes)
-        }
-    }
+fn read_bounded<'a>(
+    reader: &mut Reader<'a, CasitarError>,
+    field: &'static str,
+    limit: usize,
+) -> Result<&'a [u8], CasitarError> {
+    let length = reader.read_u64()?;
+    check_limit(field, length, limit)?;
+    reader.read(usize::try_from(length).map_err(|_| CasitarError::LengthOverflow)?)
 }
 
 #[cfg(test)]

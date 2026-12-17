@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
+use crate::binary::{ReadError, Reader, put_len_prefixed, put_u64};
 use crate::blob::BlobStore;
 use crate::directory::Directory;
 use crate::metadata::MetadataStore;
@@ -2170,44 +2171,33 @@ fn encode_selection(selection: &TransferSelection) -> Result<Vec<u8>, TransferEr
     };
     let keys = encode_object_keys(objects)?;
     let mut body = Vec::new();
-    body.extend_from_slice(&(keys.len() as u64).to_le_bytes());
-    body.extend_from_slice(&keys);
-    body.extend_from_slice(&(roots.len() as u64).to_le_bytes());
+    put_len_prefixed(&mut body, &keys);
+    put_u64(&mut body, roots.len() as u64);
     for root in roots {
-        body.extend_from_slice(&(root.as_str().len() as u64).to_le_bytes());
-        body.extend_from_slice(root.as_str().as_bytes());
+        put_len_prefixed(&mut body, root.as_str().as_bytes());
     }
     Ok(body)
-}
-
-fn take_selection_bytes<'a>(body: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], String> {
-    let len = usize::try_from(take_u64(body, cursor)?).map_err(|_| "selection length overflows")?;
-    let end = cursor
-        .checked_add(len)
-        .ok_or("selection length overflows")?;
-    let bytes = body.get(*cursor..end).ok_or("truncated selection")?;
-    *cursor = end;
-    Ok(bytes)
 }
 
 fn decode_selection(body: &[u8]) -> Result<TransferSelection, String> {
     if body.len() > MAX_CONTROL_FRAME {
         return Err("selection exceeds frame limit".into());
     }
-    let mut cursor = 0;
-    let objects = decode_object_keys(take_selection_bytes(body, &mut cursor)?)?;
-    let count =
-        usize::try_from(take_u64(body, &mut cursor)?).map_err(|_| "selection count overflows")?;
+    let mut reader = Reader::new(body, |error| match error {
+        ReadError::UnexpectedEof => "truncated selection",
+        ReadError::LengthOverflow => "selection length overflows",
+        ReadError::TrailingBytes => "trailing selection bytes",
+    });
+    let objects = decode_object_keys(reader.read_len_prefixed()?)?;
+    let count = usize::try_from(reader.read_u64()?).map_err(|_| "selection count overflows")?;
     if count > MAX_TRANSFER_REQUEST_OBJECTS.saturating_sub(objects.len()) {
         return Err("selection has too many entries".into());
     }
     let mut roots = Vec::new();
     for _ in 0..count {
-        roots.push(decode_root_name(take_selection_bytes(body, &mut cursor)?)?);
+        roots.push(decode_root_name(reader.read_len_prefixed()?)?);
     }
-    if cursor != body.len() {
-        return Err("trailing selection bytes".into());
-    }
+    reader.finish()?;
     let selection = TransferSelection::Selected { objects, roots };
     selection.validate().map_err(|error| error.to_string())?;
     Ok(selection)
@@ -2221,11 +2211,9 @@ fn encode_object_keys(keys: &[ObjectKey]) -> Result<Vec<u8>, TransferError> {
         )));
     }
     let mut encoded = Vec::new();
-    encoded.extend_from_slice(&(keys.len() as u64).to_le_bytes());
+    put_u64(&mut encoded, keys.len() as u64);
     for key in keys {
-        let key = key.encode();
-        encoded.extend_from_slice(&(key.len() as u64).to_le_bytes());
-        encoded.extend_from_slice(&key);
+        put_len_prefixed(&mut encoded, &key.encode());
         if encoded.len() > MAX_CONTROL_FRAME {
             return Err(TransferError::SourceTransport(format!(
                 "object batch exceeds {MAX_CONTROL_FRAME} bytes"
@@ -2236,9 +2224,12 @@ fn encode_object_keys(keys: &[ObjectKey]) -> Result<Vec<u8>, TransferError> {
 }
 
 fn decode_object_keys(encoded: &[u8]) -> Result<Vec<ObjectKey>, String> {
-    let mut cursor = 0usize;
-    let count = take_u64(encoded, &mut cursor)?;
-    let count = usize::try_from(count).map_err(|_| "object batch count overflows".to_owned())?;
+    let mut reader = Reader::new(encoded, |error| match error {
+        ReadError::UnexpectedEof => "truncated object-key batch",
+        ReadError::LengthOverflow => "object key length overflows this platform",
+        ReadError::TrailingBytes => "trailing bytes after object-key batch",
+    });
+    let count = usize::try_from(reader.read_u64()?).map_err(|_| "object batch count overflows")?;
     if count > MAX_TRANSFER_REQUEST_OBJECTS {
         return Err(format!(
             "object batch has {count} keys, limit is {MAX_TRANSFER_REQUEST_OBJECTS}"
@@ -2246,35 +2237,10 @@ fn decode_object_keys(encoded: &[u8]) -> Result<Vec<ObjectKey>, String> {
     }
     let mut keys = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        let length = take_u64(encoded, &mut cursor)?;
-        let length = usize::try_from(length)
-            .map_err(|_| "object key length overflows this platform".to_owned())?;
-        let end = cursor
-            .checked_add(length)
-            .ok_or_else(|| "object key length overflows this platform".to_owned())?;
-        let key = encoded
-            .get(cursor..end)
-            .ok_or_else(|| "truncated object-key batch".to_owned())?;
-        keys.push(decode_key(key)?);
-        cursor = end;
+        keys.push(decode_key(reader.read_len_prefixed()?)?);
     }
-    if cursor != encoded.len() {
-        return Err("trailing bytes after object-key batch".to_owned());
-    }
+    reader.finish()?;
     Ok(keys)
-}
-
-fn take_u64(encoded: &[u8], cursor: &mut usize) -> Result<u64, String> {
-    let end = cursor
-        .checked_add(8)
-        .ok_or_else(|| "object batch length overflows this platform".to_owned())?;
-    let bytes: [u8; 8] = encoded
-        .get(*cursor..end)
-        .ok_or_else(|| "truncated object-key batch".to_owned())?
-        .try_into()
-        .expect("the exact integer width was checked");
-    *cursor = end;
-    Ok(u64::from_le_bytes(bytes))
 }
 
 async fn write_control(
@@ -2338,6 +2304,18 @@ pub enum SshTransportError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_uses_little_endian_lengths_and_an_embedded_key_batch() {
+        let selection = TransferSelection::Selected {
+            objects: Vec::new(),
+            roots: vec![RootName::try_from("main").unwrap()],
+        };
+        let expected = b"\x08\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
+                         \x01\0\0\0\0\0\0\0\x04\0\0\0\0\0\0\0main";
+        assert_eq!(encode_selection(&selection).unwrap(), expected);
+        assert_eq!(decode_selection(expected).unwrap(), selection);
+    }
+
     #[test]
     fn selection_frames_reject_truncation_trailing_bytes_and_excessive_counts() {
         let selection = TransferSelection::Selected {
