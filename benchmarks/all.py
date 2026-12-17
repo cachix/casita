@@ -107,6 +107,10 @@ SMOKE = {
     "s3-pack-index": ["--files", "128", "--targets-mib", "1"],
     "s3-pack-gc": ["--targets-mib", "1", "--dead-percent", "10,100"],
     "s3-path-transfer": ["--depths", "0,4", "--subtree-files", "1,64", "--cache-mib", "0,64", "--rtt-ms", "0,20", "--transports", "direct-s3,atomic-rpc", "--max-rpc-requests", "5"],
+    "collection-phases": ["--profile", "smoke"],
+    "collection-reuse": ["--profile", "smoke"],
+    "spill-phases": ["--profile", "smoke"],
+    "graph-fanout": ["--profile", "smoke"],
     "graph-traversal": ["--profile", "smoke", "--spill-thresholds", "4,1024,250000"],
     "git-scale": ["--profile", "smoke"],
     "gix-odb": ["--profile", "smoke"],
@@ -209,7 +213,7 @@ def build_binaries(output, build_dir, selected=None):
                     continue
                 target = artifact["target"]
                 name = "casita-lib-test" if target["kind"] == ["lib"] else target["name"]
-                if name not in {"casita", "casita-lib-test", *CORE_BENCHES, *integration_probe_names(), "online_holds", "retained_readers", "transfer_holds", "root_prefix", "gix_odb", "pack_index_rustfs", "pack_gc_rustfs", "s3_path_transfer", "git_fetch_s3", "git_pack_cached", "pack_cache_network"}:
+                if name not in {"casita", "casita-lib-test", *CORE_BENCHES, *integration_probe_names(), "online_holds", "retained_readers", "transfer_holds", "root_prefix", "gix_odb", "collection_reuse", "pack_index_rustfs", "pack_gc_rustfs", "s3_path_transfer", "git_fetch_s3", "git_pack_cached", "pack_cache_network"}:
                     continue
                 path = destination / name
                 if name in artifacts:

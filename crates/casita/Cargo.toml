@@ -295,6 +295,10 @@ harness = false
 required-features = ["ssh", "experimental"]
 
 [[example]]
+name = "collection_reuse"
+required-features = ["native", "experimental"]
+
+[[example]]
 name = "s3_path_transfer"
 required-features = ["s3", "experimental"]
 
