@@ -198,6 +198,30 @@
       "gate": false
     },
     {
+      "id": "objects",
+      "measure": "objects",
+      "unit": "objects",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
+      "id": "reachable_source_bytes",
+      "measure": "git-reachable-source-bytes",
+      "unit": "bytes",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
+      "id": "new_source_bytes",
+      "measure": "git-new-source-bytes",
+      "unit": "bytes",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
       "id": "wall_seconds",
       "measure": "wall-seconds",
       "unit": "seconds",

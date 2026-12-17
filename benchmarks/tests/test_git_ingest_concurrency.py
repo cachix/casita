@@ -123,6 +123,16 @@ class GitIngestTests(unittest.TestCase):
             for row in walls:
                 self.assertEqual([value['status'] for value in row['values']], ['ok', 'ok'])
                 self.assertTrue(all(value['value'] > 0 for value in row['values']))
+            for metric, unit in [('objects', 'objects'), ('reachable_source_bytes', 'bytes'), ('new_source_bytes', 'bytes')]:
+                with self.subTest(metric=metric):
+                    rows = [row for row in report['rows'] if row['metric'] == metric]
+                    self.assertEqual(len(rows), len(expected))
+                    for row in rows:
+                        self.assertEqual((row['unit'], row['direction'], row['comparison'], row['gate']),
+                                         (unit, 'neutral', 'informational', False))
+                        before, after = [value['value'] for value in row['values']]
+                        self.assertGreater(before, 0)
+                        self.assertEqual(before, after)
 
     def test_reports_keep_blob_sizes_apart_and_reject_ambiguous_samples(self):
         base = dict(status='ok', implementation='casita', layout='delta', concurrency=16, max_buffered_bytes=67108864,
