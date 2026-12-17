@@ -318,6 +318,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   Casita processes can hold one database open concurrently. Handles in the
   same process share one lock claim. A conflicting lock or an exhausted
   claim range returns `MetadataError::ForeignSqliteLock` (`Busy`).
+- On Windows, Casita blocks deletion and renaming of the database and WAL
+  while they are open. Close SQLite tools before starting Casita. They can
+  still read, write or checkpoint live files.
 - On all platforms, Casita checks the database and WAL identities on open,
   around commits and before deleting payloads. Once it detects a missing or
   replaced file, existing handles to this database in the current process
