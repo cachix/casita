@@ -1,8 +1,8 @@
 //! Benchmark helper for `benchmark run s3-pack-index`.
 //!
-//! It creates a fresh RustFS bucket, imports one tree through the real S3/wal3
+//! It creates a fresh RustFS bucket, imports one tree through the real S3/s3wal
 //! profile, deletes the advisory pointer, then proves cold and warm reopens
-//! recover the catalog directly from WAL3 state.
+//! recover the catalog directly from s3wal state.
 
 #[cfg(not(feature = "s3"))]
 fn main() {
@@ -20,15 +20,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use casita::experimental::object_store::path::Path;
     use casita::experimental::object_store::{ObjectStore, ObjectStoreExt};
     use casita::experimental::{
-        ChunkedBlobStore, MetadataMutation, MetadataStore, Repository, RootName, Wal3MetadataStore,
-        Wal3ReadStats,
+        ChunkedBlobStore, MetadataMutation, MetadataStore, Repository, RootName,
+        S3WalMetadataStore, S3WalReadStats,
     };
-    use chroma_config::Configurable;
     use futures::TryStreamExt;
 
-    type S3Repository = Repository<ChunkedBlobStore, Wal3MetadataStore>;
+    type S3Repository = Repository<ChunkedBlobStore, S3WalMetadataStore>;
 
-    fn print_wal_stats(prefix: &str, stats: Wal3ReadStats) {
+    fn print_wal_stats(prefix: &str, stats: S3WalReadStats) {
         println!(
             "{prefix}-wal-writer-open-requests {}",
             stats.writer_open_requests
@@ -68,8 +67,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             stats.fragment_get_nanos
         );
         println!(
-            "{prefix}-wal-parquet-parse-nanos {}",
-            stats.parquet_parse_nanos
+            "{prefix}-wal-fragment-parse-nanos {}",
+            stats.fragment_parse_nanos
         );
         println!(
             "{prefix}-wal-state-decode-nanos {}",
@@ -126,7 +125,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     async fn open_repository(
-        storage: Arc<chroma_storage::Storage>,
         bucket: &str,
         endpoint: &str,
         prefix: &str,
@@ -142,18 +140,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .with_allow_http(true)
             .with_checksum_algorithm(casita::experimental::object_store::aws::Checksum::SHA256)
             .build()?;
+        let objects = Arc::new(objects);
         let started = Instant::now();
-        let state = Wal3MetadataStore::open(storage, format!("{prefix}/state"), writer)
+        let state = S3WalMetadataStore::open(objects.clone(), format!("{prefix}/state"), writer)
             .await
             .map_err(std::io::Error::other)?;
         let state_elapsed = started.elapsed();
         let snapshot = state.opened_snapshot();
         let catalog = snapshot
             .payload_catalog()
-            .ok_or("WAL3 state does not contain a payload catalog")?;
+            .ok_or("s3wal state does not contain a payload catalog")?;
         let started = Instant::now();
         let payloads = ChunkedBlobStore::packed_with_catalog(
-            Arc::new(objects),
+            objects.clone(),
             Path::from(format!("{prefix}/payloads")),
             casita::experimental::DEFAULT_AVG_CHUNK_SIZE,
             casita::experimental::PackOptions {
@@ -217,31 +216,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .bucket(&bucket)
         .send()
         .await?;
-    let storage_config =
-        chroma_storage::config::StorageConfig::S3(chroma_storage::S3StorageConfig {
-            bucket: bucket.clone(),
-            credentials: chroma_storage::S3CredentialsConfig::Explicit {
-                access_key_id: "minio".to_owned(),
-                secret_access_key: "minio123".to_owned(),
-                session_token: None,
-                custom_endpoint: Some(endpoint.clone()),
-                region: "us-east-1".to_owned(),
-            },
-            ..Default::default()
-        });
-    let storage = Arc::new(chroma_storage::Storage::S3(
-        chroma_storage::S3Storage::try_from_config(
-            &storage_config,
-            &chroma_config::registry::Registry::default(),
-        )
-        .await
-        .map_err(|error| error.to_string())?,
-    ));
     let prefix = format!("pack-index/{writer}");
     let name = RootName::try_from("bench/current")?;
 
     let (repository, _, _) = open_repository(
-        storage.clone(),
         &bucket,
         &endpoint,
         &prefix,
@@ -292,7 +270,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let started = Instant::now();
     let (cold, cold_payload_nanos, cold_state_nanos) = open_repository(
-        storage.clone(),
         &bucket,
         &endpoint,
         &prefix,
@@ -327,7 +304,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let started = Instant::now();
     let (warm, warm_payload_nanos, warm_state_nanos) = open_repository(
-        storage,
         &bucket,
         &endpoint,
         &prefix,

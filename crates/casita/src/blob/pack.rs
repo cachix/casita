@@ -9843,7 +9843,7 @@ mod tests {
         );
         // Model the prepare/commit boundary: mutations above are absorbed by
         // the new base, while a write racing after preparation must remain in
-        // the local overlay for the following WAL3 revision.
+        // the local overlay for the following s3wal revision.
         let _absorbed = std::mem::take(&mut *writer.pending_catalog.lock().unwrap());
         let (later, later_bytes) = chunk(b"rebase post-prepare pack");
         writer

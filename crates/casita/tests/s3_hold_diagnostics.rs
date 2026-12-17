@@ -3,7 +3,7 @@
 #[path = "support/rustfs.rs"]
 mod rustfs;
 
-use casita::experimental::{DataPin, MetadataStore, PinResource, PinScope, Wal3MetadataStore};
+use casita::experimental::{DataPin, MetadataStore, PinResource, PinScope, S3WalMetadataStore};
 use std::collections::BTreeSet;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -14,7 +14,7 @@ fn abandoned_hold_owner() {
         return;
     };
     tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let state = Wal3MetadataStore::open_s3(
+        let state = S3WalMetadataStore::open_s3(
             "casita-application-test",
             "diagnostics/state",
             "diagnostic\nworker",

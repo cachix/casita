@@ -22,7 +22,7 @@ production-code accounting, backend controls and validation logs.
 
 ## Why every writer touches the shared object
 
-`Wal3MetadataStore::pin_store` constructs the Chroma-backed pin store at
+`S3WalMetadataStore::pin_store` returns the object-store pin ledger at
 `{prefix}/online-pins-v1`. `ObjectShardStorage` uses that same path. The key is
 repository scoped, not writer scoped. A writer name identifies diagnostic WAL
 ownership; it does not partition online protection. There can also be a separate
@@ -36,7 +36,7 @@ Changing only the key to include the writer name would destroy that arbitration.
 |---|---|---|
 | Mutation admission | `Repository::mutation_session`, `DataPinLease::try_acquire_kind` | Register a non-expiring staging pin before staging operations |
 | Snapshot admission | `pin_metadata_snapshot_kind` | Read candidate, register its generation/catalog/resources, reread and compare revision/resources before exposing it; discard and repeat if changed |
-| Metadata shard reads | `Wal3MetadataStore::pin_state_shards` | Register referenced metadata paths before reading, validate the manifest; not needed for an empty path set |
+| Metadata shard reads | `S3WalMetadataStore::pin_state_shards` | Register referenced metadata paths before reading, validate the manifest; not needed for an empty path set |
 | Payload and physical writes | `WritePins::run`, `DataPinLease::protect` | Confirm resource protection before storage I/O; tracked tasks retain ownership through cancellation |
 | Publication | `MutationSession::publish_inner_with_metadata` | Protect staged objects, links and new root targets, acquire a fresh pinned snapshot, check root expectations, verify closure, then commit |
 | Refresh or “renewal” | Snapshot/manifest admission loops | New admission and later release, not heartbeat renewal. Remote pins have no TTL and no periodic renewal task |
@@ -47,14 +47,14 @@ Relevant implementations:
 [lease lifetime and coalescing](../crates/casita/src/metadata/pins/runtime.rs),
 [pin state transitions](../crates/casita/src/metadata/pins.rs),
 [repository publication](../crates/casita/src/repository/mutation.rs),
-[WAL commit](../crates/casita/src/metadata/wal3.rs), and
-[shard maintenance barrier](../crates/casita/src/metadata/wal3_shard.rs).
+[WAL commit](../crates/casita/src/metadata/s3wal.rs), and
+[shard maintenance barrier](../crates/casita/src/metadata/s3wal_shard.rs).
 
 `attempt_edit` loads and decodes the **entire** inventory, applies the operation
 through `MemoryPinStore`, copies the resulting inventory, encodes/checksums it,
 and conditionally replaces the entire remote object. A lost CAS repeats the
 whole sequence against a fresh GET. There is no unconditional PUT fallback.
-Chroma's queue serializes one load/apply/PUT attempt per storage-client pointer
+The edit queue serializes one load/apply/PUT attempt per storage-client pointer
 and path. It releases the queue during conflict backoff. Independent processes
 have independent queues, so they still contend at the shared object.
 

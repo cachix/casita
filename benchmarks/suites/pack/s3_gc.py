@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the pack-GC density matrix against a local RustFS S3 endpoint.
 
-The Rust helper uses Casita's real S3 payload store and wal3 logical state.
+The Rust helper uses Casita's real S3 payload store and s3wal logical state.
 Every sample receives a fresh bucket, and RustFS data lives only for this run.
 """
 
@@ -61,11 +61,11 @@ def request_ledger(metrics: dict[str, int]) -> dict[str, int]:
         "wal_get": (
             metrics["gc_wal_writer_open_requests"]
             + metrics["gc_wal_manifest_load_requests"]
-            + metrics["gc_wal_manifest_refresh_requests"]
             + metrics["gc_wal_fragment_get_requests"]
             + metrics["gc_wal_logical_shard_get_requests"]
             + metrics["gc_wal_logical_shard_barrier_get_requests"]
         ),
+        "wal_head": metrics["gc_wal_manifest_refresh_requests"],
         "wal_put": (
             metrics["gc_wal_fragment_put_requests"]
             + metrics["gc_wal_manifest_put_requests"]
@@ -86,7 +86,8 @@ def request_budget_checks(
     ledger = request_ledger(metrics)
     measured = {
         "gc_wal_requests": (
-            ledger["wal_get"] + ledger["wal_put"] + ledger["wal_list"] + ledger["wal_delete"]
+            ledger["wal_get"] + ledger["wal_head"] + ledger["wal_put"]
+            + ledger["wal_list"] + ledger["wal_delete"]
         ),
         "gc_inventory_list_requests": (
             metrics["pack_gc_manifest_list_requests"]
@@ -253,7 +254,7 @@ def render_report(result: dict[str, object]) -> str:
     lines.extend(
         [
             "",
-            "Every sample uses the real S3 DeleteObjects/GET/PUT paths and wal3 state, performs zero survivor range reads, passes `fsck`, and verifies the retained closure.",
+            "Every sample uses the real S3 DeleteObjects/GET/PUT paths and s3wal state, performs zero survivor range reads, passes `fsck`, and verifies the retained closure.",
             "",
         ]
     )
@@ -261,10 +262,10 @@ def render_report(result: dict[str, object]) -> str:
         [
             "## Complete GC request ledger",
             "",
-            "The total includes payload inventory, reads, writes, deletes, the catalog publication, and wal3's state refresh, reload, and durable append.",
+            "The total includes payload inventory, reads, writes, deletes, the catalog publication, and s3wal's state refresh, reload, and durable append.",
             "",
-            "| Target | Requested dead | Total | Payload LIST | Payload GET | Payload PUT | Payload DELETE | wal3 GET | wal3 PUT | wal3 LIST | wal3 DELETE |",
-            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Target | Requested dead | Total | Payload LIST | Payload GET | Payload PUT | Payload DELETE | s3wal GET | s3wal HEAD | s3wal PUT | s3wal LIST | s3wal DELETE |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for (target, density), samples in sorted(grouped.items()):
@@ -277,7 +278,7 @@ def render_report(result: dict[str, object]) -> str:
             f"| {target} MiB | {density}% | {median_request('total'):g} | "
             f"{median_request('payload_list'):g} | {median_request('payload_get'):g} | "
             f"{median_request('payload_put'):g} | {median_request('payload_delete'):g} | "
-            f"{median_request('wal_get'):g} | {median_request('wal_put'):g} | "
+            f"{median_request('wal_get'):g} | {median_request('wal_head'):g} | {median_request('wal_put'):g} | "
             f"{median_request('wal_list'):g} | {median_request('wal_delete'):g} |"
         )
     lines.append("")
@@ -487,7 +488,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         }
                     )
         result: dict[str, object] = {
-            "result_schema": "casita.s3-pack-gc.v2",
+            "result_schema": "casita.s3-pack-gc.v3",
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "configuration": {
                 "endpoint": rustfs.endpoint,

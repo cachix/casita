@@ -126,6 +126,13 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Changed
 
+- The experimental S3 profile uses [s3wal](https://github.com/cachix/s3wal).
+  Existing wal3 logs require a fresh repository prefix and re-import with the
+  new binary. See [S3 maintenance](docs/src/content/docs/guides/s3-maintenance.md).
+  The experimental Rust API now accepts `Arc<dyn ObjectStore>` in
+  `S3WalMetadataStore::open`. The `wal3_config` and `wal3_storage` re-exports
+  have been removed.
+
 - Tar import accepts a `./` root directory and normalizes `.` components in
   member paths and hard link targets before detecting duplicates and conflicts.
 
@@ -172,7 +179,7 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   stored or staged Git blobs without opening their payloads.
 - Republishing objects or witnesses that already exist no longer rewrites
   them. Turso stores a new object's witness with its row and updates only
-  rows still unwitnessed; WAL3 deltas carry only objects and witnesses the
+  rows still unwitnessed; s3wal deltas carry only objects and witnesses the
   commit adds, so republished batches no longer re-encode into every later
   tail record.
 - A publication whose commit is refused by a concurrent change no longer
@@ -302,7 +309,7 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   replacement ranges outside the blob or beyond the integer limit.
 
 - Memory and SQLite now reject validation marks for missing objects with
-  `MissingObject`, matching WAL3 even when the commit sets no roots.
+  `MissingObject`, matching s3wal even when the commit sets no roots.
 
 - NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
   archive decoder occupied a blocking worker while waiting on the consumer,

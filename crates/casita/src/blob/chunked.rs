@@ -649,7 +649,7 @@ impl ChunkedBlobStore {
             if self.batch_depth.load(std::sync::atomic::Ordering::Acquire) > 0 {
                 return Ok(false);
             }
-            // A different S3/wal3 writer may have published a pack since this
+            // A different S3/s3wal writer may have published a pack since this
             // process opened. Refresh once so manifest-elided blobs become
             // visible cross-process without a per-chunk object request.
             packed.refresh().await?;

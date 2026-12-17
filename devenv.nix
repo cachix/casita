@@ -91,14 +91,11 @@ in
     pkgs.gnutar
     # Declare and resolve deployment credentials outside Casita's repository
     # graph. The application continues to consume the standard AWS environment
-    # contract, so both S3 clients receive one SecretSpec resolution.
+    # contract, so S3 uses the same SecretSpec resolution throughout.
     pkgs.secretspec
-    # The wal3 integration test starts this local S3-compatible server and
+    # The s3wal integration test starts this local S3-compatible server and
     # races independent Casita runners against its conditional manifest PUTs.
     rustfs
-    # wal3's currently in-tree Chroma dependency graph generates protobuf
-    # bindings while compiling `chroma-types`.
-    pkgs.protobuf
     # turso_sdk_kit invokes windres by name for Windows GNU builds.
     # Only the resource compiler needs MinGW's preprocessor on PATH.
     (pkgs.writeShellScriptBin "windres" ''

@@ -3,7 +3,7 @@
 //! Built-in raw blobs are complete by construction: publication stores no
 //! witness for them and incremental closure checks never reopen them. Imports
 //! publish blobs as filesystem-constructed closures, the path that formerly
-//! stored a witness per blob. Its batch sizes straddle the WAL3 tail limits
+//! stored a witness per blob. Its batch sizes straddle the s3wal tail limits
 //! that a 70-byte witness per blob would cross (about 700 and 1,100 blobs per
 //! batch), so a regression to stored witnesses shows up as extra checkpoints
 //! on one side of a boundary. Unrooted publication, which never stored blob
@@ -76,20 +76,20 @@ async fn measure<PS: BlobStore, SS: MetadataStore>(
     repository: &Repository<PS, SS>,
     blobs: usize,
     batch: usize,
-    after_phase: impl Fn(&str),
+    after_phase: impl AsyncFn(&str),
 ) {
     use BlobPublication::{Constructed, Unrooted};
     let (constructed, inserted) = publish_blobs(repository, 0..blobs, batch, Constructed).await;
     assert_eq!(inserted, blobs, "every constructed blob is new");
-    after_phase("constructed");
-    // An unchanged republication inserts nothing, so a WAL3 delta carries no
+    after_phase("constructed").await;
+    // An unchanged republication inserts nothing, so a s3wal delta carries no
     // object; the witness gate below covers the blobs' witnesses.
     let (republished, inserted) = publish_blobs(repository, 0..blobs, batch, Constructed).await;
     assert_eq!(inserted, 0, "republication must insert no objects");
-    after_phase("republished");
+    after_phase("republished").await;
     let (unrooted, inserted) = publish_blobs(repository, blobs..2 * blobs, batch, Unrooted).await;
     assert_eq!(inserted, blobs, "every unrooted blob is new");
-    after_phase("unrooted");
+    after_phase("unrooted").await;
 
     let snapshot = repository.metadata().snapshot().await.unwrap();
     assert!(
@@ -162,24 +162,6 @@ async fn measure<PS: BlobStore, SS: MetadataStore>(
     );
 }
 
-#[cfg(feature = "s3")]
-fn directory_bytes(path: &Path) -> u64 {
-    let mut total = 0;
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let entry = entry.unwrap();
-            let metadata = entry.metadata().unwrap();
-            if metadata.is_dir() {
-                pending.push(entry.path());
-            } else {
-                total += metadata.len();
-            }
-        }
-    }
-    total
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run through benchmark run raw-blob-closures"]
 async fn benchmark_raw_blob_closures() {
@@ -196,38 +178,40 @@ async fn benchmark_raw_blob_closures() {
             crate::MemoryBlobStore::new(),
             crate::MemoryMetadataStore::new().unwrap(),
         );
-        measure("memory", &repository, blobs, batch, |_| {}).await;
+        measure("memory", &repository, blobs, batch, async |_| {}).await;
 
         let directory = tempfile::tempdir().unwrap();
         let repository = Repository::local(directory.path()).await.unwrap();
-        measure("local", &repository, blobs, batch, |_| {}).await;
+        measure("local", &repository, blobs, batch, async |_| {}).await;
         repository.flush().await.unwrap();
         drop(repository);
 
         #[cfg(feature = "s3")]
         {
-            let directory = tempfile::tempdir().unwrap();
-            let storage = Arc::new(chroma_storage::Storage::Local(
-                chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-            ));
-            let state = crate::metadata::Wal3MetadataStore::open(storage, "probe/state", "probe")
-                .await
-                .unwrap();
+            let storage = Arc::new(object_store::memory::InMemory::new());
+            let state =
+                crate::metadata::S3WalMetadataStore::open(storage.clone(), "probe/state", "probe")
+                    .await
+                    .unwrap();
             let repository = Repository::new(crate::MemoryBlobStore::new(), state);
-            let path = directory.path().to_path_buf();
-            let stats = |phase: &str| {
+            let stats = async |phase: &str| {
+                use futures::TryStreamExt;
+                use object_store::ObjectStore;
+                let storage_bytes = storage
+                    .list(None)
+                    .try_fold(0u64, |sum, meta| async move { Ok(sum + meta.size) })
+                    .await
+                    .unwrap();
                 let read = repository.metadata().read_stats();
                 println!(
-                    "wal3_b{batch}_{phase}_fragment_puts {} wal3_b{batch}_{phase}_shard_puts {} \
-                     wal3_b{batch}_{phase}_storage_bytes {}",
-                    read.fragment_put_requests,
-                    read.logical_shard_put_requests,
-                    directory_bytes(&path)
+                    "s3wal_b{batch}_{phase}_fragment_puts {} s3wal_b{batch}_{phase}_shard_puts {} \
+                     s3wal_b{batch}_{phase}_storage_bytes {}",
+                    read.fragment_put_requests, read.logical_shard_put_requests, storage_bytes
                 );
                 repository.metadata().reset_read_stats();
             };
             repository.metadata().reset_read_stats();
-            measure("wal3", &repository, blobs, batch, stats).await;
+            measure("s3wal", &repository, blobs, batch, stats).await;
         }
     }
     crate::flush_repository_leases().await.unwrap();

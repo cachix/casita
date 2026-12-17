@@ -1,4 +1,4 @@
-//! Immutable, content-addressed logical-state shards for WAL3 checkpoints.
+//! Immutable, content-addressed logical-state shards for s3wal checkpoints.
 //!
 //! Object and named-root shards preserve canonical order so complete
 //! inventories can concatenate them without a global merge. Object shards
@@ -7,14 +7,15 @@
 //! [`OBJECT_BLOCK_ENTRIES`] records.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::future::Future;
 use std::io;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use chroma_storage::{ETag, GetOptions, PutMode, PutOptions, Storage, StorageError};
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::{
+    Error as StorageError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path,
+};
 
 use crate::Digest;
 use crate::metadata::MetadataError;
@@ -109,10 +110,10 @@ struct BarrierState {
 pub(super) struct ShardBarrierLease {
     generation: u64,
     token: [u8; 32],
-    etag: Option<ETag>,
+    etag: Option<UpdateVersion>,
 }
 
-/// Cumulative immutable-state shard work for one WAL3 handle.
+/// Cumulative immutable-state shard work for one s3wal handle.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct ObjectShardStats {
     pub(super) get_requests: u64,
@@ -137,15 +138,16 @@ struct ObjectShardMetrics {
     delete_requests: AtomicU64,
 }
 
-/// Immutable object shards below one WAL3 repository prefix.
+/// Immutable object shards below one s3wal repository prefix.
 ///
 /// A point lookup downloads a complete shard on the first access. This keeps
 /// cold S3 lookup cost to one request; subsequent records in that shard are
 /// served by a strictly byte-bounded local cache.
 #[derive(Clone)]
 pub(super) struct ObjectShardStorage {
-    storage: Arc<Storage>,
-    prefix: Arc<str>,
+    storage: Arc<dyn ObjectStore>,
+    prefix: Arc<Path>,
+    pub(super) pins: Arc<dyn super::PinStore>,
     cache: Arc<Mutex<ShardCache>>,
     metrics: Arc<ObjectShardMetrics>,
     // Only operation-scoped clones carry this cell. Cached metadata views and
@@ -169,11 +171,22 @@ struct ShardCache {
     recency: VecDeque<Digest>,
 }
 
+// Listed keys and pin resources already contain the literal repository
+// prefix. Path::from would percent-encode it again during recovery.
+fn shard_location(key: &str) -> Result<Path, MetadataError> {
+    Path::parse(key)
+        .map_err(|error| MetadataError::Corruption(format!("invalid shard key: {error}")))
+}
+
 impl ObjectShardStorage {
-    pub(super) fn new(storage: Arc<Storage>, prefix: String, cache_bytes: usize) -> Self {
+    pub(super) fn new(storage: Arc<dyn ObjectStore>, prefix: Path, cache_bytes: usize) -> Self {
         Self {
+            pins: Arc::new(super::ObjectPinStore::new(
+                storage.clone(),
+                prefix.clone().join("online-pins-v1"),
+            )),
             storage,
-            prefix: prefix.trim_end_matches('/').to_owned().into(),
+            prefix: Arc::new(prefix),
             cache: Arc::new(Mutex::new(ShardCache::new(cache_bytes))),
             metrics: Arc::new(ObjectShardMetrics::default()),
             write_pin: None,
@@ -194,10 +207,7 @@ impl ObjectShardStorage {
             || MetadataError::Transient("metadata write path is claimed for deletion".into());
         let acquire = || async {
             super::DataPinLease::try_acquire(
-                super::pins::chroma_pin_store(
-                    self.storage.clone(),
-                    format!("{}/online-pins-v1", self.prefix),
-                ),
+                self.pins.clone(),
                 super::DataPin {
                     scope: super::PinScope::Metadata,
                     catalog: None,
@@ -285,10 +295,7 @@ impl ObjectShardStorage {
                 mode: BarrierMode::Idle,
                 token: [0; 32],
             };
-            return match self
-                .put_barrier(&idle, PutMode::IfMatch(etag.clone()))
-                .await
-            {
+            return match self.put_barrier(&idle, PutMode::Update(etag.clone())).await {
                 Ok(_) | Err(MetadataError::Transient(_)) => Ok(()),
                 Err(error) => Err(error),
             };
@@ -303,7 +310,7 @@ impl ObjectShardStorage {
                 mode: BarrierMode::Idle,
                 token: [0; 32],
             };
-            match self.put_barrier(&idle, PutMode::IfMatch(etag)).await {
+            match self.put_barrier(&idle, PutMode::Update(etag)).await {
                 Ok(_) => return Ok(()),
                 Err(MetadataError::Transient(_)) => continue,
                 Err(error) => return Err(error),
@@ -336,7 +343,7 @@ impl ObjectShardStorage {
                 mode,
                 token,
             };
-            match self.put_barrier(&next, PutMode::IfMatch(etag)).await {
+            match self.put_barrier(&next, PutMode::Update(etag)).await {
                 Ok(etag) => {
                     return Ok(ShardBarrierLease {
                         generation,
@@ -353,23 +360,31 @@ impl ObjectShardStorage {
         ))
     }
 
-    async fn load_or_initialize_barrier(&self) -> Result<(BarrierState, ETag), MetadataError> {
+    async fn load_or_initialize_barrier(
+        &self,
+    ) -> Result<(BarrierState, UpdateVersion), MetadataError> {
         let path = self.barrier_path();
         loop {
             self.metrics
                 .barrier_get_requests
                 .fetch_add(1, Ordering::Relaxed);
-            match boxed_storage_future(
-                self.storage
-                    .get_with_e_tag(&path, GetOptions::default().with_strong_consistency()),
-            )
-            .await
-            {
-                Ok((bytes, Some(etag))) => return Ok((decode_barrier(&bytes)?, etag)),
-                Ok((_, None)) => {
-                    return Err(MetadataError::Backend(
-                        "logical shard barrier read returned no ETag".to_owned(),
-                    ));
+            match self.storage.get(&path).await {
+                Ok(object) => {
+                    let version = UpdateVersion {
+                        e_tag: object.meta.e_tag.clone(),
+                        version: object.meta.version.clone(),
+                    };
+                    if version.e_tag.is_none() && version.version.is_none() {
+                        return Err(MetadataError::Backend(
+                            "logical shard barrier read returned no version".to_owned(),
+                        ));
+                    }
+                    let bytes = object.bytes().await.map_err(|error| {
+                        MetadataError::Backend(format!(
+                            "read logical shard barrier {path}: {error}"
+                        ))
+                    })?;
+                    return Ok((decode_barrier(&bytes)?, version));
                 }
                 Err(StorageError::NotFound { .. }) => {
                     let idle = encode_barrier(&BarrierState {
@@ -377,11 +392,11 @@ impl ObjectShardStorage {
                         mode: BarrierMode::Idle,
                         token: [0; 32],
                     });
-                    let options = PutOptions::default().with_mode(PutMode::IfNotExist);
+                    let options = PutMode::Create.into();
                     self.metrics
                         .barrier_put_requests
                         .fetch_add(1, Ordering::Relaxed);
-                    match boxed_storage_future(self.storage.put_bytes(&path, idle, options)).await {
+                    match self.storage.put_opts(&path, idle.into(), options).await {
                         Ok(_)
                         | Err(StorageError::AlreadyExists { .. })
                         | Err(StorageError::Precondition { .. }) => continue,
@@ -405,19 +420,20 @@ impl ObjectShardStorage {
         &self,
         state: &BarrierState,
         mode: PutMode,
-    ) -> Result<Option<ETag>, MetadataError> {
+    ) -> Result<Option<UpdateVersion>, MetadataError> {
         let path = self.barrier_path();
-        let options = PutOptions::default().with_mode(mode);
+        let options = mode.into();
         self.metrics
             .barrier_put_requests
             .fetch_add(1, Ordering::Relaxed);
-        match boxed_storage_future(
-            self.storage
-                .put_bytes(&path, encode_barrier(state), options),
-        )
-        .await
+        match self
+            .storage
+            .put_opts(&path, encode_barrier(state).into(), options)
+            .await
         {
-            Ok(etag) => Ok(etag),
+            Ok(result) => {
+                Ok((result.e_tag.is_some() || result.version.is_some()).then(|| result.into()))
+            }
             Err(StorageError::Precondition { .. }) | Err(StorageError::AlreadyExists { .. }) => {
                 Err(MetadataError::Transient(
                     "logical shard barrier was concurrently changed".to_owned(),
@@ -476,8 +492,11 @@ impl ObjectShardStorage {
     pub(super) async fn put(&self, shard: &EncodedObjectShard) -> Result<(), MetadataError> {
         let path = self.path(shard.reference.digest);
         let _pin = self.pin_write(&path).await?;
-        let options = PutOptions::default().with_mode(PutMode::IfNotExist);
-        match boxed_storage_future(self.storage.put_bytes(&path, shard.bytes.to_vec(), options))
+        let location = shard_location(&path)?;
+        let options = PutMode::Create.into();
+        match self
+            .storage
+            .put_opts(&location, shard.bytes.clone().into(), options)
             .await
         {
             Ok(_)
@@ -499,8 +518,11 @@ impl ObjectShardStorage {
     pub(super) async fn put_root(&self, shard: &EncodedRootShard) -> Result<(), MetadataError> {
         let path = self.root_path(shard.reference.digest);
         let _pin = self.pin_write(&path).await?;
-        let options = PutOptions::default().with_mode(PutMode::IfNotExist);
-        match boxed_storage_future(self.storage.put_bytes(&path, shard.bytes.to_vec(), options))
+        let location = shard_location(&path)?;
+        let options = PutMode::Create.into();
+        match self
+            .storage
+            .put_opts(&location, shard.bytes.clone().into(), options)
             .await
         {
             Ok(_)
@@ -519,6 +541,11 @@ impl ObjectShardStorage {
         }
     }
 
+    async fn shard_bytes(&self, path: &str) -> object_store::Result<Arc<Vec<u8>>> {
+        let object = self.storage.get(&Path::parse(path)?).await?;
+        Ok(Arc::new(object.bytes().await?.to_vec()))
+    }
+
     async fn get(&self, reference: &ObjectShardRef) -> Result<Arc<Vec<u8>>, MetadataError> {
         if let Some(bytes) = self
             .cache
@@ -531,11 +558,9 @@ impl ObjectShardStorage {
         }
         let path = self.path(reference.digest);
         self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-        let bytes = boxed_storage_future(self.storage.get(&path, GetOptions::default()))
-            .await
-            .map_err(|error| {
-                MetadataError::Backend(format!("read logical object shard {path}: {error}"))
-            })?;
+        let bytes = self.shard_bytes(&path).await.map_err(|error| {
+            MetadataError::Backend(format!("read logical object shard {path}: {error}"))
+        })?;
         self.metrics
             .get_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -560,11 +585,9 @@ impl ObjectShardStorage {
         }
         let path = self.root_path(reference.digest);
         self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-        let bytes = boxed_storage_future(self.storage.get(&path, GetOptions::default()))
-            .await
-            .map_err(|error| {
-                MetadataError::Backend(format!("read logical root shard {path}: {error}"))
-            })?;
+        let bytes = self.shard_bytes(&path).await.map_err(|error| {
+            MetadataError::Backend(format!("read logical root shard {path}: {error}"))
+        })?;
         self.metrics
             .get_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -587,8 +610,8 @@ impl ObjectShardStorage {
         format!("{}/state-roots/b3/{hex}", self.prefix)
     }
 
-    fn barrier_path(&self) -> String {
-        format!("{}/state-shards-gc-current", self.prefix)
+    fn barrier_path(&self) -> Path {
+        self.prefix.as_ref().clone().join("state-shards-gc-current")
     }
 
     pub(super) fn referenced_paths(&self, map: &StateShardMap) -> BTreeSet<String> {
@@ -612,21 +635,12 @@ impl ObjectShardStorage {
             self.metrics
                 .inventory_list_requests
                 .fetch_add(1, Ordering::Relaxed);
-            let listed =
-                boxed_storage_future(self.storage.list_prefix(&prefix, GetOptions::default()))
-                    .await
-                    .map_err(|error| {
-                        MetadataError::Backend(format!(
-                            "list immutable logical state at {prefix}: {error}"
-                        ))
-                    })?;
-            paths.extend(listed.into_iter().map(|path| {
-                if path.contains('/') {
-                    path
-                } else {
-                    format!("{prefix}/{path}")
-                }
-            }));
+            let mut listed = self.storage.list(Some(&shard_location(&prefix)?));
+            while let Some(meta) = listed.try_next().await.map_err(|error| {
+                MetadataError::Backend(format!("list immutable logical state at {prefix}: {error}"))
+            })? {
+                paths.push(meta.location.to_string());
+            }
         }
         Ok(paths)
     }
@@ -696,14 +710,25 @@ impl ObjectShardStorage {
     pub(super) async fn delete_paths(&self, paths: &[String]) -> Result<(), MetadataError> {
         for batch in paths.chunks(1_000) {
             self.metrics.delete_requests.fetch_add(1, Ordering::Relaxed);
-            boxed_storage_future(self.storage.delete_many(batch))
-                .await
-                .map_err(|error| {
-                    MetadataError::Backend(format!(
-                        "delete {} orphaned logical state shards: {error}",
-                        batch.len()
-                    ))
-                })?;
+            let locations = batch
+                .iter()
+                .map(|path| shard_location(path))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut deleted = self
+                .storage
+                .delete_stream(stream::iter(locations.into_iter().map(Ok)).boxed());
+            while let Some(result) = deleted.next().await {
+                match result {
+                    // Recovery can replay a partially completed deletion.
+                    Ok(_) | Err(StorageError::NotFound { .. }) => {}
+                    Err(error) => {
+                        return Err(MetadataError::Backend(format!(
+                            "delete {} orphaned logical state shards: {error}",
+                            batch.len()
+                        )));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -787,12 +812,6 @@ impl ObjectShardStorage {
         }
         Ok(())
     }
-}
-
-fn boxed_storage_future<'a, T>(
-    future: impl Future<Output = T> + Send + 'a,
-) -> Pin<Box<dyn Future<Output = T> + Send + 'a>> {
-    Box::pin(future)
 }
 
 impl ShardCache {
@@ -1643,11 +1662,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listed_shard_keys_match_pins_and_survive_repeated_deletion() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let shards = ObjectShardStorage::new(storage, Path::parse("test%23/state").unwrap(), 0);
+        let object = encode_object_shard(&[(record(1), true, 1)]).unwrap();
+        shards.put(&object).await.unwrap();
+        let paths = shards.list_paths().await.unwrap();
+        assert_eq!(paths, [shards.path(object.reference.digest)]);
+        shards.delete_paths(&paths).await.unwrap();
+        shards.delete_paths(&paths).await.unwrap();
+        assert!(shards.list_paths().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn checkpoint_admission_reports_typed_preappend_fence() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::Local(chroma_storage::local::LocalStorage::new(
-            directory.path().to_str().unwrap(),
-        )));
+        let storage = Arc::new(object_store::memory::InMemory::new());
         let shards = ObjectShardStorage::new(storage, "checkpoint-fence".into(), 0);
         let gc = shards.acquire_gc_barrier().await.unwrap();
         assert!(matches!(
@@ -1663,13 +1692,12 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_write_pins_refuse_claimed_paths_and_cover_the_whole_operation() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::Local(chroma_storage::local::LocalStorage::new(
-            directory.path().to_str().unwrap(),
-        )));
+        let storage = Arc::new(object_store::memory::InMemory::new());
         let shards = ObjectShardStorage::new(storage.clone(), "claimed-writes".into(), 0);
-        let ledger =
-            super::super::pins::chroma_pin_store(storage, "claimed-writes/online-pins-v1".into());
+        let ledger: Arc<dyn super::super::PinStore> = Arc::new(super::super::ObjectPinStore::new(
+            storage,
+            "claimed-writes/online-pins-v1".into(),
+        ));
         let object = encode_object_shard(&[(record(1), true, 1)]).unwrap();
         let root = encode_root_shard(&[root(1)]).unwrap();
         let object_path = shards.path(object.reference.digest);
@@ -1727,10 +1755,7 @@ mod tests {
 
     #[test]
     fn metadata_recovery_rejects_referenced_foreign_and_payload_paths() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::Local(chroma_storage::local::LocalStorage::new(
-            directory.path().to_str().unwrap(),
-        )));
+        let storage = Arc::new(object_store::memory::InMemory::new());
         let shards = ObjectShardStorage::new(storage, "recovery-boundary".into(), 0);
         let token: super::super::PinToken = "22".repeat(32).parse().unwrap();
         let expected = BTreeSet::from([token.clone()]);
@@ -1913,10 +1938,7 @@ mod tests {
 
     #[tokio::test]
     async fn immutable_storage_uses_one_cold_get_then_the_bounded_cache() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::Local(chroma_storage::local::LocalStorage::new(
-            directory.path().to_str().unwrap(),
-        )));
+        let storage = Arc::new(object_store::memory::InMemory::new());
         let entries = (0..1_100)
             .map(|index| (record(index), index % 3 == 0, u64::from(index)))
             .collect::<Vec<_>>();
@@ -1927,12 +1949,11 @@ mod tests {
             validated_count: encoded.reference.validated,
             ..StateShardMap::default()
         };
-        let writer = ObjectShardStorage::new(storage.clone(), "repo/state".to_owned(), 0);
+        let writer = ObjectShardStorage::new(storage.clone(), "repo/state".into(), 0);
         writer.put(&encoded).await.unwrap();
         assert_eq!(writer.stats().put_requests, 1);
 
-        let reader =
-            ObjectShardStorage::new(storage, "repo/state".to_owned(), encoded.bytes.len() * 2);
+        let reader = ObjectShardStorage::new(storage, "repo/state".into(), encoded.bytes.len() * 2);
         assert_eq!(
             reader.lookup(&map, entries[700].0.key()).await.unwrap(),
             Some(entries[700].clone())
@@ -1947,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "release-mode WAL3 logical-state shard scale probe"]
+    #[ignore = "release-mode s3wal logical-state shard scale probe"]
     fn benchmark_logical_state_shards_scale() {
         let entries = std::env::var("CASITA_LOGICAL_STATE_BENCH_ENTRIES")
             .expect("CASITA_LOGICAL_STATE_BENCH_ENTRIES is required")

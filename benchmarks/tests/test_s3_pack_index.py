@@ -39,7 +39,7 @@ class S3PackIndexTests(unittest.TestCase):
             "warm-open-wal-fragment-records 4\n"
             "warm-open-wal-fragment-record-bytes 140\n"
             "warm-open-wal-fragment-get-nanos 2\n"
-            "warm-open-wal-parquet-parse-nanos 1\n"
+            "warm-open-wal-fragment-parse-nanos 1\n"
             "warm-open-wal-state-decode-nanos 1\n"
             "warm-open-wal-fragment-put-requests 0\n"
             "warm-open-wal-manifest-put-requests 0\n"
@@ -125,7 +125,7 @@ class S3PackIndexTests(unittest.TestCase):
             "warm_open_wal_fragment_get_bytes": 4608,
             "warm_open_wal_fragment_records": 4,
             "warm_open_wal_fragment_record_bytes": 4352,
-            "warm_open_wal_parquet_parse_nanos": 500_000,
+            "warm_open_wal_fragment_parse_nanos": 500_000,
             "warm_open_wal_state_decode_nanos": 250_000,
             "warm_first_snapshot_wal_manifest_refresh_nanos": 300_000,
             "warm_first_snapshot_wal_manifest_refresh_requests": 1,
@@ -148,6 +148,9 @@ class S3PackIndexTests(unittest.TestCase):
             "warm_first_snapshot_total_requests": 1,
             "warm_repeat_snapshot_total_requests": 1,
         }
+        ledger = s3_pack_index.request_ledger(metrics)
+        self.assertEqual(ledger["warm_first_snapshot"]["manifest_head"], 1)
+        self.assertEqual(ledger["warm_repeat_snapshot"]["manifest_head"], 1)
         checks = s3_pack_index.request_budget_checks(metrics, budgets)
         samples = [
             {
@@ -210,6 +213,9 @@ class S3PackIndexTests(unittest.TestCase):
             "warm_first_snapshot_total_requests": 1,
             "warm_repeat_snapshot_total_requests": 1,
         }
+        ledger = s3_pack_index.request_ledger(metrics)
+        self.assertEqual(ledger["warm_first_snapshot"]["manifest_head"], 1)
+        self.assertEqual(ledger["warm_repeat_snapshot"]["manifest_head"], 1)
         checks = s3_pack_index.request_budget_checks(metrics, budgets)
         self.assertEqual({check["status"] for check in checks}, {"passed"})
         self.assertIn(

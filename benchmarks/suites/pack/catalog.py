@@ -131,7 +131,7 @@ def request_amplification_projection(
     chunk_prefixes = expected_occupied_prefixes(prefixes, changed_chunks)
     pack_prefixes = expected_occupied_prefixes(prefixes, delta_packs)
     shard_gets = chunk_prefixes + pack_prefixes
-    # The new map is immutable. Its root is carried by the existing wal3 state
+    # The new map is immutable. Its root is carried by the existing s3wal state
     # commit, so it needs no standalone catalog-pointer PUT.
     shard_puts = chunk_prefixes + pack_prefixes + 1
     rewrite_requests = shard_gets + shard_puts
@@ -140,7 +140,7 @@ def request_amplification_projection(
     # Binary leveling keeps at most one run at each level. Every occupied-level
     # carry fetches one old run; the merged run and CAS pointer are one PUT each.
     immutable_run_merge_gets = batches - batches.bit_count()
-    # The v1 root rides in the wal3 fragment already required by logical state.
+    # The v1 root rides in the s3wal fragment already required by logical state.
     # Only sealed run PUTs and binary carry GETs are incremental catalog requests.
     catalog_pointer_puts = 0
     routing_map_puts = batches
@@ -171,7 +171,7 @@ def request_amplification_projection(
         ),
         "repository_batches": batches,
         "catalog_pointer_puts": catalog_pointer_puts,
-        "wal3_embedded_catalog_publications": repository_packs,
+        "s3wal_embedded_catalog_publications": repository_packs,
         "shard_rewrite_repository_requests": shard_rewrite_repository_requests,
         "immutable_run_merge_gets": immutable_run_merge_gets,
         "routing_map_puts": routing_map_puts,
@@ -768,9 +768,9 @@ def render_report(result: dict[str, Any]) -> str:
                     "",
                     "## Measured deferred immutable run",
                     "",
-                    "A sharded root that references an immutable run still opens with only its map GET. That authenticated map contains the block routing while the WAL3 root stays small, so the first point lookup fetches only one candidate chunk block; subsequent lookups reuse the bounded cache without materializing the run.",
+                    "A sharded root that references an immutable run still opens with only its map GET. That authenticated map contains the block routing while the s3wal root stays small, so the first point lookup fetches only one candidate chunk block; subsequent lookups reuse the bounded cache without materializing the run.",
                     "",
-                    "| Entries | Run | Routing | Open map | WAL3 root | Open | First use | First transfer | Cached | Peak RSS |",
+                    "| Entries | Run | Routing | Open map | s3wal root | Open | First use | First transfer | Cached | Peak RSS |",
                     "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
                 ]
             )
@@ -842,7 +842,7 @@ def render_report(result: dict[str, Any]) -> str:
                     amplification=projection["request_amplification"],
                 ),
                 "",
-                "A high value rejects eager affected-shard rewriting as the steady-state publication protocol. Production v1 carries ordinary roots in wal3 at zero additional requests, seals byte-bounded immutable runs into binary levels, and reads sharded bases lazily.",
+                "A high value rejects eager affected-shard rewriting as the steady-state publication protocol. Production v1 carries ordinary roots in s3wal at zero additional requests, seals byte-bounded immutable runs into binary levels, and reads sharded bases lazily.",
             ]
         )
     rebase_projections = result.get("rebase_projections")
@@ -855,7 +855,7 @@ def render_report(result: dict[str, Any]) -> str:
                 "",
                 "## Production periodic-rebase threshold sweep",
                 "",
-                "This is an analytical zero-manifest, uniform-digest model of complete-base streaming rebases. Streaming bounds memory, but every rebase reads every old chunk and pack-state shard and writes every new shard plus one map. Exact run routing is stored in that authenticated map, so opening still uses one GET and WAL3 stays small; map transfer size and cold run probes constrain how far the threshold can grow.",
+                "This is an analytical zero-manifest, uniform-digest model of complete-base streaming rebases. Streaming bounds memory, but every rebase reads every old chunk and pack-state shard and writes every new shard plus one map. Exact run routing is stored in that authenticated map, so opening still uses one GET and s3wal stays small; map transfer size and cold run probes constrain how far the threshold can grow.",
                 "",
                 "| Policy | Storage | Threshold | Rebase count | Packs/rebase | Run levels | Open-map routing | GETs/rebase | PUTs/rebase | Run GETs | Run PUTs | Routing PUTs | Total requests | Requests/pack |",
                 "|:---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -955,7 +955,7 @@ def render_report(result: dict[str, Any]) -> str:
             "",
             "## Leveled run sealing",
             "",
-            "When the inline delta byte bound is reached, the production v1 path merges that batch into one immutable content-addressed run and publishes a small root. Standalone stores CAS-update the advisory pointer; WAL3-backed repositories carry the root in the logical state checkpoint. Cold reopen reads the root, base, and run; additional occupied binary levels add at most one immutable object each.",
+            "When the inline delta byte bound is reached, the production v1 path merges that batch into one immutable content-addressed run and publishes a small root. Standalone stores CAS-update the advisory pointer; s3wal-backed repositories carry the root in the logical state checkpoint. Cold reopen reads the root, base, and run; additional occupied binary levels add at most one immutable object each.",
             "",
             "| Entries | Deltas sealed | Run object | Root | Seal encode | Reopen | Cold GETs |",
             "|---:|---:|---:|---:|---:|---:|---:|",

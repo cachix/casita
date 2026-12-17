@@ -47,7 +47,7 @@ fn case(name: &'static str, mut deltas: Vec<StateDelta>) -> Case {
 }
 
 fn cases() -> Vec<Case> {
-    let base = wal3::LogPosition::from_offset(7);
+    let base = s3wal::LogPosition::from_offset(7);
     let overhead = legacy_encode_record(base, &deltas(1, 0)).len();
     vec![
         Case {
@@ -97,7 +97,7 @@ fn legacy_encode_delta(delta: &StateDelta) -> Vec<u8> {
     out
 }
 
-fn legacy_encode_record(base: wal3::LogPosition, tail: &[StateDelta]) -> Vec<u8> {
+fn legacy_encode_record(base: s3wal::LogPosition, tail: &[StateDelta]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(DELTA_MAGIC_V1);
     out.extend_from_slice(&base.offset().to_le_bytes());
@@ -106,7 +106,7 @@ fn legacy_encode_record(base: wal3::LogPosition, tail: &[StateDelta]) -> Vec<u8>
 }
 
 fn legacy_prepare(
-    base: wal3::LogPosition,
+    base: s3wal::LogPosition,
     prior: &[StateDelta],
     delta: Option<StateDelta>,
 ) -> (Vec<StateDelta>, Option<Vec<u8>>) {
@@ -126,7 +126,7 @@ fn legacy_prepare(
 
 #[test]
 fn commit_preparation_preserves_wire_format_and_checkpoint_boundaries() {
-    let base = wal3::LogPosition::from_offset(7);
+    let base = s3wal::LogPosition::from_offset(7);
     for case in cases() {
         let mut prior = case.prior.clone();
         let expected = legacy_prepare(base, &prior, case.delta.clone());
@@ -162,14 +162,14 @@ fn commit_preparation_preserves_wire_format_and_checkpoint_boundaries() {
 }
 
 #[test]
-#[ignore = "CPU benchmark, run via benchmark run wal3-commit-preparation"]
+#[ignore = "CPU benchmark, run via benchmark run s3wal-commit-preparation"]
 fn benchmark_commit_preparation() {
     let iterations = std::env::var("CASITA_STATE_BENCH_ITERATIONS")
         .unwrap_or_else(|_| "100".into())
         .parse::<usize>()
         .unwrap();
     assert!(iterations > 0);
-    let base = wal3::LogPosition::from_offset(7);
+    let base = s3wal::LogPosition::from_offset(7);
     for case in cases() {
         let expected = legacy_prepare(base, &case.prior, case.delta.clone());
         let mut elapsed = [0_u128; 2];

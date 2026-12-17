@@ -253,12 +253,12 @@ def parse_metrics(
             )
         if metrics["wal_fragment_get_requests"] != 0:
             raise bench.BenchmarkError(
-                f"{phase} transfer reloaded wal3 fragments after the source opened"
+                f"{phase} transfer reloaded s3wal fragments after the source opened"
             )
         if metrics["wal_manifest_refresh_requests"] != expected_wal_refreshes:
             raise bench.BenchmarkError(
                 f"{phase} transfer used {metrics['wal_manifest_refresh_requests']} "
-                f"wal3 manifest refreshes instead of {expected_wal_refreshes}"
+                f"s3wal manifest refreshes instead of {expected_wal_refreshes}"
             )
     return phases
 
@@ -380,9 +380,9 @@ def render_report(result: dict[str, Any]) -> str:
         f"Endpoint: `{result['configuration']['endpoint']}`. Latency label: "
         f"`{result['configuration']['latency_label']}`.",
         "",
-        "The benchmark uses the real S3/wal3 repository profile. Import, source open, and destination validation are outside each timed transfer.",
+        "The benchmark uses the real S3/s3wal repository profile. Import, source open, and destination validation are outside each timed transfer.",
         "",
-        "| Transport | RTT | Depth | Subtree files | Cache | Phase | n | Median | p95 | Range GETs | Whole GETs | Cache hits | Source bytes | wal3 refreshes |",
+        "| Transport | RTT | Depth | Subtree files | Cache | Phase | n | Median | p95 | Range GETs | Whole GETs | Cache hits | Source bytes | s3wal refreshes |",
         "|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for (

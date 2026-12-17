@@ -51,11 +51,13 @@ trait Backend: Send + Sync {
 pub struct ObjectPinStore {
     store: Arc<dyn ObjectStore>,
     path: Path,
+    edits: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ObjectPinStore {
     pub fn new(store: Arc<dyn ObjectStore>, path: Path) -> Self {
-        Self { store, path }
+        let edits = remote_edits(Arc::as_ptr(&store).cast::<()>() as usize, path.as_ref());
+        Self { store, path, edits }
     }
 }
 
@@ -66,6 +68,10 @@ fn backend(error: impl std::fmt::Display) -> MetadataError {
 #[async_trait]
 impl Backend for ObjectPinStore {
     type Version = Option<UpdateVersion>;
+
+    async fn edit(&self, operation: Operation) -> Result<Outcome, MetadataError> {
+        optimistic_edit(self, Some(&self.edits), operation).await
+    }
 
     async fn load(&self) -> Result<(PinInventory, Self::Version), MetadataError> {
         let object = match self.store.get(&self.path).await {
@@ -787,23 +793,9 @@ impl<T: Backend> PinStore for T {
     }
 }
 
-#[cfg(feature = "s3")]
-pub(crate) fn chroma_pin_store(
-    storage: Arc<chroma_storage::Storage>,
-    path: String,
-) -> Arc<dyn PinStore> {
-    let edits = remote_edits(Arc::as_ptr(&storage) as usize, &path);
-    Arc::new(ChromaPinStore {
-        storage,
-        path,
-        edits,
-    })
-}
-
 // Independently requested pin handles on one storage client must share their
 // edit queue. CAS still arbitrates with other clients/processes; this queue
 // prevents our own chunk uploads from exhausting each other's retry budgets.
-#[cfg(any(feature = "s3", test))]
 fn remote_edits(client: usize, path: &str) -> Arc<tokio::sync::Mutex<()>> {
     type Queues =
         std::collections::HashMap<(usize, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
@@ -816,62 +808,6 @@ fn remote_edits(client: usize, path: &str) -> Arc<tokio::sync::Mutex<()>> {
         *slot = Arc::downgrade(&queue);
         queue
     })
-}
-
-/// Uses the same storage and prefix identity as the parent WAL3 metadata store,
-/// including custom Chroma storage configurations and credentials.
-#[cfg(feature = "s3")]
-struct ChromaPinStore {
-    storage: Arc<chroma_storage::Storage>,
-    path: String,
-    edits: Arc<tokio::sync::Mutex<()>>,
-}
-
-#[cfg(feature = "s3")]
-#[async_trait]
-impl Backend for ChromaPinStore {
-    type Version = Option<chroma_storage::ETag>;
-
-    async fn edit(&self, operation: Operation) -> Result<Outcome, MetadataError> {
-        optimistic_edit(self, Some(&self.edits), operation).await
-    }
-
-    async fn load(&self) -> Result<(PinInventory, Self::Version), MetadataError> {
-        use chroma_storage::{GetOptions, StorageError};
-        match Box::pin(
-            self.storage
-                .get_with_e_tag(&self.path, GetOptions::default().with_strong_consistency()),
-        )
-        .await
-        {
-            Ok((bytes, Some(etag))) => Ok((codec::decode(&bytes)?, Some(etag))),
-            Ok((_, None)) => Err(backend("conditional pin writes require an ETag")),
-            Err(StorageError::NotFound { .. }) => Ok((PinInventory::default(), None)),
-            Err(error) => Err(backend(error)),
-        }
-    }
-
-    async fn compare_exchange(
-        &self,
-        expected: Self::Version,
-        state: PinInventory,
-    ) -> Result<bool, MetadataError> {
-        use chroma_storage::{PutMode, PutOptions, StorageError};
-        let mode = expected.map_or(PutMode::IfNotExist, PutMode::IfMatch);
-        let options = PutOptions::default().with_mode(mode);
-        match Box::pin(
-            self.storage
-                .put_bytes(&self.path, codec::encode(&state)?, options),
-        )
-        .await
-        {
-            Ok(_) => Ok(true),
-            Err(StorageError::AlreadyExists { .. } | StorageError::Precondition { .. }) => {
-                Ok(false)
-            }
-            Err(error) => Err(backend(error)),
-        }
-    }
 }
 
 #[cfg(test)]

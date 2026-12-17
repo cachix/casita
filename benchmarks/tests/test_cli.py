@@ -314,7 +314,7 @@ class CatalogRunnerTests(unittest.TestCase):
         self.assertLess(projection["immutable_run_repository_requests"], 350_000)
         self.assertEqual(projection["catalog_pointer_puts"], 0)
         self.assertGreater(
-            projection["wal3_embedded_catalog_publications"], 29_000_000
+            projection["s3wal_embedded_catalog_publications"], 29_000_000
         )
         self.assertEqual(catalog.expected_occupied_prefixes(1, 10), 1)
         self.assertEqual(catalog.expected_occupied_prefixes(8, 0), 0)

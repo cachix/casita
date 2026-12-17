@@ -39,7 +39,7 @@ pub(super) struct CatalogRunQueryRef {
     pub(super) encoded_bytes: u64,
     pub(super) digest: Digest,
     /// Authenticated block routing and exact changed-pack membership. This is
-    /// carried by the WAL3 catalog root, so point lookup needs only one range
+    /// carried by the s3wal catalog root, so point lookup needs only one range
     /// GET for the selected block.
     pub(super) routing: Bytes,
 }

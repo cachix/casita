@@ -224,7 +224,7 @@ recovery rules.
 Two runners can use the same S3 bucket and prefix to publish objects and read
 named versions. Their payload bytes are immutable, but names and object
 records change as new versions arrive. Casita records those changes in
-Chroma's **wal3**, a write-ahead log stored in S3. Conditional updates to its
+[s3wal](https://github.com/cachix/s3wal), a write-ahead log stored in S3. Conditional updates to its
 manifest give competing writers an agreed order for their changes.
 
 Readers and writers register durable holds so collection preserves data still

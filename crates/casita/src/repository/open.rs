@@ -129,14 +129,15 @@ impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
 }
 
 #[cfg(feature = "s3")]
-impl Repository<crate::ChunkedBlobStore, crate::metadata::Wal3MetadataStore> {
+impl Repository<crate::ChunkedBlobStore, crate::metadata::S3WalMetadataStore> {
     /// Open a repository whose payloads and revisioned state are authoritative
     /// in one S3 bucket.
     ///
     /// Every runner uses the same `bucket` and repository `prefix`, but gives
     /// itself a distinct diagnostic `writer` name. AWS credentials and region
-    /// are read from standard `AWS_*` environment variables by both physical
-    /// storage clients. Durable online pins protect scoped data while physical
+    /// come from the standard `AWS_*` environment variables. Payloads and
+    /// metadata share one client. Use a fresh prefix when upgrading from wal3.
+    /// Durable online pins protect scoped data while physical
     /// collection proceeds across runners. Drop
     /// sessions and call [`crate::flush_repository_leases`] before runtime
     /// shutdown. All runners must support this admission protocol.
@@ -148,7 +149,7 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::Wal3MetadataStore> {
         Self::s3_with_pack_options(bucket, prefix, writer, crate::PackOptions::default()).await
     }
 
-    /// Open the S3/wal3 profile with explicit immutable-pack tuning.
+    /// Open the S3/s3wal profile with explicit immutable-pack tuning.
     ///
     /// This is intended for measured deployment tuning. Set
     /// `options.cache_capacity` to zero to disable payload caching.
@@ -177,7 +178,7 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::Wal3MetadataStore> {
     /// that prevents ordinary repository admission.
     ///
     /// Establish that all requests covered by the abandoned collector's claims
-    /// have stopped, then recover its operational WAL3 token separately. Supply
+    /// have stopped, then recover its operational s3wal token separately. Supply
     /// the exact collector token from the state pin ledger. This method owns
     /// collector admission before opening payload discovery and retains that
     /// ownership through recovery; it never admits an unprotected data reader.
@@ -231,10 +232,12 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::Wal3MetadataStore> {
             .with_checksum_algorithm(crate::object_store::aws::Checksum::SHA256)
             .build()
             .map_err(crate::error::Error::from)?;
-        // WAL3 is authoritative for the exact payload catalog. Recover it
+        let objects = Arc::new(objects);
+        // s3wal is authoritative for the exact payload catalog. Recover it
         // first so a normal reopen can skip the advisory pointer entirely.
         let state =
-            crate::metadata::Wal3MetadataStore::open_s3(bucket, state_prefix, writer).await?;
+            crate::metadata::S3WalMetadataStore::open(objects.clone(), state_prefix, writer)
+                .await?;
         let (snapshot, _bootstrap_pin, remote) = if let Some(expected) = recovery {
             let remote = state.try_collection_lease().await?.ok_or_else(|| {
                 RepositoryError::Busy("another collector owns S3 repository admission".into())
@@ -262,11 +265,11 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::Wal3MetadataStore> {
         };
         let catalog = snapshot.payload_catalog().ok_or_else(|| {
             MetadataError::Corruption(
-                "WAL3 repository state does not contain a payload catalog".to_owned(),
+                "s3wal repository state does not contain a payload catalog".to_owned(),
             )
         })?;
         let payloads = crate::ChunkedBlobStore::packed_with_catalog(
-            Arc::new(objects),
+            objects,
             crate::object_store::path::Path::from(payload_prefix),
             crate::blob::DEFAULT_AVG_CHUNK_SIZE,
             options,

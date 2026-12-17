@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark persistent pack-index opens through the real S3/wal3 profile."""
+"""Benchmark persistent pack-index opens through the real S3/s3wal profile."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def request_ledger(metrics: dict[str, int]) -> dict[str, dict[str, int]]:
                 metrics[f"{prefix}_wal_writer_open_requests"] if include_writer_open else 0
             ),
             "manifest_get": metrics.get(f"{prefix}_wal_manifest_load_requests", 0),
-            "conditional_manifest_get": metrics.get(
+            "manifest_head": metrics.get(
                 f"{prefix}_wal_manifest_refresh_requests", 0
             ),
             "fragment_get": metrics[f"{prefix}_wal_fragment_get_requests"],
@@ -174,7 +174,7 @@ def parse_metrics(stdout: str) -> dict[str, int]:
         "warm_open_wal_fragment_records",
         "warm_open_wal_fragment_record_bytes",
         "warm_open_wal_fragment_get_nanos",
-        "warm_open_wal_parquet_parse_nanos",
+        "warm_open_wal_fragment_parse_nanos",
         "warm_open_wal_state_decode_nanos",
         "warm_open_wal_fragment_put_requests",
         "warm_open_wal_manifest_put_requests",
@@ -201,13 +201,13 @@ def parse_metrics(stdout: str) -> dict[str, int]:
     if missing:
         raise bench.BenchmarkError(f"RustFS helper omitted metrics: {sorted(missing)}")
     if metrics["cold_index_pointer_requests"] != 0:
-        raise bench.BenchmarkError("cold WAL3 open unexpectedly read the advisory pointer")
+        raise bench.BenchmarkError("cold s3wal open unexpectedly read the advisory pointer")
     if metrics["cold_list_requests"] != 0 or metrics["cold_footer_range_requests"] != 0:
-        raise bench.BenchmarkError("cold WAL3 open fell back to payload inventory")
+        raise bench.BenchmarkError("cold s3wal open fell back to payload inventory")
     if metrics["cold_index_hits"] != 1 or metrics["cold_index_fallbacks"] != 0:
-        raise bench.BenchmarkError("cold WAL3 open did not use its state catalog")
+        raise bench.BenchmarkError("cold s3wal open did not use its state catalog")
     if metrics["cold_index_put_requests"] != 0:
-        raise bench.BenchmarkError("cold WAL3 open unexpectedly published a catalog")
+        raise bench.BenchmarkError("cold s3wal open unexpectedly published a catalog")
     if metrics["cold_index_sharded_base"] != metrics["warm_index_sharded_base"]:
         raise bench.BenchmarkError("cold and warm opens disagreed on catalog base type")
     if metrics["cold_index_checkpoint_base"] != metrics["warm_index_checkpoint_base"]:
@@ -215,39 +215,39 @@ def parse_metrics(stdout: str) -> dict[str, int]:
     if metrics["cold_index_run_objects"] != metrics["warm_index_run_objects"]:
         raise bench.BenchmarkError("cold and warm opens disagreed on catalog run count")
     if metrics["warm_index_pointer_requests"] != 0:
-        raise bench.BenchmarkError("warm WAL3 open unexpectedly read the advisory pointer")
+        raise bench.BenchmarkError("warm s3wal open unexpectedly read the advisory pointer")
     if metrics["warm_index_hits"] != 1 or metrics["warm_index_fallbacks"] != 0:
         raise bench.BenchmarkError("warm S3 open did not use its state catalog")
     enforce_request_budgets(metrics)
     if metrics["warm_index_put_requests"] != 0:
         raise bench.BenchmarkError("warm S3 open unexpectedly published a catalog")
     if metrics["warm_open_wal_manifest_load_requests"] != 0:
-        raise bench.BenchmarkError("warm wal3 open did not reuse the writer manifest")
+        raise bench.BenchmarkError("warm s3wal open did not reuse the writer manifest")
     if metrics["warm_open_wal_fragment_get_requests"] != 2:
         raise bench.BenchmarkError(
-            "warm wal3 delta-tail open did not fetch exactly its tail and checkpoint"
+            "warm s3wal delta-tail open did not fetch exactly its tail and checkpoint"
         )
     if metrics["warm_open_wal_writer_open_requests"] != 1:
-        raise bench.BenchmarkError("warm wal3 open did not fetch exactly one initial manifest")
+        raise bench.BenchmarkError("warm s3wal open did not fetch exactly one initial manifest")
     if metrics["warm_open_wal_fragment_put_requests"] != 0 or metrics[
         "warm_open_wal_manifest_put_requests"
     ] != 0:
-        raise bench.BenchmarkError("warm wal3 open unexpectedly wrote state")
+        raise bench.BenchmarkError("warm s3wal open unexpectedly wrote state")
     for phase in ("warm_first_snapshot", "warm_repeat_snapshot"):
         if metrics[f"{phase}_wal_manifest_refresh_requests"] != 1:
             raise bench.BenchmarkError(f"{phase} did not issue exactly one manifest refresh")
         if metrics[f"{phase}_wal_fragment_get_requests"] != 0:
-            raise bench.BenchmarkError(f"{phase} unexpectedly fetched a wal3 fragment")
+            raise bench.BenchmarkError(f"{phase} unexpectedly fetched an s3wal fragment")
         if metrics[f"{phase}_wal_fragment_put_requests"] != 0 or metrics[
             f"{phase}_wal_manifest_put_requests"
         ] != 0:
-            raise bench.BenchmarkError(f"{phase} unexpectedly wrote wal3 state")
+            raise bench.BenchmarkError(f"{phase} unexpectedly wrote s3wal state")
         if metrics[f"{phase}_wal_cache_hits"] != 1:
             raise bench.BenchmarkError(f"{phase} did not reuse the decoded checkpoint")
     if metrics["warm_first_snapshot_wal_manifest_load_requests"] != 0:
-        raise bench.BenchmarkError("unchanged first snapshot reloaded the wal3 manifest")
+        raise bench.BenchmarkError("unchanged first snapshot reloaded the s3wal manifest")
     if metrics["warm_first_snapshot_wal_cache_misses"] != 0:
-        raise bench.BenchmarkError("unchanged first snapshot missed the wal3 checkpoint cache")
+        raise bench.BenchmarkError("unchanged first snapshot missed the s3wal checkpoint cache")
     return metrics
 
 
@@ -273,11 +273,11 @@ def render_report(result: dict[str, object]) -> str:
         grouped.setdefault(key, []).append(sample["metrics"])
         process_grouped.setdefault(key, []).append(sample)
     lines = [
-        "# Casita RustFS/wal3 persistent pack-index benchmark",
+        "# Casita RustFS/s3wal persistent pack-index benchmark",
         "",
-        "Each sample imports into a fresh RustFS bucket through wal3, deletes the advisory payload pointer, then measures cold and warm state-seeded repository opens. It also times the first complete state snapshot and one unchanged cached snapshot.",
+        "Each sample imports into a fresh RustFS bucket through s3wal, deletes the advisory payload pointer, then measures cold and warm state-seeded repository opens. It also times the first complete state snapshot and one unchanged cached snapshot.",
         "",
-        "| Files | Target | n | Packs | Base | Cold open | Warm open | Open speedup | Warm open+snapshot | First snapshot | Cached snapshot | Warm payload | Warm wal3 | Cold footer GETs | Warm footer GETs | Footer bytes | Catalog bytes | Hash | Decode |",
+        "| Files | Target | n | Packs | Base | Cold open | Warm open | Open speedup | Warm open+snapshot | First snapshot | Cached snapshot | Warm payload | Warm s3wal | Cold footer GETs | Warm footer GETs | Footer bytes | Catalog bytes | Hash | Decode |",
         "|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for (files, target), samples in sorted(grouped.items()):
@@ -329,13 +329,13 @@ def render_report(result: dict[str, object]) -> str:
     lines.extend(
         [
             "",
-            "Both reopens recover the v1 root from WAL3 before opening payloads, so deleting the advisory pointer causes no pointer GET, inventory LIST, or footer GET. Referenced immutable runs, when present, remain ordinary catalog GETs. The first and cached snapshot columns include WAL3's conditional manifest refresh.",
+            "Both reopens recover the v1 root from s3wal before opening payloads, so deleting the advisory pointer causes no pointer GET, inventory LIST, or footer GET. Referenced immutable runs, when present, remain ordinary catalog GETs. The first and cached snapshot columns include s3wal's manifest freshness check.",
             "",
-            "## Warm wal3 phase breakdown",
+            "## Warm s3wal phase breakdown",
             "",
-            "Writer open includes wal3's initial manifest GET. Fragment GET is transfer only; Parquet and state decode are measured separately.",
+            "Writer open includes s3wal's initial manifest GET. Fragment GET measures transfer time. Fragment parsing and state decoding are measured separately.",
             "",
-            "| Files | Target | Objects | State bytes | Tail deltas | Fragment records | Record bytes | wal3 open | Writer/manifest | Fragment GET | Fragment bytes | Parquet | State decode | First refresh | Cached refresh |",
+            "| Files | Target | Objects | State bytes | Tail deltas | Fragment records | Record bytes | s3wal open | Writer/manifest | Fragment GET | Fragment bytes | Fragment parse | State decode | First refresh | Cached refresh |",
             "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
@@ -353,7 +353,7 @@ def render_report(result: dict[str, object]) -> str:
             f"{median('warm_open_wal_writer_open_nanos') / 1_000_000:.3f} ms | "
             f"{median('warm_open_wal_fragment_get_nanos') / 1_000_000:.3f} ms | "
             f"{bench.human_bytes(int(median('warm_open_wal_fragment_get_bytes')))} | "
-            f"{median('warm_open_wal_parquet_parse_nanos') / 1_000_000:.3f} ms | "
+            f"{median('warm_open_wal_fragment_parse_nanos') / 1_000_000:.3f} ms | "
             f"{median('warm_open_wal_state_decode_nanos') / 1_000_000:.3f} ms | "
             f"{median('warm_first_snapshot_wal_manifest_refresh_nanos') / 1_000_000:.3f} ms | "
             f"{median('warm_repeat_snapshot_wal_manifest_refresh_nanos') / 1_000_000:.3f} ms |"
@@ -363,9 +363,9 @@ def render_report(result: dict[str, object]) -> str:
         [
             "## Complete warm request ledger",
             "",
-            "Counts include the payload catalog and wal3. Writer open's initial manifest GET is explicit; each unchanged snapshot uses one conditional manifest GET.",
+            "Counts include the payload catalog and s3wal. Writer open's initial manifest GET is explicit. Each unchanged snapshot uses one manifest HEAD.",
             "",
-            "| Files | Target | Warm open | Payload | wal3 manifest | wal3 fragment | First snapshot | Cached snapshot |",
+            "| Files | Target | Warm open | Payload | s3wal manifest | s3wal fragment | First snapshot | Cached snapshot |",
             "|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
@@ -389,7 +389,7 @@ def render_report(result: dict[str, object]) -> str:
             for name in (
                 "wal_writer_manifest_get",
                 "wal_manifest_get",
-                "wal_conditional_manifest_get",
+                "wal_manifest_head",
                 "wal_manifest_put",
             )
         )
@@ -529,7 +529,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         }
                     )
         result: dict[str, object] = {
-            "result_schema": "casita.s3-pack-index.v5",
+            "result_schema": "casita.s3-pack-index.v6",
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "configuration": {
                 "endpoint": rustfs.endpoint,

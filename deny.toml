@@ -7,17 +7,6 @@ all-features = true
 [advisories]
 yanked = "deny"
 unmaintained = "workspace"
-ignore = [
-  # Chroma pins object_store 0.12.5. Its quick-xml path is not used by Casita's
-  # S3 integration; remove these when the pinned Chroma revision reaches
-  # object_store 0.14 / quick-xml 0.41.
-  "RUSTSEC-2026-0194",
-  "RUSTSEC-2026-0195",
-  # WAL3's Parquet 55 is the only consumer of thrift 0.17. Parquet reads
-  # compact protocol data, while this advisory affects TBinaryInputProtocol.
-  # Remove when WAL3 drops thrift or resolves thrift >= 0.23.
-  "RUSTSEC-2026-0435",
-]
 unused-ignored-advisory = "deny"
 
 [licenses]
@@ -42,28 +31,6 @@ exceptions = [
   { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
 ]
 
-# These workspace crates omit package-level license metadata, but are covered
-# by Chroma's repository-level Apache-2.0 license at the pinned Git revision.
-[[licenses.clarify]]
-name = "chroma-config"
-expression = "Apache-2.0"
-license-files = [{ path = "../../LICENSE", hash = 0x0a6d4ed6 }]
-
-[[licenses.clarify]]
-name = "chroma-storage"
-expression = "Apache-2.0"
-license-files = [{ path = "../../LICENSE", hash = 0x0a6d4ed6 }]
-
-[[licenses.clarify]]
-name = "chroma-metrics"
-expression = "Apache-2.0"
-license-files = [{ path = "../../LICENSE", hash = 0x0a6d4ed6 }]
-
-[[licenses.clarify]]
-name = "wal3"
-expression = "Apache-2.0"
-license-files = [{ path = "../../LICENSE", hash = 0x0a6d4ed6 }]
-
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
@@ -76,9 +43,5 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Chroma is pinned by commit and its Google Cloud dependency uses an exact tag.
-allow-git = [
-  "https://github.com/domenkozar/chroma",
-  "https://github.com/yoshidan/google-cloud-rust",
-]
+allow-git = ["https://github.com/cachix/s3wal"]
 unused-allowed-source = "deny"

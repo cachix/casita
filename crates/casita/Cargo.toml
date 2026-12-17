@@ -41,19 +41,10 @@ tokio = { version = "1.53.3", features = [
   "time",
 ], optional = true }
 object_store = { version = "0.14", optional = true }
-# Chroma's object-store WAL is not yet released as the non-placeholder crate
-# on crates.io. Pin wal3-conditional-manifest-refresh from domenkozar/chroma
-# to an exact integration revision containing
-# chroma-core/chroma#7644, #7645, and #7658 plus typed append outcomes so the
-# durable wire, contention, and storage timing contracts cannot drift.
-# Also includes domenkozar/chroma#1 to select the modern AWS HTTPS connector.
-wal3 = { version = "=0.1.0", git = "https://github.com/domenkozar/chroma", rev = "0c870b88a3b93dd67e60acf49c7e49ba2016de3c", package = "wal3", optional = true }
-chroma-storage = { version = "=0.1.0", git = "https://github.com/domenkozar/chroma", rev = "0c870b88a3b93dd67e60acf49c7e49ba2016de3c", package = "chroma-storage", optional = true }
-chroma-config = { version = "=0.1.0", git = "https://github.com/domenkozar/chroma", rev = "0c870b88a3b93dd67e60acf49c7e49ba2016de3c", package = "chroma-config", optional = true }
+# Pin the manifest and fragment format used by the experimental S3 profile.
+s3wal = { version = "=0.1.0", git = "https://github.com/cachix/s3wal", rev = "a861537d7366bd1a275d072ec11d8c1b761bf4cd", optional = true }
+# Creates disposable RustFS buckets for S3 tests and examples.
 aws-sdk-s3 = { version = "=1.165.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"], optional = true }
-# Chroma permits older aws-config releases that use Smithy schema 0.2.
-# Existing consumer locks need schema 1.x to match the SDK's aws-types.
-aws-config = { version = "1.13", default-features = false, optional = true }
 # Security floors for independently resolved S3 and OCI consumers. The lockfile
 # is not published; latest-only workspace resolution does not protect existing
 # downstream locks. Keep the constraints inactive for the offline native core.
@@ -194,18 +185,14 @@ git-fetch = [
 git-http = ["git", "git-fetch", "tokio/net", "dep:hyper", "dep:hyper-util", "dep:http-body-util"]
 # authenticated machine-to-machine transfer through the system OpenSSH client.
 ssh = ["native", "tokio/process"]
-# Object-store-authoritative repository state.  The wal3 implementation is
-# pinned above until Chroma publishes its full implementation independently.
+# Object-store-authoritative repository state.
 s3 = [
   "native",
   "dep:rustls",
   "dep:rustls-webpki",
   "object_store/aws",
-  "dep:wal3",
-  "dep:chroma-storage",
-  "dep:chroma-config",
+  "dep:s3wal",
   "dep:aws-sdk-s3",
-  "dep:aws-config",
 ]
 
 [[bin]]

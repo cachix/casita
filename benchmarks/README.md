@@ -115,9 +115,9 @@ claim of zero scheduling overhead follows from these three-run medians. Builds
 were running on this host during the comparison. Warm fitting-cache reads all
 issued zero pack GETs. Use `--variant-binary LABEL=PATH` for named controls.
 
-## WAL3 commit preparation
+## s3wal commit preparation
 
-`benchmark run wal3-commit-preparation --iterations 100 --output /tmp/wal3-commit-preparation.json`
+`benchmark run s3wal-commit-preparation --iterations 100 --output /tmp/s3wal-commit-preparation.json`
 compares the previous tail cloning and serializer with the current production
 preparation helpers in the same executable, alternating their order. Cases cover
 collection, 8 versus 9 deltas, and encoded records one byte below, exactly at,
@@ -130,7 +130,7 @@ Input construction and correctness checks are outside timing. The reported
 nanoseconds are totals across `iterations`, covering tail preparation, copies,
 and encoding, without WAL append, shard compaction, retry admission, or S3 I/O.
 Use an optimized test executable for performance comparisons. The suite runs in
-`benchmark all --suites wal3-commit-preparation --output /tmp/wal3-preparation-all`;
+`benchmark all --suites s3wal-commit-preparation --output /tmp/s3wal-preparation-all`;
 `--bin-dir` may supply an existing `casita-lib-test` executable. Standalone runs
 accept `--probe-binary`. Both runners retain raw timings and correctness gates.
 
@@ -138,22 +138,22 @@ accept `--probe-binary`. Both runners retain raw timings and correctness gates.
 
 `benchmark run raw-blob-closures --blobs 8192 --output /tmp/raw-blob-closures.json`
 publishes raw blobs in batches of 512, 1024 and 4096 to memory, local Turso and
-local-storage WAL3 repositories. Each batch is published as an import's
+in-memory s3wal repositories. Each batch is published as an import's
 filesystem-constructed closure, the path that formerly stored a 70-byte witness
 per blob; the batch sizes straddle the roughly 700- and 1,100-blob points where
-those witnesses would cross WAL3 tail limits. The same batches are then
-republished unchanged, which must insert no objects, so WAL3 deltas carry none,
+those witnesses would cross s3wal tail limits. The same batches are then
+republished unchanged, which must insert no objects, so s3wal deltas carry none,
 and a disjoint range is published unrooted as a control that never stored blob
 witnesses. Every case gates the inserted counts, that no blob in either range
 gained a closure witness, that an incremental check of a directory rooted over
 the first 1024 blobs settles at the root's witness, and that an audit of it
-still reaches every blob. WAL3 cases report fragment and shard writes and
+still reaches every blob. s3wal cases report fragment and shard writes and
 stored bytes for the constructed, republished and unrooted phases. Nanoseconds
 are totals across `--blobs`, which must be at least 4096 so every batch is
 full; the smoke profile uses exactly that. The suite runs in
 `benchmark all --suites raw-blob-closures`; `--bin-dir` or `--probe-binary` may
 supply an existing `casita-lib-test` executable, which must be built with the
-`s3` feature so the WAL3 cases run.
+`s3` feature so the s3wal cases run.
 
 ## Concurrent publication
 
@@ -1379,7 +1379,7 @@ inline base and one-GET open. When inline deltas reach their encoded-byte
 bound, production v1 seals them into one immutable run; binary level carries
 merge older runs without rewriting the base checkpoint. Large sharded bases
 are opened through a small map object without fetching their referenced runs.
-The authenticated sharded map includes run block routing while the WAL3 root
+The authenticated sharded map includes run block routing while the s3wal root
 stays small, so point lookup fetches one candidate chunk block without
 materializing the run; clean-base point reads fetch only
 the addressed shard, while enumeration and GC visit one shard at a time.
@@ -1409,9 +1409,9 @@ plus 274 pack prefixes. Fetching and replacing those objects would require
 about 7,533 GETs and 7,534 PUTs per seal. Across an initial 500 TB ingest that
 is roughly 1.62 billion incremental index requests, versus about 322,000 for
 immutable run PUTs, binary merge GETs, and authenticated routing-map PUTs. The other
-29.8 million catalog publications ride inside the wal3 state fragments already
+29.8 million catalog publications ride inside the s3wal state fragments already
 required by logical commits, so they add no standalone S3 request. Immutable
-byte-bounded delta runs, binary leveled merging, and wal3 root co-publication
+byte-bounded delta runs, binary leveled merging, and s3wal root co-publication
 are now active in the v1 production path; the benchmark reports their seal and
 reopen costs. A fresh-process sharded-base probe also gates cold open, point
 lookup, cache reuse, shard-by-shard enumeration and GC by exact object-store
@@ -1421,13 +1421,13 @@ the benchmark gates one GET per old data shard and one PUT per new data shard
 plus its map, and applies a 256 MiB peak-RSS ceiling at one million entries.
 Normal publications append exact deltas and immutable binary-leveled runs.
 Their exact block routing is stored in the authenticated sharded map already
-fetched at open, keeping WAL3 small without adding a GET. At 4 GiB of aggregate
+fetched at open, keeping s3wal small without adding a GET. At 4 GiB of aggregate
 encoded run data or 12 run references, the rebase folds them into a fresh
 immutable base one shard at a time. The 500 TB threshold sweep selects 4 GiB
 under a 32 MiB open-map routing budget, cutting projected complete-base rebase
 requests from 149 million to 2.4 million, including routing-map PUTs. RustFS
 integration tests use a per-instance,
-test-only threshold to exercise the same WAL3 publication path with racing
+test-only threshold to exercise the same s3wal publication path with racing
 writers without weakening the production threshold.
 The deferred-run probe separately gates sharded open at one map GET, first run
 point lookup at one range GET, and subsequent lookups at zero GETs.
@@ -1435,7 +1435,7 @@ The 500 TB routing probe additionally materializes the selected rebase interval'
 full changed-pack and chunk-block routing map, then measures authenticated map
 encode/decode time and peak RSS rather than extrapolating from the small run.
 It complements the RustFS benchmark; it does not measure network transfer or
-wal3 recovery.
+s3wal recovery.
 
 The canonical 1,000,000-entry run is also an acceptance gate. Reader peak RSS
 must stay at or below 256 MiB, hit and miss lookups must each stay at or below
@@ -1445,7 +1445,7 @@ gate. The limits live in `benchmarks/manifest.json`, so reports and exit status
 cannot silently disagree with the documented targets.
 
 `s3-pack-index` repeats the same contract through temporary RustFS buckets
-and Casita's real S3 payload plus wal3 state profile:
+and Casita's real S3 payload plus s3wal state profile:
 
 ```console
 $ benchmark run s3-pack-index \
@@ -1453,35 +1453,35 @@ $ benchmark run s3-pack-index \
 ```
 
 The helper times repository open and an open-plus-first-snapshot operation,
-including wal3 state recovery. It separately reports the state-first WAL3 and
+including s3wal state recovery. It separately reports the state-first s3wal and
 payload-index stages, first-snapshot time, unchanged cached-snapshot time, and
-payload-catalog hashing and decoding CPU. The wal3 phase table further separates
-writer/manifest recovery, fragment GET transfer, Parquet parsing, Casita state
-decoding, and conditional manifest refresh latency. It also reports record count and
+payload-catalog hashing and decoding CPU. The s3wal phase table further separates
+writer/manifest recovery, fragment GET transfer, fragment parsing, Casita state
+decoding, and manifest verification latency. It also reports record count and
 logical record bytes beside physical fragment bytes so format amplification is
 visible. Sweeping `--files` shows whether state recovery scales with repository
 cardinality independently of pack size. This distinguishes S3 request fan-out
 from CPU-bound parsing and verifies that the payload catalog is seeded from the
-opened WAL3 checkpoint without an advisory-pointer request, while WAL3 reuses a
+opened s3wal checkpoint without an advisory-pointer request, while s3wal reuses a
 checkpoint only while its manifest witness remains current. Treat mmap or a
 zero-copy table as justified only when decode is a material share of the target
-open latency; it cannot reduce wal3 freshness checks.
+open latency; it cannot reduce s3wal freshness checks.
 
 Every RustFS sample enforces the S3 request-cost gate from the same manifest.
-A complete unchanged inline-catalog warm open must use two requests: WAL3's
-initial manifest GET and one tail-fragment GET. It must use zero payload-pointer,
+A complete unchanged inline-catalog warm open uses three GETs for the
+manifest, the delta tail and its base checkpoint. It must use zero payload-pointer,
 LIST, or footer-range requests. Each subsequent unchanged snapshot must use
-exactly one conditional wal3 manifest GET and no fragment request. Any extra
+exactly one s3wal manifest HEAD and no fragment request. Any extra
 request fails the run. The report's Base column distinguishes inline,
 content-addressed checkpoint, and sharded bases and includes the number of
 immutable run objects. A clean sharded base is allowed exactly one additional
-GET for its map object, so its warm-open total is three requests.
+GET for its map object, so its warm-open total is four requests.
 
 ## S3 path-selected transfer benchmark
 
 `s3-path-transfer` isolates the path-selection behavior added by
 `transfer_path()`. It creates deterministic nested trees, imports each through
-the real S3/wal3 profile, and transfers the selected directory closure into
+the real S3/s3wal profile, and transfers the selected directory closure into
 fresh verified destinations. The default uses temporary RustFS buckets:
 
 ```console
@@ -1491,7 +1491,7 @@ $ benchmark run s3-path-transfer \
 ```
 
 The matrix reports cold and same-handle warm latency, pack range and whole GET
-counts, bytes, cache hits, and wal3 snapshot requests. Repository construction,
+counts, bytes, cache hits, and s3wal snapshot requests. Repository construction,
 import, and correctness validation are outside the timed interval. Loopback
 RustFS establishes request amplification; it does not simulate production RTT,
 so an RPC or auxiliary path index should be proposed only after the same shape
@@ -1534,7 +1534,7 @@ $ benchmark run s3-path-transfer \
 
 For `direct-s3`, the controlled RTT sits between the client and RustFS. For
 `atomic-rpc`, it sits between the client and a resolver that holds the same
-S3/wal3 repository open beside RustFS; resolver-to-RustFS traffic remains on
+S3/s3wal repository open beside RustFS; resolver-to-RustFS traffic remains on
 loopback. The receiver verifies the bounded proof bindings exactly as it does
 over the SSH transport, but the in-process benchmark channel deliberately
 omits peer authentication and encryption so it measures protocol turns rather
@@ -1605,7 +1605,7 @@ survivor range reads remain zero, the retained tree checks out, and the
 repository passes `fsck`.
 
 `s3-pack-gc` runs the same requested-density matrix through a temporary
-RustFS endpoint using Casita's real S3 payload and wal3 state implementations:
+RustFS endpoint using Casita's real S3 payload and s3wal state implementations:
 
 ```console
 $ benchmark run s3-pack-gc \
@@ -1616,10 +1616,10 @@ $ benchmark run s3-pack-gc \
 
 The RustFS report measures GC latency, whole-object requests and bytes, and
 removed chunks. Its complete request ledger includes payload inventory, reads,
-writes and deletes, the catalog update, wal3's state refresh and durable
+writes and deletes, the catalog update, s3wal's state refresh and durable
 append, immutable logical-state shards, and the checkpoint publication
-barrier. Manifest-backed gates require twelve total wal3/state requests: the
-five core wal3 requests, at most two changed logical-shard PUTs, and the
+barrier. Manifest-backed gates require twelve total s3wal/state requests: the
+five core s3wal requests, at most two changed logical-shard PUTs, and the
 first-use barrier's two GETs plus three conditional PUTs. They also require
 zero logical-shard inventory LISTs during repository collection, zero payload
 inventory LISTs, zero standalone catalog PUTs, no survivor ranges or catalog
