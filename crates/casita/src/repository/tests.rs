@@ -4065,6 +4065,119 @@ async fn interrupted_emergency_sweep_is_collectible_and_retryable() {
 }
 
 #[tokio::test]
+async fn missing_named_root_precedes_a_later_mark_limit_error() {
+    let hidden = Arc::new(StdRwLock::new(None));
+    let repository = Repository::new(
+        MemoryBlobStore::new(),
+        HiddenObjectMetadataStore {
+            inner: MemoryMetadataStore::new().unwrap(),
+            hidden: hidden.clone(),
+        },
+    );
+    let session = repository.mutation_session().await.unwrap();
+    let first = session.stage_blob(b"first").await.unwrap();
+    let first_key = first.record().key().clone();
+    let second = session.stage_blob(b"second").await.unwrap();
+    let second_key = second.record().key().clone();
+    session
+        .publish(
+            vec![first, second],
+            vec![
+                RootChange::Set {
+                    name: "a".parse().unwrap(),
+                    target: first_key.clone(),
+                },
+                RootChange::Set {
+                    name: "b".parse().unwrap(),
+                    target: second_key,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    *hidden.write().unwrap() = Some(first_key);
+    let snapshot = repository.metadata().snapshot().await.unwrap();
+    assert!(matches!(
+        mark_named_roots(snapshot.as_ref(), 1, &repository.spill_area()).await,
+        Err(RepositoryError::Metadata(MetadataError::Corruption(message)))
+            if message.contains("named root targets missing object")
+    ));
+    *hidden.write().unwrap() = None;
+    let snapshot = repository.metadata().snapshot().await.unwrap();
+    assert!(matches!(
+        mark_named_roots(snapshot.as_ref(), 1, &repository.spill_area()).await,
+        Err(RepositoryError::LimitExceeded(_))
+    ));
+}
+
+#[tokio::test]
+async fn named_root_errors_follow_frontier_order_even_when_spilling() {
+    use super::collection_mark_tests::legacy_mark_named_roots;
+
+    let hidden = Arc::new(StdRwLock::new(None));
+    let repository = Repository::with_formats(
+        MemoryBlobStore::new(),
+        HiddenObjectMetadataStore {
+            inner: MemoryMetadataStore::new().unwrap(),
+            hidden: hidden.clone(),
+        },
+        FormatRegistry::new([Arc::new(SyntheticFormat::default()) as Arc<dyn ObjectFormat>])
+            .unwrap(),
+        FormatLimits::default(),
+    );
+    let mutation = repository.mutation_session().await.unwrap();
+    let first = stage_graph(&mutation, 1, &[]).await;
+    let second = stage_graph(&mutation, 2, &[]).await;
+    let root = stage_graph(&mutation, 3, &[1, 2]).await;
+    let children = root.record().links().to_vec();
+    let root_key = root.record().key().clone();
+    mutation
+        .publish_rooted(vec![first, second, root], "root".parse().unwrap(), root_key)
+        .await
+        .unwrap();
+    drop(mutation);
+
+    // At three memory keys the queue fits, but marking the second child
+    // spills. A missing first child must still surface as corruption.
+    for missing in [None, Some(&children[0]), Some(&children[1])] {
+        *hidden.write().unwrap() = missing.cloned();
+        let snapshot = repository.metadata().snapshot().await.unwrap();
+        for max_memory_objects in [2, 3, 4] {
+            for max_spill_bytes in [1, SpillLimits::default().max_spill_bytes] {
+                let area = || {
+                    SpillArea::new(
+                        None,
+                        SpillLimits {
+                            max_memory_objects,
+                            max_spill_bytes,
+                        },
+                    )
+                };
+                for limit in 1..=3 {
+                    let previous = legacy_mark_named_roots(snapshot.as_ref(), limit, &area())
+                        .await
+                        .err();
+                    let current = mark_named_roots(snapshot.as_ref(), limit, &area())
+                        .await
+                        .err();
+                    assert_eq!(
+                        format!("{current:?}"),
+                        format!("{previous:?}"),
+                        "missing {missing:?}, memory {max_memory_objects}, bytes {max_spill_bytes}, limit {limit}"
+                    );
+                    if missing == Some(&children[0]) && max_memory_objects == 3 && limit >= 2 {
+                        assert!(matches!(
+                            current,
+                            Some(RepositoryError::Metadata(MetadataError::Corruption(_)))
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_rooted_descendant_aborts_before_logical_prune() {
     let hidden = Arc::new(StdRwLock::new(None));
     let state = HiddenObjectMetadataStore {

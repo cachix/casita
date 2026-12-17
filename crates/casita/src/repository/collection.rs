@@ -1321,6 +1321,23 @@ pub(super) struct CollectionPlan {
     pub(super) preview: CollectionPreview,
 }
 
+/// An absent record still needs a slot. Otherwise a zip can silently skip
+/// the object limit, validation and link expansion for the remaining keys.
+async fn mark_records(
+    snapshot: &dyn MetadataSnapshot,
+    keys: &[ObjectKey],
+) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
+    let records = snapshot.object_batch(keys).await?;
+    if records.len() != keys.len() {
+        return Err(MetadataError::Backend(format!(
+            "collection marking requested {} records but received {} results",
+            keys.len(),
+            records.len()
+        )));
+    }
+    Ok(records)
+}
+
 /// Mark everything reachable from every named root.
 ///
 /// The marked set spills like any other traversal, so collection on a
@@ -1353,26 +1370,43 @@ pub(super) async fn mark_named_roots(
         if frontier.is_empty() {
             break;
         }
-        let keys: Vec<_> = frontier.iter().map(|(_, key)| key.clone()).collect();
-        let found = snapshot.object_batch(&keys).await?;
+        // Mark before fetching so repeated edges are read once. Validate
+        // earlier records before the next insertion can spend spill budget
+        // shared with the queue. Keep the original FIFO frontier intact.
+        let mut steps = frontier.into_iter();
+        while !steps.as_slice().is_empty() {
+            let mut visited = marked.len();
+            let mut pending = Vec::new();
+            for (from, key) in steps.by_ref() {
+                if marked.insert(key.clone()).await? {
+                    pending.push((from, key));
+                    if marked.len() > max_objects || marked.next_insert_will_spill() {
+                        break;
+                    }
+                }
+            }
+            if pending.is_empty() {
+                break;
+            }
+            let keys: Vec<_> = pending.iter().map(|(_, key)| key.clone()).collect();
+            let found = mark_records(snapshot, &keys).await?;
 
-        for ((from, key), record) in frontier.into_iter().zip(found) {
-            if !marked.insert(key.clone()).await? {
-                continue;
-            }
-            if marked.len() > max_objects {
-                return Err(RepositoryError::LimitExceeded(format!(
-                    "collection mark exceeded {max_objects} objects"
-                )));
-            }
-            let record = record.ok_or_else(|| {
-                MetadataError::Corruption(match from {
-                    Some(from) => format!("rooted object {from} links to missing {key}"),
-                    None => format!("named root targets missing object {key}"),
-                })
-            })?;
-            for target in record.links() {
-                queue.push((Some(key.clone()), target.clone())).await?;
+            for ((from, key), record) in pending.into_iter().zip(found) {
+                visited += 1;
+                if visited > max_objects {
+                    return Err(RepositoryError::LimitExceeded(format!(
+                        "collection mark exceeded {max_objects} objects"
+                    )));
+                }
+                let record = record.ok_or_else(|| {
+                    MetadataError::Corruption(match from {
+                        Some(from) => format!("rooted object {from} links to missing {key}"),
+                        None => format!("named root targets missing object {key}"),
+                    })
+                })?;
+                for target in record.links() {
+                    queue.push((Some(key.clone()), target.clone())).await?;
+                }
             }
         }
     }
@@ -1390,17 +1424,18 @@ pub(super) async fn mark_pin_scopes(
     area: &SpillArea,
 ) -> Result<(), RepositoryError> {
     use crate::metadata::{PinResource, PinScope};
+    use crate::spill::MembershipCheck;
 
     let mut queue = TraversalQueue::new(area.clone());
-    if let Some(generation) = pins
+    let generation = pins
         .pins
         .values()
         .filter_map(|pin| match pin.scope {
             PinScope::Snapshot { generation } => Some(generation),
             _ => None,
         })
-        .max()
-    {
+        .max();
+    if let Some(generation) = generation {
         let mut records = snapshot.objects_created_through(generation);
         while let Some(record) = records.next().await {
             let record = record?;
@@ -1431,6 +1466,13 @@ pub(super) async fn mark_pin_scopes(
             }
         }
     }
+    // The scan expanded every record through its generation. Skip those
+    // records on every frontier, even after long runs of unpublished inputs.
+    let membership = if generation.is_some() {
+        MembershipCheck::BeforeLookup
+    } else {
+        MembershipCheck::OnInsert
+    };
     loop {
         let mut keys = Vec::new();
         while keys.len() < CLOSURE_FRONTIER {
@@ -1442,13 +1484,16 @@ pub(super) async fn mark_pin_scopes(
         if keys.is_empty() {
             return Ok(());
         }
-        let records = snapshot.object_batch(&keys).await?;
-        for (key, record) in keys.into_iter().zip(records) {
-            let Some(record) = record else { continue };
-            if !marked.insert(key).await? {
+        let mut pending = marked.pending_insertions(keys, membership).await?;
+        if pending.keys().is_empty() {
+            continue;
+        }
+        let records = mark_records(snapshot, pending.keys()).await?;
+        for record in records {
+            let Some((record, count)) = pending.insert_next(record).await? else {
                 continue;
-            }
-            if marked.len() > max_objects {
+            };
+            if count > max_objects {
                 return Err(RepositoryError::LimitExceeded(format!(
                     "collection mark exceeded {max_objects} objects"
                 )));

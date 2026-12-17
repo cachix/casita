@@ -726,6 +726,63 @@ retained. This isolates metadata collection, not graph traversal or payload
 reclamation. The first collection follows seeding and does not imply a cold OS
 cache. The paging investigation's paired results remain in the report above.
 
+### Collection graph marking
+
+The [named-root comparison](reports/2026-12-16-collection-mark/README.md)
+measures shared records and the effect of small spill buffers on lookup batches.
+The [snapshot comparison](reports/2026-12-15-snapshot-marking.md)
+covers closure-only pins, mixed dependencies and spill offsets.
+
+```console
+$ benchmark run collection-mark --profile smoke --repetitions 1 --output benchmarks/results/collection-mark.json
+```
+
+Both profiles also run 256 distinct parents with 8, 255 and 257 memory keys
+alongside the usual 256-key case. Compare `batch_calls` with `record_reads`
+to see how spill boundaries split requests for the same number of keys.
+Explicit `--parents` or `--memory-limits` values override the extra cases.
+
+Named-root and pin marking run over reopened Turso metadata in which each
+parent has one edge: to a shared leaf, to its own leaf, or, for a single-root
+chain, to the next directory. Smoke uses 127, 128, 255, 256, 257, 511, 512 and
+513 parents. Standard adds 8,192 and checks the distinct `snapshot-forward`
+case at 8,064, 8,191 and 8,193 parents with a 256-key spill buffer to vary
+where a flush falls within a batch. Both use 256- and 250,000-key (default) spill
+limits, so the small cases straddle the spill limit and the 256-key traversal
+frontier, and 511 to 513 parents bracket two full frontiers. Use `--shape`,
+`--parents`, `--memory-limits`, `--iterations` and `--repetitions` to select
+dimensions. Repeat `--mode` to select traversal modes.
+
+- `named` marks named roots; `pins` protects every parent through closure pins.
+- `snapshot-full` pins the final generation without closure pins.
+  `snapshot-partial` and `snapshot-sparse` combine closure pins with a snapshot
+  pin covering half the parents or only the first one.
+- `snapshot-forward` publishes unrooted parents before their leaves and pins
+  only the parents' generation. With distinct leaves every dependency is new.
+- `snapshot-mixed` runs only with distinct leaves. The first
+  `min(parents - 1, 512)` parents have newer leaves. All following parents
+  point to scanned leaves. At 513 parents the first covered leaf follows two
+  complete frontiers of misses.
+
+By default the suite compares the original unfiltered traversal (`legacy`)
+with `current`. Choose `--baseline adaptive` to compare against an experimental
+two-batch fallback, `--baseline prefix` for filtering all direct scan
+dependencies only, or `--baseline recheck` for filtering every frontier and
+repeating membership checks on insertion. Use `--strategy` to run just one
+strategy. For `named` and `pins`, `legacy` compares the previous traversal
+with the current one. Other baselines run the current traversal under both
+labels as a timing control. Each process runs one strategy and mode.
+Pairs run adjacently, in reversed order on even repetitions.
+
+Every process checks exact membership, cardinality, spill status, scanned
+record count and reopened revision. Named roots and closure pins check exact
+lookup counts under both labels. Snapshot cases also check exact lookup
+counts for `current` and `recheck`, and mixed cases check all strategies.
+Timing excludes fixture construction, audits and returned mark-set cleanup.
+The output retains record reads, scanned records, spill files and bytes, and
+process RSS. The suite is
+registered in `benchmark all`, revision comparisons and the dashboard.
+
 ### Ordered metadata inventory
 
 The [2026-09-08 ordered-scan investigation](reports/2026-09-08-ordered-scan.md)
