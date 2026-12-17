@@ -1790,6 +1790,10 @@ async fn packed_outboard_roots_survive_reopen_and_collection() {
             remaining.is_empty(),
             "unreachable packed outboards remained: {remaining:?}"
         );
+        // The final collection queues pin cleanup on this runtime. Drain it
+        // before the temporary repository disappears between iterations.
+        drop(repo);
+        crate::flush_repository_leases().await.unwrap();
     }
 }
 
