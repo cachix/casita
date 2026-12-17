@@ -688,7 +688,7 @@ impl PackedChunks {
         if bytes.len() > ROOT_LIMIT || !self.uses_state_catalog() {
             return Err(invalid());
         }
-        let _flush = self.flush_lock.lock().await;
+        let _writer = self.staging.writer().await;
         let full = {
             let staging = self.sidecars.lock().unwrap();
             staging.bytes() + PACK_ROW + bytes.len() > PACK_LIMIT
