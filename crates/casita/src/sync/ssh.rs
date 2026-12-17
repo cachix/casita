@@ -32,7 +32,7 @@ use crate::repository::RetentionHold;
 use crate::sync::TransferBatchPayload;
 use crate::sync::TransferDiscoveryAnswer;
 use crate::sync::sliced::{
-    BlobSliceSources, NoSources, SliceError, SliceIndex, SliceSources, decode_sliced,
+    BlobSliceSources, NoSources, SliceError, SliceIndex, SliceSources, SliceStats, decode_sliced,
     encode_literal_stream, encode_sliced_stream,
 };
 use crate::sync::{
@@ -472,23 +472,11 @@ impl SshTransferSession {
     ) -> Result<Option<Vec<u8>>, TransferError> {
         let ticket = self.connection.send(operation, body).await?;
         let mut turn = self.connection.receive(ticket).await?;
-        let (status, length) = read_response_header(turn.reader()).await?;
+        let (status, length) = turn.status().await?;
         let response = match status {
-            STATUS_OK => {
-                let length = bounded_length(length, MAX_CONTROL_FRAME, "control response")?;
-                let mut response = vec![0u8; length];
-                turn.reader()
-                    .read_exact(&mut response)
-                    .await
-                    .map_err(transport_io)?;
-                Some(response)
-            }
+            STATUS_OK => Some(turn.read_frame(length, "control response").await?),
             STATUS_ABSENT if length == 0 => None,
-            STATUS_ERROR => {
-                let error = read_remote_error(turn.reader(), length).await;
-                turn.finish();
-                return Err(error);
-            }
+            STATUS_ERROR => return Err(turn.remote_error(length).await),
             _ => {
                 return Err(TransferError::SourceTransport(
                     "invalid remote source response status".to_owned(),
@@ -587,15 +575,10 @@ impl TransferReadSession for SshTransferSession {
 
         let ticket = self.connection.send(OP_PATH_PROOF, &request).await?;
         let mut turn = self.connection.receive(ticket).await?;
-        let (status, length) = read_response_header(turn.reader()).await?;
+        let (status, length) = turn.status().await?;
         let response = match status {
             STATUS_OK => {
-                let length = bounded_length(length, MAX_CONTROL_FRAME, "path proof")?;
-                let mut encoded = vec![0u8; length];
-                turn.reader()
-                    .read_exact(&mut encoded)
-                    .await
-                    .map_err(transport_io)?;
+                let encoded = turn.read_frame(length, "path proof").await?;
                 let proof = crate::sync::wire::decode_path_proof(
                     &encoded,
                     components.len().saturating_add(1),
@@ -606,11 +589,7 @@ impl TransferReadSession for SshTransferSession {
             }
             STATUS_ABSENT if length == 0 => PathProofResponse::MissingRoot,
             STATUS_FALLBACK if length == 0 => PathProofResponse::Unsupported,
-            STATUS_ERROR => {
-                let error = read_remote_error(turn.reader(), length).await;
-                turn.finish();
-                return Err(error);
-            }
+            STATUS_ERROR => return Err(turn.remote_error(length).await),
             _ => {
                 return Err(TransferError::SourceTransport(
                     "invalid remote path-proof response status".to_owned(),
@@ -674,23 +653,18 @@ impl TransferReadSession for SshTransferSession {
                 TransferError::SourceTransport("pipelined request was not sent".into())
             })?;
             let mut turn = self.connection.receive(first).await?;
-            let (status, length) = read_response_header(turn.reader()).await?;
+            let (status, length) = turn.status().await?;
             if status != STATUS_OK {
                 return Err(TransferError::SourceTransport(
                     "invalid pipelined metadata response".into(),
                 ));
             }
-            let length = bounded_length(length, MAX_CONTROL_FRAME, "pipelined metadata")?;
-            let mut encoded = vec![0; length];
-            turn.reader()
-                .read_exact(&mut encoded)
-                .await
-                .map_err(transport_io)?;
+            let encoded = turn.read_frame(length, "pipelined metadata").await?;
             let records = decode_requested_records(keys, &encoded)?;
             turn.finish();
 
             let mut turn = self.connection.receive(first + 1).await?;
-            let (status, count) = read_response_header(turn.reader()).await?;
+            let (status, count) = turn.status().await?;
             if status == STATUS_FALLBACK && count == 0 {
                 turn.finish();
                 return Ok(crate::sync::TransferObjectBatch {
@@ -706,7 +680,7 @@ impl TransferReadSession for SshTransferSession {
             let mut payloads = Vec::with_capacity(keys.len());
             let mut remaining = MAX_PAYLOAD_BATCH_BYTES as u64;
             for record in &records {
-                let (status, length) = read_response_header(turn.reader()).await?;
+                let (status, length) = turn.status().await?;
                 let Some(record) = record.as_ref().filter(|record| {
                     status == STATUS_OK && length <= remaining && record.payload_size() == length
                 }) else {
@@ -747,30 +721,21 @@ impl TransferReadSession for SshTransferSession {
         let mut turn = self.connection.receive(ticket).await?;
         // Three parts follow: the records, the keys whose payloads follow,
         // then one sliced frame per such key.
-        let (status, length) = read_response_header(turn.reader()).await?;
+        let (status, length) = turn.status().await?;
         match status {
             STATUS_OK => {}
             STATUS_FALLBACK if length == 0 => {
                 turn.finish();
                 return Ok(None);
             }
-            STATUS_ERROR => {
-                let error = read_remote_error(turn.reader(), length).await;
-                turn.finish();
-                return Err(error);
-            }
+            STATUS_ERROR => return Err(turn.remote_error(length).await),
             _ => {
                 return Err(TransferError::SourceTransport(
                     "invalid discovery response status".into(),
                 ));
             }
         }
-        let length = bounded_length(length, MAX_CONTROL_FRAME, "discovery records")?;
-        let mut encoded = vec![0u8; length];
-        turn.reader()
-            .read_exact(&mut encoded)
-            .await
-            .map_err(transport_io)?;
+        let encoded = turn.read_frame(length, "discovery records").await?;
         let records = crate::sync::wire::decode_records(
             &encoded,
             MAX_TRANSFER_REQUEST_OBJECTS,
@@ -778,21 +743,16 @@ impl TransferReadSession for SshTransferSession {
         )
         .map_err(|error| TransferError::SourceTransport(error.to_string()))?;
 
-        let (status, length) = read_response_header(turn.reader()).await?;
+        let (status, length) = turn.status().await?;
         if status != STATUS_OK {
             return Err(TransferError::SourceTransport(
                 "invalid discovery payload key list".into(),
             ));
         }
-        let length = bounded_length(length, MAX_CONTROL_FRAME, "discovery payload keys")?;
-        let mut encoded = vec![0u8; length];
-        turn.reader()
-            .read_exact(&mut encoded)
-            .await
-            .map_err(transport_io)?;
+        let encoded = turn.read_frame(length, "discovery payload keys").await?;
         let payload_keys = decode_object_keys(&encoded).map_err(TransferError::SourceTransport)?;
 
-        let (status, count) = read_response_header(turn.reader()).await?;
+        let (status, count) = turn.status().await?;
         if status != STATUS_OK
             || count != payload_keys.len() as u64
             || payload_keys.len() > MAX_PAYLOAD_BATCH_OBJECTS
@@ -813,7 +773,7 @@ impl TransferReadSession for SshTransferSession {
                     "discovery payload for a key without a record".into(),
                 ));
             };
-            let (status, length) = read_response_header(turn.reader()).await?;
+            let (status, length) = turn.status().await?;
             if status != STATUS_OK || length != record.payload_size() || length > remaining {
                 return Err(TransferError::SourceTransport(
                     "invalid discovery payload length".into(),
@@ -852,7 +812,7 @@ impl TransferReadSession for SshTransferSession {
         // Any cancellation, short read, or invalid frame leaves the connection
         // poisoned until the entire batch has been consumed successfully.
         let mut turn = self.connection.receive(ticket).await?;
-        let (status, count) = read_response_header(turn.reader()).await?;
+        let (status, count) = turn.status().await?;
         if status == STATUS_FALLBACK && count == 0 {
             turn.finish();
             return Ok(None);
@@ -864,7 +824,7 @@ impl TransferReadSession for SshTransferSession {
         }
         let mut readers = Vec::with_capacity(records.len());
         for record in records {
-            let (status, length) = read_response_header(turn.reader()).await?;
+            let (status, length) = turn.status().await?;
             if status != STATUS_OK || length != record.payload_size() {
                 return Err(TransferError::SourceTransport(format!(
                     "invalid batched payload for {}",
@@ -886,7 +846,7 @@ impl TransferReadSession for SshTransferSession {
             .send(OP_PAYLOAD, &record.key().encode())
             .await?;
         let mut turn = self.connection.receive(ticket).await?;
-        let (status, length) = read_response_header(turn.reader()).await?;
+        let (status, length) = turn.status().await?;
         match status {
             STATUS_OK => {
                 if length != record.payload_size() {
@@ -902,11 +862,7 @@ impl TransferReadSession for SshTransferSession {
                 turn.finish();
                 Ok(None)
             }
-            STATUS_ERROR => {
-                let error = read_remote_error(turn.reader(), length).await;
-                turn.finish();
-                Err(error)
-            }
+            STATUS_ERROR => Err(turn.remote_error(length).await),
             _ => Err(TransferError::SourceTransport(
                 "invalid remote payload response status".to_owned(),
             )),
@@ -923,7 +879,7 @@ impl TransferReadSession for SshTransferSession {
             .send(OP_PROOF, &record.key().encode())
             .await?;
         let mut turn = self.connection.receive(ticket).await?;
-        let (status, length) = read_response_header(turn.reader()).await?;
+        let (status, length) = turn.status().await?;
         match status {
             STATUS_OK if length == expected => {
                 if length == 0 {
@@ -940,11 +896,7 @@ impl TransferReadSession for SshTransferSession {
                 turn.finish();
                 Ok(None)
             }
-            STATUS_ERROR => {
-                let error = read_remote_error(turn.reader(), length).await;
-                turn.finish();
-                Err(error)
-            }
+            STATUS_ERROR => Err(turn.remote_error(length).await),
             _ => Err(TransferError::SourceTransport(
                 "invalid Bao stream response".into(),
             )),
@@ -972,7 +924,7 @@ impl TransferReadSession for SshTransferSession {
             let Ok(mut turn) = connection.receive(ticket).await else {
                 return;
             };
-            let Ok((status, length)) = read_response_header(turn.reader()).await else {
+            let Ok((status, length)) = turn.status().await else {
                 return;
             };
             match status {
@@ -987,9 +939,8 @@ impl TransferReadSession for SshTransferSession {
                     }
                 }
                 STATUS_ERROR => {
-                    let error = read_remote_error(turn.reader(), length).await;
+                    let error = turn.remote_error(length).await;
                     tracing::warn!(%error, "source rejected offered slice bases");
-                    turn.finish();
                 }
                 _ => {}
             }
@@ -1010,7 +961,7 @@ impl TransferReadSession for SshTransferSession {
         // The frame is self-delimiting: a decode failure before its end
         // leaves the stream unusable, while a missing source consumes it.
         let mut turn = self.connection.receive(ticket).await?;
-        let (status, length) = read_response_header(turn.reader()).await?;
+        let (status, length) = turn.status().await?;
         match status {
             STATUS_OK => {
                 if length != record.payload_size() {
@@ -1047,11 +998,7 @@ impl TransferReadSession for SshTransferSession {
                 turn.finish();
                 Ok(SlicedReceipt::Absent)
             }
-            STATUS_ERROR => {
-                let error = read_remote_error(turn.reader(), length).await;
-                turn.finish();
-                Err(error)
-            }
+            STATUS_ERROR => Err(turn.remote_error(length).await),
             _ => Err(TransferError::SourceTransport(
                 "invalid sliced payload response".into(),
             )),
@@ -1243,6 +1190,43 @@ impl Turn {
         &mut **self.boxed()
     }
 
+    async fn status(&mut self) -> Result<(u8, u64), TransferError> {
+        let mut header = [0u8; RESPONSE_HEADER_LEN];
+        self.reader()
+            .read_exact(&mut header)
+            .await
+            .map_err(transport_io)?;
+        Ok((
+            header[0],
+            u64::from_le_bytes(header[1..].try_into().expect("header width is fixed")),
+        ))
+    }
+
+    async fn read_frame(&mut self, length: u64, what: &str) -> Result<Vec<u8>, TransferError> {
+        let length = bounded_length(length, MAX_CONTROL_FRAME, what)?;
+        let mut frame = vec![0; length];
+        self.reader()
+            .read_exact(&mut frame)
+            .await
+            .map_err(transport_io)?;
+        Ok(frame)
+    }
+
+    // Only a fully consumed error leaves the stream aligned for the next turn.
+    async fn remote_error(mut self, length: u64) -> TransferError {
+        let Ok(length) = bounded_length(length, MAX_ERROR_FRAME, "remote error") else {
+            return TransferError::SourceTransport(
+                "remote error frame exceeds its limit".to_owned(),
+            );
+        };
+        let mut encoded = vec![0; length];
+        if let Err(error) = self.reader().read_exact(&mut encoded).await {
+            return transport_io(error);
+        }
+        self.finish();
+        TransferError::SourceTransport(String::from_utf8_lossy(&encoded).into_owned())
+    }
+
     fn finish(mut self) {
         self.done = true;
         if let Some(mut guard) = self.guard.take() {
@@ -1418,31 +1402,6 @@ async fn write_request(
     writer.write_all(&header).await.map_err(transport_io)?;
     writer.write_all(body).await.map_err(transport_io)?;
     writer.flush().await.map_err(transport_io)
-}
-
-async fn read_response_header(
-    reader: &mut (dyn AsyncRead + Send + Unpin),
-) -> Result<(u8, u64), TransferError> {
-    let mut header = [0u8; RESPONSE_HEADER_LEN];
-    reader.read_exact(&mut header).await.map_err(transport_io)?;
-    Ok((
-        header[0],
-        u64::from_le_bytes(header[1..].try_into().expect("header width is fixed")),
-    ))
-}
-
-async fn read_remote_error(
-    reader: &mut (dyn AsyncRead + Send + Unpin),
-    length: u64,
-) -> TransferError {
-    let Ok(length) = bounded_length(length, MAX_ERROR_FRAME, "remote error") else {
-        return TransferError::SourceTransport("remote error frame exceeds its limit".to_owned());
-    };
-    let mut encoded = vec![0u8; length];
-    if let Err(error) = reader.read_exact(&mut encoded).await {
-        return transport_io(error);
-    }
-    TransferError::SourceTransport(String::from_utf8_lossy(&encoded).into_owned())
 }
 
 fn bounded_length(length: u64, limit: usize, what: &str) -> Result<usize, TransferError> {
@@ -1652,32 +1611,15 @@ where
                             "missing batched payload".into(),
                         ));
                     };
-                    write_response_header(&mut output, STATUS_OK, record.payload_size()).await?;
-                    let encoded = if slice_index.entries() > 0 {
-                        encode_sliced_stream(
-                            record.payload(),
-                            record.payload_size(),
-                            reader,
-                            &slice_index,
-                            &slice_sources,
-                            &mut output,
-                        )
-                        .await
-                    } else {
-                        encode_literal_stream(
-                            record.payload(),
-                            record.payload_size(),
-                            reader,
-                            &mut output,
-                        )
-                        .await
-                    };
-                    if let Err(error) = encoded {
-                        return Err(SshTransportError::Protocol(format!(
-                            "batched payload for {} failed: {error}",
-                            record.key()
-                        )));
-                    }
+                    serve_encoded_payload(
+                        &record,
+                        reader,
+                        &slice_index,
+                        &slice_sources,
+                        &mut output,
+                        "batched",
+                    )
+                    .await?;
                 }
                 output.flush().await?;
             }
@@ -1762,41 +1704,22 @@ where
                             write_error(&mut output, &error.to_string()).await?;
                             continue;
                         }
-                        write_response_header(&mut output, STATUS_OK, record.payload_size())
-                            .await?;
-                        let encoded = if slice_index.entries() > 0 {
-                            encode_sliced_stream(
-                                record.payload(),
-                                record.payload_size(),
-                                reader,
-                                &slice_index,
-                                &slice_sources,
-                                &mut output,
-                            )
-                            .await
-                        } else {
-                            encode_literal_stream(
-                                record.payload(),
-                                record.payload_size(),
-                                reader,
-                                &mut output,
-                            )
-                            .await
-                        };
-                        match encoded {
-                            Ok(stats) => tracing::debug!(
-                                copies = stats.copies,
-                                copy_bytes = stats.copy_bytes,
-                                literal_bytes = stats.literal_bytes,
-                                frame_bytes = stats.frame_bytes,
-                                "served sliced payload"
-                            ),
-                            Err(error) => {
-                                return Err(SshTransportError::Protocol(format!(
-                                    "sliced payload for {key} failed: {error}"
-                                )));
-                            }
-                        }
+                        let stats = serve_encoded_payload(
+                            &record,
+                            reader,
+                            &slice_index,
+                            &slice_sources,
+                            &mut output,
+                            "sliced",
+                        )
+                        .await?;
+                        tracing::debug!(
+                            copies = stats.copies,
+                            copy_bytes = stats.copy_bytes,
+                            literal_bytes = stats.literal_bytes,
+                            frame_bytes = stats.frame_bytes,
+                            "served sliced payload"
+                        );
                         output.flush().await?;
                     }
                     Ok(None) => write_absent(&mut output).await?,
@@ -1841,33 +1764,15 @@ where
                                 "missing discovery payload".into(),
                             ));
                         };
-                        write_response_header(&mut output, STATUS_OK, record.payload_size())
-                            .await?;
-                        let encoded = if slice_index.entries() > 0 {
-                            encode_sliced_stream(
-                                record.payload(),
-                                record.payload_size(),
-                                reader,
-                                &slice_index,
-                                &slice_sources,
-                                &mut output,
-                            )
-                            .await
-                        } else {
-                            encode_literal_stream(
-                                record.payload(),
-                                record.payload_size(),
-                                reader,
-                                &mut output,
-                            )
-                            .await
-                        };
-                        if let Err(error) = encoded {
-                            return Err(SshTransportError::Protocol(format!(
-                                "discovery payload for {} failed: {error}",
-                                record.key()
-                            )));
-                        }
+                        serve_encoded_payload(
+                            record,
+                            reader,
+                            &slice_index,
+                            &slice_sources,
+                            &mut output,
+                            "discovery",
+                        )
+                        .await?;
                     }
                     output.flush().await?;
                     tracing::debug!(
@@ -1883,6 +1788,29 @@ where
             _ => write_error(&mut output, "unknown source operation").await?,
         }
     }
+}
+
+async fn serve_encoded_payload(
+    record: &ObjectRecord,
+    reader: impl AsyncRead + Unpin,
+    index: &SliceIndex,
+    sources: &dyn SliceSources,
+    output: &mut (impl AsyncWrite + Unpin),
+    context: &str,
+) -> Result<SliceStats, SshTransportError> {
+    let size = record.payload_size();
+    write_response_header(output, STATUS_OK, size).await?;
+    let encoded = if index.entries() > 0 {
+        encode_sliced_stream(record.payload(), size, reader, index, sources, output).await
+    } else {
+        encode_literal_stream(record.payload(), size, reader, output).await
+    };
+    encoded.map_err(|error| {
+        SshTransportError::Protocol(format!(
+            "{context} payload for {} failed: {error}",
+            record.key()
+        ))
+    })
 }
 
 /// A discovery answer before encoding: records breadth first from the
@@ -2575,7 +2503,7 @@ mod tests {
             response.push(STATUS_OK);
             response.extend_from_slice(&u64::to_le_bytes(length));
             response.extend_from_slice(body);
-            let session = test_batch_session(Box::new(std::io::Cursor::new(response)));
+            let session = test_session(Box::new(std::io::Cursor::new(response)));
             assert!(
                 session
                     .payload_batch(&records, 1024, &NoSources)
@@ -2585,7 +2513,7 @@ mod tests {
             assert!(session.object(records[0].key()).await.is_err());
         }
         let (reader, _peer) = tokio::io::duplex(64);
-        let session = test_batch_session(Box::new(reader));
+        let session = test_session(Box::new(reader));
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(1),
@@ -2597,7 +2525,43 @@ mod tests {
         assert!(session.object(records[0].key()).await.is_err());
     }
 
-    fn test_batch_session(reader: Box<dyn AsyncRead + Send + Unpin>) -> SshTransferSession {
+    #[tokio::test]
+    async fn complete_remote_error_leaves_the_next_turn_aligned() {
+        let name = RootName::try_from("file").unwrap();
+        let mut response = Vec::new();
+        write_error(&mut response, "denied").await.unwrap();
+        write_absent(&mut response).await.unwrap();
+        let session = test_session(Box::new(std::io::Cursor::new(response)));
+        assert!(matches!(
+            session.root(&name).await,
+            Err(TransferError::SourceTransport(message)) if message == "denied"
+        ));
+        assert_eq!(session.root(&name).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn malformed_remote_errors_poison_the_connection() {
+        let name = RootName::try_from("file").unwrap();
+        // Unread bytes in an oversized error could look like a valid response.
+        let mut absent = Vec::new();
+        write_absent(&mut absent).await.unwrap();
+        for (length, body) in [
+            (MAX_ERROR_FRAME as u64 + 1, absent.as_slice()),
+            (4, b"cut".as_slice()),
+        ] {
+            let mut response = Vec::new();
+            write_response_header(&mut response, STATUS_ERROR, length)
+                .await
+                .unwrap();
+            response.extend_from_slice(body);
+            let session = test_session(Box::new(std::io::Cursor::new(response)));
+            assert!(session.root(&name).await.is_err());
+            assert!(session.root(&name).await.is_err());
+            assert_eq!(session.transport_requests(), Some(1));
+        }
+    }
+
+    fn test_session(reader: Box<dyn AsyncRead + Send + Unpin>) -> SshTransferSession {
         SshTransferSession {
             revision: RepositoryRevision::from_bytes([0; 32]),
             connection: Arc::new(RpcConnection::new(
@@ -2722,7 +2686,7 @@ mod tests {
             response.push(STATUS_OK);
             response.extend_from_slice(&length.to_le_bytes());
             response.extend_from_slice(body);
-            let session = test_batch_session(Box::new(std::io::Cursor::new(response)));
+            let session = test_session(Box::new(std::io::Cursor::new(response)));
             assert!(
                 session
                     .object_payload_batch(&keys, MAX_PAYLOAD_BATCH_BYTES, &NoSources)
@@ -2732,7 +2696,7 @@ mod tests {
             assert!(session.object(&keys[0]).await.is_err());
         }
         let (reader, _peer) = tokio::io::duplex(64);
-        let session = test_batch_session(Box::new(reader));
+        let session = test_session(Box::new(reader));
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_millis(1),
