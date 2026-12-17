@@ -289,20 +289,18 @@ impl WitnessLog {
 
 #[async_trait::async_trait]
 impl MetadataStore for WitnessLog {
-    fn supports_metadata_records(&self) -> bool {
-        self.inner.supports_metadata_records()
-    }
-
-    fn supports_root_retention(&self) -> bool {
-        self.inner.supports_root_retention()
-    }
-
     async fn try_collection_lease(&self) -> Result<Option<RepositoryLease>, MetadataError> {
         self.inner.try_collection_lease().await
     }
 
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
+    fn capabilities(&self) -> casita::experimental::MetadataCapabilities {
+        self.inner.capabilities()
+    }
+    async fn commit_checked(
+        &self,
+        mutation: MetadataMutation,
+    ) -> Result<CommitResult, MetadataError> {
+        self.inner.commit_checked(mutation).await
     }
 
     async fn pin_store(&self) -> Result<Arc<dyn PinStore>, MetadataError> {

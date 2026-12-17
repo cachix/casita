@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::ChunkedBlobStore;
-use crate::metadata::{CommitResult, MetadataSnapshot};
+use crate::metadata::CommitResult;
 use crate::object_store::{ObjectStore, memory::InMemory, path::Path};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -20,40 +20,24 @@ struct PausedCommitStore {
     fail: bool,
 }
 
-#[async_trait]
-impl MetadataStore for PausedCommitStore {
-    async fn try_collection_lease(
-        &self,
-    ) -> Result<Option<crate::metadata::RepositoryLease>, MetadataError> {
-        self.inner.try_collection_lease().await
-    }
-    async fn pin_store(&self) -> Result<Arc<dyn crate::metadata::PinStore>, MetadataError> {
-        self.inner.pin_store().await
-    }
-
-    fn coordinates_payload_catalog(&self) -> bool {
-        true
-    }
-
-    async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-        self.inner.snapshot().await
-    }
-
-    async fn commit(
-        &self,
-        expected: &crate::RepositoryRevision,
-        mutation: MetadataMutation,
-    ) -> Result<CommitResult, MetadataError> {
-        if !self.pause.used.swap(true, Ordering::SeqCst) {
-            self.pause.reached.notify_one();
-            self.pause.resume.notified().await;
-            if self.fail {
-                return Err(MetadataError::Backend(
-                    "injected catalog commit failure".into(),
-                ));
+crate::test_util::native::impl_metadata_store! {
+    PausedCommitStore {
+        async fn commit(
+            &self,
+            expected: &crate::RepositoryRevision,
+            mutation: MetadataMutation,
+        ) -> Result<CommitResult, MetadataError> {
+            if !self.pause.used.swap(true, Ordering::SeqCst) {
+                self.pause.reached.notify_one();
+                self.pause.resume.notified().await;
+                if self.fail {
+                    return Err(MetadataError::Backend(
+                        "injected catalog commit failure".into(),
+                    ));
+                }
             }
+            self.inner.commit(expected, mutation).await
         }
-        self.inner.commit(expected, mutation).await
     }
 }
 

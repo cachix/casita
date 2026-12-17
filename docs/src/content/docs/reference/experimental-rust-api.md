@@ -303,11 +303,20 @@ Lazy snapshots also report immutable files through `retention_resources()`.
 
 `DataPinLease` protects scoped reads and staged writes while collection proceeds.
 `RepositoryLease` is collector-only ownership returned by `try_collection_lease()`.
-Both `try_collection_lease()` and `coordinates_payload_catalog()` are required:
-a store shared between processes without a common lock returns a durable
-lease, while local and in-memory stores return `RepositoryLease::process_local()`.
-Wrappers forward both, so they cannot silently drop a shared store's collector
-exclusion or its payload catalog.
+Every metadata store must implement `try_collection_lease()`. Stores shared
+between processes without a common lock return a durable lease. Local and
+in-memory stores return `RepositoryLease::process_local()`.
+
+Implement `MetadataStore::capabilities()` to return a `MetadataCapabilities`
+value. Repository construction reads it once. Set `records` when snapshots
+expose application records and the backend supports atomic checks and changes
+through `commit_checked()`. Set `root_retention` when root changes also
+maintain the retention policy atomically. Set `coordinates_payload_catalog`
+when the store commits and snapshots the physical payload catalog.
+
+Wrappers should forward the inner store's lease, capabilities, and the
+operations they advertise. A wrapper that replaces snapshots with a view
+that omits application records must clear both `records` and `root_retention`.
 
 For an already-open repository, `recover_collection(&collector_token)` retries
 an interrupted physical collection using the exact token in its pin inventory.

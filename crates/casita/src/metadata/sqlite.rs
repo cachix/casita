@@ -822,12 +822,6 @@ impl MetadataStore for TursoMetadataStore {
             .map_err(from_database_error)?
     }
 
-    fn supports_metadata_records(&self) -> bool {
-        true
-    }
-    fn supports_root_retention(&self) -> bool {
-        true
-    }
     fn verification_facts(&self) -> Option<Arc<dyn super::VerificationFacts>> {
         Some(Arc::new(TursoVerificationFacts {
             db: self.db.clone(),
@@ -862,8 +856,12 @@ impl MetadataStore for TursoMetadataStore {
         )));
         Ok(self.pins.get().expect("pin store initialized").clone())
     }
-    fn coordinates_payload_catalog(&self) -> bool {
-        true
+    fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+        crate::metadata::MetadataCapabilities {
+            records: true,
+            root_retention: true,
+            coordinates_payload_catalog: true,
+        }
     }
     async fn try_collection_lease(&self) -> Result<Option<super::RepositoryLease>, MetadataError> {
         Ok(Some(super::RepositoryLease::process_local()))

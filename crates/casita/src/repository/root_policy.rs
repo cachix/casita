@@ -82,7 +82,7 @@ where
         if snapshot.root(name).await?.is_none() {
             return Ok(None);
         }
-        if !self.state.supports_root_retention() {
+        if !self.metadata_capabilities().root_retention {
             return Ok(Some(RootRetention::Permanent));
         }
         let policy = snapshot.get(&[policy_key(name)]).await?;
@@ -102,7 +102,7 @@ where
         name: &RootName,
         retention: RootRetention,
     ) -> Result<(), RepositoryError> {
-        if !self.state.supports_root_retention() {
+        if !self.metadata_capabilities().root_retention {
             return Err(RepositoryError::Metadata(
                 MetadataError::UnsupportedMetadata,
             ));
@@ -142,7 +142,7 @@ where
         name: &RootName,
         target: &ObjectKey,
     ) -> Result<(), RepositoryError> {
-        if !self.state.supports_root_retention() {
+        if !self.metadata_capabilities().root_retention {
             return Ok(());
         }
         let key = policy_key(name);
@@ -198,7 +198,7 @@ where
         expected: Option<ObjectKey>,
         retention: Option<RootRetention>,
     ) -> Result<ConditionalPublishResult, RepositoryError> {
-        if retention.is_some() && !self.state.supports_root_retention() {
+        if retention.is_some() && !self.metadata_capabilities().root_retention {
             return Err(MetadataError::UnsupportedMetadata.into());
         }
         let metadata = retention
@@ -229,7 +229,7 @@ where
         target: ObjectKey,
         retention: RootRetention,
     ) -> Result<(), RepositoryError> {
-        if !self.state.supports_root_retention() {
+        if !self.metadata_capabilities().root_retention {
             return Err(RepositoryError::Metadata(
                 MetadataError::UnsupportedMetadata,
             ));
@@ -273,7 +273,7 @@ where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<crate::DiskUsage, RepositoryError>>,
     {
-        if !self.state.supports_root_retention() {
+        if !self.metadata_capabilities().root_retention {
             return Ok(0);
         }
         let mut released = 0;
@@ -295,7 +295,7 @@ where
     /// when no eligible root remains. Kept separate from the disk probe so
     /// correctness tests can exercise selection without filling a filesystem.
     pub(crate) async fn evict_next_root(&self) -> Result<Option<RootName>, RepositoryError> {
-        if !self.state.supports_root_retention() {
+        if !self.metadata_capabilities().root_retention {
             return Ok(None);
         }
         loop {

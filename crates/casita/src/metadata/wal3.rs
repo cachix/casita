@@ -1416,8 +1416,12 @@ impl MetadataStore for Wal3MetadataStore {
         self.repository_coordination().await?.acquire().await
     }
 
-    fn coordinates_payload_catalog(&self) -> bool {
-        true
+    fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+        crate::metadata::MetadataCapabilities {
+            records: false,
+            root_retention: false,
+            coordinates_payload_catalog: true,
+        }
     }
 
     #[tracing::instrument(

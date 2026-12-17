@@ -285,6 +285,10 @@ impl<PS, SS> Repository<PS, SS> {
         &self.state
     }
 
+    pub(crate) fn metadata_capabilities(&self) -> crate::metadata::MetadataCapabilities {
+        self.publication.capabilities
+    }
+
     /// Registered deterministic object formats.
     pub fn formats(&self) -> &FormatRegistry {
         &self.formats

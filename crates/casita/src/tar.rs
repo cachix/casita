@@ -276,7 +276,7 @@ where
         R: AsyncRead + Unpin + Send,
     {
         validate_limits(limits)?;
-        if retention.is_some() && !self.metadata().supports_root_retention() {
+        if retention.is_some() && !self.metadata_capabilities().root_retention {
             return Err(
                 RepositoryError::Metadata(crate::MetadataError::UnsupportedMetadata).into(),
             );

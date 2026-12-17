@@ -693,8 +693,13 @@ impl MetadataStore for HiddenObjectMetadataStore {
     ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError> {
         self.inner.try_collection_lease().await
     }
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
+    fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+        // The custom snapshot exposes only the object graph.
+        crate::metadata::MetadataCapabilities {
+            records: false,
+            root_retention: false,
+            ..self.inner.capabilities()
+        }
     }
     async fn pin_store(
         &self,
@@ -977,8 +982,14 @@ impl<SS: MetadataStore> MetadataStore for FailingCommitMetadataStore<SS> {
         self.inner.pin_store().await
     }
 
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
+    fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+        self.inner.capabilities()
+    }
+    async fn commit_checked(
+        &self,
+        mutation: MetadataMutation,
+    ) -> Result<CommitResult, MetadataError> {
+        self.inner.commit_checked(mutation).await
     }
 
     async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
@@ -999,75 +1010,39 @@ impl<SS: MetadataStore> MetadataStore for FailingCommitMetadataStore<SS> {
     }
 }
 
-#[async_trait]
-impl MetadataStore for StorageFullOnceMetadataStore {
-    async fn try_collection_lease(
-        &self,
-    ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError> {
-        self.inner.try_collection_lease().await
-    }
-    async fn pin_store(
-        &self,
-    ) -> Result<std::sync::Arc<dyn crate::metadata::PinStore>, crate::metadata::MetadataError> {
-        self.inner.pin_store().await
-    }
-
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
-    }
-
-    async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-        self.inner.snapshot().await
-    }
-
-    async fn commit(
-        &self,
-        expected: &crate::RepositoryRevision,
-        mutation: MetadataMutation,
-    ) -> Result<CommitResult, MetadataError> {
-        if self.fail_once.swap(false, Ordering::SeqCst) {
-            return Err(MetadataError::StorageFull);
+crate::test_util::native::impl_metadata_store! {
+    StorageFullOnceMetadataStore {
+        async fn commit(
+            &self,
+            expected: &crate::RepositoryRevision,
+            mutation: MetadataMutation,
+        ) -> Result<CommitResult, MetadataError> {
+            if self.fail_once.swap(false, Ordering::SeqCst) {
+                return Err(MetadataError::StorageFull);
+            }
+            self.inner.commit(expected, mutation).await
         }
-        self.inner.commit(expected, mutation).await
     }
 }
 
-#[async_trait]
-impl MetadataStore for InterruptedEmergencyMetadataStore {
-    async fn try_collection_lease(
-        &self,
-    ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError> {
-        self.inner.try_collection_lease().await
-    }
-    async fn pin_store(
-        &self,
-    ) -> Result<std::sync::Arc<dyn crate::metadata::PinStore>, crate::metadata::MetadataError> {
-        self.inner.pin_store().await
-    }
-
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
-    }
-
-    async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-        self.inner.snapshot().await
-    }
-
-    async fn commit(
-        &self,
-        expected: &crate::RepositoryRevision,
-        mutation: MetadataMutation,
-    ) -> Result<CommitResult, MetadataError> {
-        match self
-            .failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                value.checked_sub(1)
-            }) {
-            Ok(2) => Err(MetadataError::StorageFull),
-            Ok(1) => Err(MetadataError::Backend(
-                "injected failure after emergency sweep".to_owned(),
-            )),
-            _ => self.inner.commit(expected, mutation).await,
+crate::test_util::native::impl_metadata_store! {
+    InterruptedEmergencyMetadataStore {
+        async fn commit(
+            &self,
+            expected: &crate::RepositoryRevision,
+            mutation: MetadataMutation,
+        ) -> Result<CommitResult, MetadataError> {
+            match self
+                .failures
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                    value.checked_sub(1)
+                }) {
+                Ok(2) => Err(MetadataError::StorageFull),
+                Ok(1) => Err(MetadataError::Backend(
+                    "injected failure after emergency sweep".to_owned(),
+                )),
+                _ => self.inner.commit(expected, mutation).await,
+            }
         }
     }
 }
@@ -1079,8 +1054,18 @@ impl MetadataStore for StaleOnceMetadataStore {
     ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError> {
         self.inner.try_collection_lease().await
     }
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
+    fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+        crate::metadata::MetadataCapabilities {
+            root_retention: false,
+            ..self.inner.capabilities()
+        }
+    }
+
+    async fn commit_checked(
+        &self,
+        mutation: MetadataMutation,
+    ) -> Result<CommitResult, MetadataError> {
+        self.inner.commit_checked(mutation).await
     }
     async fn pin_store(
         &self,
@@ -2126,8 +2111,13 @@ async fn snapshot_admission_retries_when_metadata_files_change_at_the_same_revis
         {
             self.inner.try_collection_lease().await
         }
-        fn coordinates_payload_catalog(&self) -> bool {
-            self.inner.coordinates_payload_catalog()
+        fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+            // The custom snapshot exposes only the object graph.
+            crate::metadata::MetadataCapabilities {
+                records: false,
+                root_retention: false,
+                ..self.inner.capabilities()
+            }
         }
         async fn pin_store(&self) -> Result<Arc<dyn crate::metadata::PinStore>, MetadataError> {
             self.inner.pin_store().await
@@ -2664,7 +2654,9 @@ async fn conditional_root_set_retries_unrelated_revisions_and_checks_retention_s
         inner: MemoryMetadataStore::new().unwrap(),
         stale_once: stale_once.clone(),
     };
-    // This wrapper intentionally does not opt into root-retention records.
+    // A store may implement checked records without maintaining root policy.
+    assert!(state.capabilities().records);
+    assert!(!state.capabilities().root_retention);
     let repository = Repository::new(MemoryBlobStore::new(), state);
     let session = repository.mutation_session().await.unwrap();
     let object = session.stage_blob(b"conditional target").await.unwrap();
@@ -2720,48 +2712,29 @@ async fn conditional_publication_reports_a_concurrent_root_change() {
         competing: Arc<std::sync::RwLock<Option<(RootName, ObjectKey)>>>,
     }
 
-    #[async_trait]
-    impl MetadataStore for RepointOnceMetadataStore {
-        async fn try_collection_lease(
-            &self,
-        ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError>
-        {
-            self.inner.try_collection_lease().await
-        }
-        fn coordinates_payload_catalog(&self) -> bool {
-            self.inner.coordinates_payload_catalog()
-        }
-        async fn pin_store(
-            &self,
-        ) -> Result<std::sync::Arc<dyn crate::metadata::PinStore>, crate::metadata::MetadataError>
-        {
-            self.inner.pin_store().await
-        }
-
-        async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-            self.inner.snapshot().await
-        }
-
-        async fn commit(
-            &self,
-            expected: &crate::RepositoryRevision,
-            mutation: MetadataMutation,
-        ) -> Result<CommitResult, MetadataError> {
-            let competing = self
-                .competing
-                .write()
-                .map_err(|_| MetadataError::Poisoned)?
-                .take();
-            if let Some((name, target)) = competing {
-                let mut repoint = MetadataMutation::new();
-                repoint.set_root(name, target);
-                let competing = self.inner.commit(expected, repoint).await?;
-                return Err(MetadataError::StaleRevision {
-                    expected: *expected,
-                    actual: competing.revision,
-                });
+    crate::test_util::native::impl_metadata_store! {
+        RepointOnceMetadataStore {
+            async fn commit(
+                &self,
+                expected: &crate::RepositoryRevision,
+                mutation: MetadataMutation,
+            ) -> Result<CommitResult, MetadataError> {
+                let competing = self
+                    .competing
+                    .write()
+                    .map_err(|_| MetadataError::Poisoned)?
+                    .take();
+                if let Some((name, target)) = competing {
+                    let mut repoint = MetadataMutation::new();
+                    repoint.set_root(name, target);
+                    let competing = self.inner.commit(expected, repoint).await?;
+                    return Err(MetadataError::StaleRevision {
+                        expected: *expected,
+                        actual: competing.revision,
+                    });
+                }
+                self.inner.commit(expected, mutation).await
             }
-            self.inner.commit(expected, mutation).await
         }
     }
 

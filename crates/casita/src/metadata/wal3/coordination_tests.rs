@@ -553,33 +553,20 @@ struct RejectedCollectionCommit {
     reject: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[async_trait]
-impl MetadataStore for RejectedCollectionCommit {
-    async fn pin_store(&self) -> Result<Arc<dyn crate::metadata::PinStore>, MetadataError> {
-        self.inner.pin_store().await
-    }
-    async fn try_collection_lease(
-        &self,
-    ) -> Result<Option<crate::metadata::RepositoryLease>, MetadataError> {
-        self.inner.try_collection_lease().await
-    }
-    fn coordinates_payload_catalog(&self) -> bool {
-        true
-    }
-    async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-        self.inner.snapshot().await
-    }
-    async fn commit(
-        &self,
-        expected: &RepositoryRevision,
-        mutation: MetadataMutation,
-    ) -> Result<CommitResult, MetadataError> {
-        if mutation.retained_objects.is_some() && self.reject.load(Ordering::SeqCst) {
-            return Err(MetadataError::Backend(
-                "injected logical prune rejection".into(),
-            ));
+crate::test_util::native::impl_metadata_store! {
+    RejectedCollectionCommit {
+        async fn commit(
+            &self,
+            expected: &RepositoryRevision,
+            mutation: MetadataMutation,
+        ) -> Result<CommitResult, MetadataError> {
+            if mutation.retained_objects.is_some() && self.reject.load(Ordering::SeqCst) {
+                return Err(MetadataError::Backend(
+                    "injected logical prune rejection".into(),
+                ));
+            }
+            self.inner.commit(expected, mutation).await
         }
-        self.inner.commit(expected, mutation).await
     }
 }
 

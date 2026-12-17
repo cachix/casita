@@ -660,7 +660,7 @@ impl Repository {
     /// The snapshot lasts only for this call; separate calls may see different
     /// revisions. Use [`Self::metadata_reader`] to share a snapshot across calls.
     pub async fn get(&self, keys: &[MetadataKey]) -> Result<Vec<Option<bytes::Bytes>>, Error> {
-        if !self.inner.metadata().supports_metadata_records() {
+        if !self.inner.metadata_capabilities().records {
             return Err(MetadataError::UnsupportedMetadata.into_application_error());
         }
         self.inner.metadata().get_records(keys).await.app()
@@ -698,7 +698,7 @@ impl Repository {
     ) -> Result<MetadataCommitResult, Error> {
         let mut mutation =
             MetadataMutation::with_metadata(checks.clone(), changes.clone()).app()?;
-        if !self.inner.metadata().supports_metadata_records() {
+        if !self.inner.metadata_capabilities().records {
             if checks
                 .iter()
                 .any(|check| matches!(check, MetadataCheck::Record { .. }))

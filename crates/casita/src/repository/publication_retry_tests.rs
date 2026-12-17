@@ -26,80 +26,63 @@ struct RetryStore {
     script: Arc<Script>,
 }
 
-#[async_trait]
-impl MetadataStore for RetryStore {
-    async fn try_collection_lease(
-        &self,
-    ) -> Result<Option<crate::metadata::RepositoryLease>, MetadataError> {
-        self.inner.try_collection_lease().await
-    }
-
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
-    }
-
-    async fn pin_store(&self) -> Result<Arc<dyn crate::metadata::PinStore>, MetadataError> {
-        self.inner.pin_store().await
-    }
-
-    async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-        self.inner.snapshot().await
-    }
-
-    async fn commit(
-        &self,
-        expected: &crate::RepositoryRevision,
-        mutation: MetadataMutation,
-    ) -> Result<CommitResult, MetadataError> {
-        let attempt = self.script.attempts.fetch_add(1, Ordering::SeqCst);
-        let payload = *self.script.payload.lock().unwrap();
-        if let Some(payload) = payload {
-            assert!(
-                self.pin_store()
-                    .await?
-                    .inventory()
-                    .await?
-                    .pins
-                    .values()
-                    .any(|pin| pin.resources.contains(&PinResource::Blob(payload))),
-                "staging protection lost between attempts"
-            );
-        }
-        if self
-            .script
-            .remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            if let Some(pause) = &self.script.pause {
-                pause.reached.notify_one();
-                pause.resume.notified().await;
+crate::test_util::native::impl_metadata_store! {
+    RetryStore {
+        async fn commit(
+            &self,
+            expected: &crate::RepositoryRevision,
+            mutation: MetadataMutation,
+        ) -> Result<CommitResult, MetadataError> {
+            let attempt = self.script.attempts.fetch_add(1, Ordering::SeqCst);
+            let payload = *self.script.payload.lock().unwrap();
+            if let Some(payload) = payload {
+                assert!(
+                    self.pin_store()
+                        .await?
+                        .inventory()
+                        .await?
+                        .pins
+                        .values()
+                        .any(|pin| pin.resources.contains(&PinResource::Blob(payload))),
+                    "staging protection lost between attempts"
+                );
             }
-            let repoint = self.script.repoint.lock().unwrap().take();
-            if let Some((name, key)) = repoint {
-                let mut competing = MetadataMutation::new();
-                competing.set_root(name, key);
-                self.inner.commit(expected, competing).await?;
+            if self
+                .script
+                .remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                if let Some(pause) = &self.script.pause {
+                    pause.reached.notify_one();
+                    pause.resume.notified().await;
+                }
+                let repoint = self.script.repoint.lock().unwrap().take();
+                if let Some((name, key)) = repoint {
+                    let mut competing = MetadataMutation::new();
+                    competing.set_root(name, key);
+                    self.inner.commit(expected, competing).await?;
+                }
+                return match self.script.failure {
+                    Failure::Fenced => Err(MetadataError::MaintenanceFenced),
+                    Failure::Mixed if attempt.is_multiple_of(2) => {
+                        Err(MetadataError::MaintenanceFenced)
+                    }
+                    Failure::Mixed => {
+                        let result = self.inner.commit(expected, MetadataMutation::new()).await?;
+                        Err(MetadataError::StaleRevision {
+                            expected: *expected,
+                            actual: result.revision,
+                        })
+                    }
+                    Failure::CommitThenTransient => {
+                        self.inner.commit(expected, mutation).await?;
+                        Err(MetadataError::Transient("commit response lost".into()))
+                    }
+                };
             }
-            return match self.script.failure {
-                Failure::Fenced => Err(MetadataError::MaintenanceFenced),
-                Failure::Mixed if attempt.is_multiple_of(2) => {
-                    Err(MetadataError::MaintenanceFenced)
-                }
-                Failure::Mixed => {
-                    let result = self.inner.commit(expected, MetadataMutation::new()).await?;
-                    Err(MetadataError::StaleRevision {
-                        expected: *expected,
-                        actual: result.revision,
-                    })
-                }
-                Failure::CommitThenTransient => {
-                    self.inner.commit(expected, mutation).await?;
-                    Err(MetadataError::Transient("commit response lost".into()))
-                }
-            };
+            self.inner.commit(expected, mutation).await
         }
-        self.inner.commit(expected, mutation).await
     }
 }
 
