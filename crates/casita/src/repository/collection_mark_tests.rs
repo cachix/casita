@@ -520,7 +520,7 @@ async fn benchmark_collection_mark() {
         }
         let metrics = area.metrics();
         assert_eq!(marked.len(), count);
-        assert_eq!(marked.spilled(), count >= memory_limit);
+        assert_eq!(marked.spilled(), count > memory_limit);
         // Every expected key plus exact cardinality proves the full set.
         let keys: Vec<_> = expected.iter().collect();
         assert!(
