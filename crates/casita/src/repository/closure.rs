@@ -80,12 +80,6 @@ where
     }
 }
 
-/// Objects a closure traversal resolves per state call.
-///
-/// Wide enough that the per-call cost stops mattering, small enough that the
-/// resolved records stay a bounded working set beside the spilling queue.
-pub(super) const CLOSURE_FRONTIER: usize = 256;
-
 /// What one closure verification needs from its repository.
 pub(super) struct ClosureVerifier<'a, PS> {
     pub(super) payloads: &'a PS,
@@ -186,37 +180,27 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
     let mut reachable = SpillSet::new(area.clone(), "closure");
     let mut queue = TraversalQueue::new(area.clone());
     queue.push((None, root.clone())).await?;
-    loop {
-        // Resolve a whole frontier per state call. Asking for one record at a
-        // time cost a blocking-task handoff and a connection lock per object,
-        // which dominated the walk; the queue is breadth-first, so draining a
-        // prefix of it visits exactly the same objects in exactly the same
-        // order as popping one at a time.
-        let mut frontier = Vec::new();
-        while frontier.len() < CLOSURE_FRONTIER {
-            let Some(step) = queue.pop().await? else {
-                break;
-            };
-            frontier.push(step);
-        }
-        if frontier.is_empty() {
-            break;
-        }
-        let keys: Vec<_> = frontier.iter().map(|(_, key)| key.clone()).collect();
+    let records = RecordSource::Overlay(snapshot, overlay);
+    let mut frontier = Frontier::default();
+    while let Some(keys) = frontier.load(&mut queue, TRAVERSAL_PAGE).await? {
         // An already-verified object stands in for everything beneath it, so
         // the walk neither reads it nor descends into it.
         let mut settled = match audit {
             ClosureAudit::Exhaustive => vec![false; keys.len()],
-            ClosureAudit::Incremental => snapshot.validated_closures(&keys).await?,
+            ClosureAudit::Incremental => {
+                let validated = snapshot.validated_closures(keys).await?;
+                traversal::check_batch_len("validated_closures", keys.len(), validated.len())?;
+                validated
+            }
         };
         if let Some(proven) = proven.as_deref() {
-            for (settled, proven) in settled.iter_mut().zip(proven.contains_batch(&keys).await?) {
+            for (settled, proven) in settled.iter_mut().zip(proven.contains_batch(keys).await?) {
                 *settled |= proven;
             }
         }
-        let found = overlay_records(snapshot, overlay, &keys).await?;
+        let found = records.batch(keys).await?;
 
-        for (((from, key), record), settled) in frontier.into_iter().zip(found).zip(settled) {
+        for (((from, key), record), settled) in frontier.drain().zip(found).zip(settled) {
             if !reachable.insert(key.clone()).await? {
                 continue;
             }
@@ -254,26 +238,20 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
             };
             let mut payload = BlobPayloadReader::new(payload.as_mut(), record.payload_size());
 
-            let targets: Vec<_> = record.links().to_vec();
-            for (target, found) in targets
-                .iter()
-                .zip(overlay_records(snapshot, overlay, &targets).await?)
+            if let Some(target) = std::pin::pin!(records.missing_links(record.links()))
+                .try_next()
+                .await?
             {
-                if found.is_none() {
-                    return Ok(ClosureStatus::Missing {
-                        from: Some(key.clone()),
-                        missing: target.clone(),
-                    });
-                }
+                return Ok(ClosureStatus::Missing {
+                    from: Some(key),
+                    missing: target.clone(),
+                });
             }
 
-            let direct_links: BTreeSet<_> = record.links().iter().cloned().collect();
             let view = RepositoryDirectLinkView {
                 payloads,
-                snapshot,
-                overlay,
-                cached: None,
-                allowed: &direct_links,
+                records,
+                allowed: record.links(),
             };
             if let Err(error) = format
                 .verify_links(
@@ -289,11 +267,7 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
                     reason: error.to_string(),
                 });
             }
-            for target in record.links() {
-                queue
-                    .push((Some(record.key().clone()), target.clone()))
-                    .await?;
-            }
+            queue.push_links(Some(&key), record.links()).await?;
             if proven.is_some() {
                 proved.push(key.clone());
             }
@@ -315,64 +289,21 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
     })
 }
 
-async fn overlay_record(
-    snapshot: &dyn MetadataSnapshot,
-    overlay: &BTreeMap<ObjectKey, ObjectRecord>,
-    key: &ObjectKey,
-) -> Result<Option<ObjectRecord>, MetadataError> {
-    match overlay.get(key) {
-        Some(record) => Ok(Some(record.clone())),
-        None => snapshot.object(key).await,
-    }
-}
-
-/// Resolve many keys at once, answered in input order.
-///
-/// Staged records still win over committed ones; only the keys the overlay
-/// cannot answer reach the state backend, and they reach it in one call.
-pub(super) async fn overlay_records(
-    snapshot: &dyn MetadataSnapshot,
-    overlay: &BTreeMap<ObjectKey, ObjectRecord>,
-    keys: &[ObjectKey],
-) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
-    let mut wanted = Vec::new();
-    for key in keys {
-        if !overlay.contains_key(key) {
-            wanted.push(key.clone());
-        }
-    }
-    let mut committed = snapshot.object_batch(&wanted).await?.into_iter();
-    let mut resolved = Vec::with_capacity(keys.len());
-    for key in keys {
-        resolved.push(match overlay.get(key) {
-            Some(record) => Some(record.clone()),
-            None => committed.next().flatten(),
-        });
-    }
-    Ok(resolved)
-}
-
 pub(super) struct RepositoryDirectLinkView<'a, PS> {
     pub(super) payloads: &'a PS,
-    pub(super) snapshot: &'a dyn MetadataSnapshot,
-    pub(super) overlay: &'a BTreeMap<ObjectKey, ObjectRecord>,
-    pub(super) cached: Option<&'a HashMap<ObjectKey, ObjectRecord>>,
-    pub(super) allowed: &'a BTreeSet<ObjectKey>,
+    pub(super) records: RecordSource<'a>,
+    // ObjectRecord guarantees strictly sorted, unique links.
+    pub(super) allowed: &'a [ObjectKey],
 }
 
 #[async_trait]
 impl<PS: BlobStore> DirectLinkView for RepositoryDirectLinkView<'_, PS> {
     async fn record(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, FormatError> {
-        if !self.allowed.contains(key) {
+        if self.allowed.binary_search(key).is_err() {
             return Ok(None);
         }
-        if let Some(record) = self.overlay.get(key) {
-            return Ok(Some(record.clone()));
-        }
-        if let Some(cached) = self.cached {
-            return Ok(cached.get(key).cloned());
-        }
-        overlay_record(self.snapshot, self.overlay, key)
+        self.records
+            .record(key)
             .await
             .map_err(|error| FormatError::InvalidDirectLink {
                 object: key.clone(),

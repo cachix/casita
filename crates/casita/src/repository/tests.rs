@@ -3045,6 +3045,47 @@ async fn later_leaf_completes_graph_without_rewriting_parent() {
 }
 
 #[tokio::test]
+async fn closure_stops_at_the_first_missing_link_and_fsck_reports_each_once() {
+    let repository = graph_repository();
+    let mutation = repository.mutation_session().await.unwrap();
+    let first = stage_graph(&mutation, 1, &[3, 4]).await;
+    let second = stage_graph(&mutation, 2, &[3, 4]).await;
+    mutation
+        .publish_unrooted(vec![first, second])
+        .await
+        .unwrap();
+    drop(mutation);
+
+    // One run uses the complete record cache, the other falls back to
+    // snapshot batches and spills the set of already reported keys.
+    for max_memory_objects in [2, 1] {
+        let bounded = repository.clone().with_spill_limits(SpillLimits {
+            max_memory_objects,
+            ..SpillLimits::default()
+        });
+        assert_eq!(
+            bounded.verify_closure(&gc_model_key(1)).await.unwrap(),
+            ClosureStatus::Missing {
+                from: Some(gc_model_key(1)),
+                missing: gc_model_key(3),
+            }
+        );
+        let report = bounded.fsck().await.unwrap();
+        assert!(report.is_healthy());
+        let missing = report
+            .issues
+            .into_iter()
+            .filter(|issue| issue.kind == FsckIssueKind::MissingRecord)
+            .map(|issue| {
+                assert_eq!(issue.disposition, FsckDisposition::Collectible);
+                issue.object.unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(missing, [gc_model_key(3), gc_model_key(4)]);
+    }
+}
+
+#[tokio::test]
 async fn generic_closure_handles_cycles_and_high_fanout() {
     let repository = graph_repository();
     let mutation = repository.mutation_session().await.unwrap();
@@ -4278,7 +4319,24 @@ async fn missing_rooted_descendant_aborts_before_logical_prune() {
     drop(mutation);
 
     let before = repository.metadata().snapshot().await.unwrap().revision();
-    *hidden.write().unwrap() = Some(child_key);
+    *hidden.write().unwrap() = Some(child_key.clone());
+    assert_eq!(
+        repository.verify_closure(&root_key).await.unwrap(),
+        ClosureStatus::Missing {
+            from: Some(root_key.clone()),
+            missing: child_key.clone(),
+        }
+    );
+    let report = repository.fsck().await.unwrap();
+    let missing = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == FsckIssueKind::MissingRecord)
+        .collect::<Vec<_>>();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].disposition, FsckDisposition::Corrupt);
+    assert_eq!(missing[0].object.as_ref(), Some(&child_key));
+    assert!(missing[0].message.contains(&root_key.to_string()));
     assert!(matches!(
         repository.collect().await,
         Err(RepositoryError::Metadata(MetadataError::Corruption(message)))

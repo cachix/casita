@@ -934,6 +934,19 @@ impl TraversalQueue {
         Ok(())
     }
 
+    /// Append a record's links in canonical order, retaining the source
+    /// only when the caller needs it for diagnostics.
+    pub(crate) async fn push_links(
+        &mut self,
+        from: Option<&ObjectKey>,
+        links: &[ObjectKey],
+    ) -> Result<(), Error> {
+        for key in links {
+            self.push((from.cloned(), key.clone())).await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn pop(&mut self) -> Result<Option<TraversalStep>, Error> {
         if let Some(step) = self.head.pop_front() {
             self.len -= 1;

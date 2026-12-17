@@ -137,7 +137,7 @@ where
         let mut after = None;
         loop {
             let Some(target) = targets.pop_front() else {
-                let page = pending.page(after.take(), CLOSURE_FRONTIER).await?;
+                let page = pending.page(after.take(), TRAVERSAL_PAGE).await?;
                 let Some(last) = page.last() else {
                     return Ok(());
                 };
