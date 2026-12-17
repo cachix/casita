@@ -24,6 +24,7 @@
 
 use bytes::Bytes;
 
+use crate::binary::{put_len_prefixed, put_u64};
 use crate::digest::{BlobId, DIGEST_LEN, Digest, DirectoryId};
 use crate::directory::Directory;
 use crate::error::DirectoryError;
@@ -36,15 +37,15 @@ const TAG_SYMLINK: u8 = 2;
 
 pub(crate) fn encode_directory(dir: &Directory) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&(dir.len() as u64).to_le_bytes());
+    put_u64(&mut out, dir.len() as u64);
 
     for (name, node) in dir.nodes() {
         match node {
             Node::Directory { digest, size } => {
                 out.push(TAG_DIRECTORY);
-                push_len_prefixed(&mut out, name.as_bytes());
+                put_len_prefixed(&mut out, name.as_bytes());
                 out.extend_from_slice(digest.digest().as_bytes());
-                out.extend_from_slice(&size.to_le_bytes());
+                put_u64(&mut out, *size);
             }
             Node::File {
                 digest,
@@ -52,25 +53,20 @@ pub(crate) fn encode_directory(dir: &Directory) -> Vec<u8> {
                 executable,
             } => {
                 out.push(TAG_FILE);
-                push_len_prefixed(&mut out, name.as_bytes());
+                put_len_prefixed(&mut out, name.as_bytes());
                 out.extend_from_slice(digest.digest().as_bytes());
-                out.extend_from_slice(&size.to_le_bytes());
+                put_u64(&mut out, *size);
                 out.push(u8::from(*executable));
             }
             Node::Symlink { target } => {
                 out.push(TAG_SYMLINK);
-                push_len_prefixed(&mut out, name.as_bytes());
-                push_len_prefixed(&mut out, target.as_bytes());
+                put_len_prefixed(&mut out, name.as_bytes());
+                put_len_prefixed(&mut out, target.as_bytes());
             }
         }
     }
 
     out
-}
-
-fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
-    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(bytes);
 }
 
 /// Errors decoding the canonical directory encoding.
@@ -224,8 +220,8 @@ mod tests {
         bytes.extend_from_slice(&2u64.to_le_bytes());
         for name in ["b", "a"] {
             bytes.push(TAG_SYMLINK);
-            push_len_prefixed(&mut bytes, name.as_bytes());
-            push_len_prefixed(&mut bytes, b"target");
+            put_len_prefixed(&mut bytes, name.as_bytes());
+            put_len_prefixed(&mut bytes, b"target");
         }
         assert_eq!(
             decode_directory(&bytes).unwrap_err(),
@@ -238,8 +234,8 @@ mod tests {
         duplicate.extend_from_slice(&2u64.to_le_bytes());
         for _ in 0..2 {
             duplicate.push(TAG_SYMLINK);
-            push_len_prefixed(&mut duplicate, b"a");
-            push_len_prefixed(&mut duplicate, b"target");
+            put_len_prefixed(&mut duplicate, b"a");
+            put_len_prefixed(&mut duplicate, b"target");
         }
         assert_eq!(
             decode_directory(&duplicate).unwrap_err(),
@@ -273,7 +269,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&1u64.to_le_bytes());
         bytes.push(99);
-        push_len_prefixed(&mut bytes, b"a");
+        put_len_prefixed(&mut bytes, b"a");
         assert_eq!(
             decode_directory(&bytes).unwrap_err(),
             DecodeError::UnknownTag(99)
@@ -285,7 +281,7 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&1u64.to_le_bytes());
         bytes.push(TAG_FILE);
-        push_len_prefixed(&mut bytes, b"program");
+        put_len_prefixed(&mut bytes, b"program");
         bytes.extend_from_slice(&[7u8; DIGEST_LEN]);
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.push(2);
@@ -319,8 +315,8 @@ mod tests {
             let mut bytes = Vec::new();
             bytes.extend_from_slice(&1u64.to_le_bytes());
             bytes.push(TAG_SYMLINK);
-            push_len_prefixed(&mut bytes, name);
-            push_len_prefixed(&mut bytes, b"target");
+            put_len_prefixed(&mut bytes, name);
+            put_len_prefixed(&mut bytes, b"target");
             assert_eq!(
                 decode_directory(&bytes).unwrap_err(),
                 DecodeError::Name(expected)
@@ -335,8 +331,8 @@ mod tests {
             let mut bytes = Vec::new();
             bytes.extend_from_slice(&1u64.to_le_bytes());
             bytes.push(TAG_SYMLINK);
-            push_len_prefixed(&mut bytes, name);
-            push_len_prefixed(&mut bytes, b"target");
+            put_len_prefixed(&mut bytes, name);
+            put_len_prefixed(&mut bytes, b"target");
             assert_eq!(
                 decode_directory(&bytes).unwrap_err(),
                 DecodeError::Name(expected)
@@ -355,8 +351,8 @@ mod tests {
             let mut bytes = Vec::new();
             bytes.extend_from_slice(&1u64.to_le_bytes());
             bytes.push(TAG_SYMLINK);
-            push_len_prefixed(&mut bytes, b"link");
-            push_len_prefixed(&mut bytes, target);
+            put_len_prefixed(&mut bytes, b"link");
+            put_len_prefixed(&mut bytes, target);
             assert_eq!(
                 decode_directory(&bytes).unwrap_err(),
                 DecodeError::SymlinkTarget(expected)
@@ -366,8 +362,8 @@ mod tests {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&1u64.to_le_bytes());
         bytes.push(TAG_SYMLINK);
-        push_len_prefixed(&mut bytes, b"link");
-        push_len_prefixed(&mut bytes, &vec![b'x'; crate::path::MAX_TARGET_LEN + 1]);
+        put_len_prefixed(&mut bytes, b"link");
+        put_len_prefixed(&mut bytes, &vec![b'x'; crate::path::MAX_TARGET_LEN + 1]);
         assert_eq!(
             decode_directory(&bytes).unwrap_err(),
             DecodeError::SymlinkTarget(SymlinkTargetError::TooLong)

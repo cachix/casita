@@ -32,6 +32,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+use crate::binary::{put_len_prefixed, put_u64};
 use crate::blob::{BlobReader, BlobStore};
 use crate::{BlobId, Digest};
 
@@ -367,10 +368,6 @@ pub struct SliceStats {
     pub sources: u64,
 }
 
-fn put_u64(output: &mut Vec<u8>, value: u64) {
-    output.extend_from_slice(&value.to_le_bytes());
-}
-
 fn put_header(output: &mut Vec<u8>, id: &BlobId, size: u64) {
     output.extend_from_slice(SLICED_MAGIC);
     output.extend_from_slice(id.digest().as_bytes());
@@ -388,8 +385,7 @@ fn put_literal(output: &mut Vec<u8>, plain: &[u8], stats: &mut SliceStats) -> io
     let frame = crate::compression::compress(plain, ZSTD_LEVEL)?;
     output.push(TOKEN_LITERAL);
     put_u64(output, plain.len() as u64);
-    put_u64(output, frame.len() as u64);
-    output.extend_from_slice(&frame);
+    put_len_prefixed(output, &frame);
     stats.literals += 1;
     stats.literal_bytes += plain.len() as u64;
     Ok(())

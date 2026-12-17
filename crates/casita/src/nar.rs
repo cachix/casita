@@ -288,25 +288,19 @@ impl Facts {
         }
         bytes
     }
-    fn decode(mut bytes: &[u8]) -> Result<Self, NarError> {
+    fn decode(bytes: &[u8]) -> Result<Self, NarError> {
         if bytes.is_empty() {
             return Err(NarError::Conflict);
         }
-        fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], NarError> {
-            if bytes.len() < len {
-                return Err(NarError::invalid("truncated association"));
-            }
-            let (head, tail) = bytes.split_at(len);
-            *bytes = tail;
-            Ok(head)
-        }
-        let size = u64::from_le_bytes(take(&mut bytes, 8)?.try_into().unwrap());
+        let mut reader =
+            crate::binary::Reader::new(bytes, |_| NarError::invalid("truncated association"));
+        let size = reader.read_u64()?;
         let mut values = BTreeMap::new();
-        while !bytes.is_empty() {
-            let k = u32::from_le_bytes(take(&mut bytes, 4)?.try_into().unwrap()) as usize;
-            let v = u32::from_le_bytes(take(&mut bytes, 4)?.try_into().unwrap()) as usize;
-            let key = take(&mut bytes, k)?.to_vec();
-            let value = take(&mut bytes, v)?.to_vec();
+        while reader.remaining() != 0 {
+            let key_len = u32::from_le_bytes(reader.read_array()?) as usize;
+            let value_len = u32::from_le_bytes(reader.read_array()?) as usize;
+            let key = reader.read(key_len)?.to_vec();
+            let value = reader.read(value_len)?.to_vec();
             if values.insert(key, value).is_some() {
                 return Err(NarError::invalid("duplicate association fact"));
             }

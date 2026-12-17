@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
+use crate::binary::{ReadError, Reader, put_len_prefixed, put_u64};
 use crate::format::{FormatError, FormatLimits, ObjectFormat, VerificationContext, VerifiedObject};
 use crate::object::{NamespaceId, ObjectKey};
 use crate::{Digest, ObjectKeyError};
@@ -117,31 +118,31 @@ impl IpldCid {
 
     /// Decode one exact canonical CID.
     pub fn decode(bytes: &[u8]) -> Result<Self, IpldError> {
-        let mut cursor = 0usize;
-        let version = decode_uvarint(bytes, &mut cursor)?;
+        let mut reader = Reader::new(bytes, |error| match error {
+            ReadError::UnexpectedEof => IpldError::Truncated,
+            ReadError::LengthOverflow => IpldError::LengthOverflow,
+            ReadError::TrailingBytes => IpldError::TrailingCidBytes,
+        });
+        let version = decode_uvarint(&mut reader)?;
         if version != 1 {
             return Err(IpldError::UnsupportedCidVersion(version));
         }
-        let codec = decode_uvarint(bytes, &mut cursor)?;
+        let codec = decode_uvarint(&mut reader)?;
         validate_codec(codec)?;
-        let multihash = decode_uvarint(bytes, &mut cursor)?;
+        let multihash = decode_uvarint(&mut reader)?;
         if multihash != BLAKE3_256_MULTIHASH {
             return Err(IpldError::UnsupportedMultihash(multihash));
         }
-        let digest_len = decode_uvarint(bytes, &mut cursor)?;
+        let digest_len = decode_uvarint(&mut reader)?;
         if digest_len != 32 {
             return Err(IpldError::InvalidDigestLength(digest_len));
         }
-        let end = cursor.checked_add(32).ok_or(IpldError::LengthOverflow)?;
-        let digest_bytes = bytes.get(cursor..end).ok_or(IpldError::Truncated)?;
-        if end != bytes.len() {
-            return Err(IpldError::TrailingCidBytes);
-        }
+        let digest = Digest::from(reader.read_array::<32>()?);
+        reader.finish()?;
         Ok(Self {
             bytes: Bytes::copy_from_slice(bytes),
             codec,
-            digest: Digest::try_from(digest_bytes)
-                .expect("the exact digest width was checked above"),
+            digest,
         })
     }
 
@@ -188,33 +189,33 @@ impl LinkedIpld {
         }
         let mut encoded = Vec::new();
         encoded.extend_from_slice(LINKED_MAGIC);
-        encoded.extend_from_slice(&(links.len() as u64).to_le_bytes());
+        put_u64(&mut encoded, links.len() as u64);
         for link in links {
-            encoded.extend_from_slice(&(link.as_bytes().len() as u64).to_le_bytes());
-            encoded.extend_from_slice(link.as_bytes());
+            put_len_prefixed(&mut encoded, link.as_bytes());
         }
-        encoded.extend_from_slice(&(body.len() as u64).to_le_bytes());
-        encoded.extend_from_slice(body);
+        put_len_prefixed(&mut encoded, body);
         Ok(encoded)
     }
 
     /// Decode and validate a complete linked payload, returning its links and
     /// borrowed application body.
     pub fn decode(payload: &[u8], max_links: usize) -> Result<(Vec<IpldCid>, &[u8]), IpldError> {
-        let mut cursor = 0usize;
-        if take(payload, &mut cursor, LINKED_MAGIC.len())? != LINKED_MAGIC {
+        let mut reader = Reader::new(payload, |error| match error {
+            ReadError::UnexpectedEof => IpldError::Truncated,
+            ReadError::LengthOverflow => IpldError::LengthOverflow,
+            ReadError::TrailingBytes => IpldError::TrailingLinkedBytes,
+        });
+        if reader.read(LINKED_MAGIC.len())? != LINKED_MAGIC {
             return Err(IpldError::InvalidLinkedMagic);
         }
-        let count = read_u64(payload, &mut cursor)?;
+        let count = reader.read_u64()?;
         let count = usize::try_from(count).map_err(|_| IpldError::LengthOverflow)?;
         if count > max_links {
             return Err(IpldError::LengthOverflow);
         }
         let mut links = Vec::with_capacity(count.min(1024));
         for _ in 0..count {
-            let len = read_u64(payload, &mut cursor)?;
-            let len = usize::try_from(len).map_err(|_| IpldError::LengthOverflow)?;
-            let cid = IpldCid::decode(take(payload, &mut cursor, len)?)?;
+            let cid = IpldCid::decode(reader.read_len_prefixed()?)?;
             if links
                 .last()
                 .is_some_and(|previous: &IpldCid| previous.as_bytes() >= cid.as_bytes())
@@ -223,12 +224,8 @@ impl LinkedIpld {
             }
             links.push(cid);
         }
-        let body_len = read_u64(payload, &mut cursor)?;
-        let body_len = usize::try_from(body_len).map_err(|_| IpldError::LengthOverflow)?;
-        let body = take(payload, &mut cursor, body_len)?;
-        if cursor != payload.len() {
-            return Err(IpldError::TrailingLinkedBytes);
-        }
+        let body = reader.read_len_prefixed()?;
+        reader.finish()?;
         Ok((links, body))
     }
 }
@@ -384,40 +381,23 @@ fn encode_uvarint(mut value: u64, output: &mut Vec<u8>) {
     output.push(value as u8);
 }
 
-fn decode_uvarint(input: &[u8], cursor: &mut usize) -> Result<u64, IpldError> {
-    let start = *cursor;
+fn decode_uvarint(reader: &mut Reader<'_, IpldError>) -> Result<u64, IpldError> {
     let mut value = 0u64;
     for shift in (0..=63).step_by(7) {
-        let byte = *input.get(*cursor).ok_or(IpldError::InvalidVarint)?;
-        *cursor += 1;
+        let byte = reader.read_u8().map_err(|_| IpldError::InvalidVarint)?;
         if shift == 63 && byte > 1 {
             return Err(IpldError::InvalidVarint);
         }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
-            let mut canonical = Vec::new();
-            encode_uvarint(value, &mut canonical);
-            if input.get(start..*cursor) != Some(canonical.as_slice()) {
+            // A zero final group in a multi-byte varint is redundant.
+            if shift != 0 && byte == 0 {
                 return Err(IpldError::InvalidVarint);
             }
             return Ok(value);
         }
     }
     Err(IpldError::InvalidVarint)
-}
-
-fn read_u64(input: &[u8], cursor: &mut usize) -> Result<u64, IpldError> {
-    let bytes = take(input, cursor, 8)?;
-    Ok(u64::from_le_bytes(
-        bytes.try_into().expect("the exact width was requested"),
-    ))
-}
-
-fn take<'a>(input: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8], IpldError> {
-    let end = cursor.checked_add(len).ok_or(IpldError::LengthOverflow)?;
-    let bytes = input.get(*cursor..end).ok_or(IpldError::Truncated)?;
-    *cursor = end;
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -442,6 +422,36 @@ mod tests {
             "01551e20af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
         );
         assert_eq!(IpldCid::decode(cid.as_bytes()).unwrap(), cid);
+    }
+
+    #[test]
+    fn cid_checks_varint_canonicality_and_exact_digest_width() {
+        for bytes in [&[0x81, 0][..], &[0x80], &[0xff; 10], &[1, 0xd5, 0]] {
+            assert_eq!(IpldCid::decode(bytes), Err(IpldError::InvalidVarint));
+        }
+        let cid = IpldCid::new(CASITA_LINKED_CODEC, b"body").unwrap();
+        let mut bytes = cid.as_bytes().to_vec();
+        bytes.pop();
+        assert_eq!(IpldCid::decode(&bytes), Err(IpldError::Truncated));
+        bytes.extend_from_slice(&[0, 0]);
+        assert_eq!(IpldCid::decode(&bytes), Err(IpldError::TrailingCidBytes));
+    }
+
+    #[test]
+    fn linked_body_rejects_overflow_truncation_and_trailing_bytes() {
+        let mut encoded = LinkedIpld::encode(&[], b"x").unwrap();
+        encoded.push(0);
+        assert_eq!(
+            LinkedIpld::decode(&encoded, 0),
+            Err(IpldError::TrailingLinkedBytes)
+        );
+        encoded.truncate(encoded.len() - 2);
+        assert_eq!(LinkedIpld::decode(&encoded, 0), Err(IpldError::Truncated));
+        encoded[LINKED_MAGIC.len() + 8..].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            LinkedIpld::decode(&encoded, 0),
+            Err(IpldError::LengthOverflow)
+        );
     }
 
     #[tokio::test]
