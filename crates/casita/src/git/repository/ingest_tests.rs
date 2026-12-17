@@ -166,63 +166,52 @@ impl crate::blob::CatalogPublication for MeasuredStore {
     }
 }
 
-#[async_trait]
-impl BlobStore for MeasuredStore {
-    fn write_scope(&self) -> crate::metadata::BackendWriteScope {
-        self.inner.write_scope()
-    }
-    fn begin_pinned_batch(
-        &self,
-        pin: crate::metadata::DataPinLease,
-    ) -> Result<crate::blob::BlobBatchGuard, crate::error::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        crate::blob::PayloadPublication::Cataloged(self)
-    }
-    async fn has(&self, id: &crate::BlobId) -> Result<bool, crate::error::Error> {
-        self.inner.has(id).await
-    }
-    async fn open_read(
-        &self,
-        id: &crate::BlobId,
-    ) -> Result<Option<Box<dyn crate::blob::BlobReader>>, crate::error::Error> {
-        self.inner.open_read(id).await
-    }
-    async fn open_write(&self) -> Box<dyn crate::blob::BlobWriter> {
-        self.inner.open_write().await
-    }
-    async fn put_slice(&self, data: &[u8]) -> Result<crate::BlobId, crate::error::Error> {
-        let bytes = data.len() as u64;
-        let active = self.activity.active.fetch_add(1, Ordering::SeqCst) + 1;
-        let total = self.activity.bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
-        let _guard = ActivePut {
-            activity: &self.activity,
-            bytes,
-        };
-        self.activity.peak.fetch_max(active, Ordering::SeqCst);
-        self.activity.peak_bytes.fetch_max(total, Ordering::SeqCst);
-        assert!(active <= self.concurrency);
-        assert!(
-            total <= self.budget || (active == 1 && bytes > self.budget),
-            "oversized objects must be exclusive"
-        );
-        if data.starts_with(b"file") {
-            match self.activity.mode.load(Ordering::SeqCst) {
-                1 if !data.starts_with(b"file000000") => {
-                    return Err(crate::error::Error::from("injected staging failure"));
+crate::test_util::blob::impl_blob_store! {
+    crate, inner, MeasuredStore {
+        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+            crate::blob::PayloadPublication::Cataloged(self)
+        }
+        async fn open_read(
+            &self,
+            id: &crate::BlobId,
+        ) -> Result<Option<Box<dyn crate::blob::BlobReader>>, crate::error::Error> {
+            self.inner.open_read(id).await
+        }
+        async fn open_write(&self) -> Box<dyn crate::blob::BlobWriter> {
+            self.inner.open_write().await
+        }
+        async fn put_slice(&self, data: &[u8]) -> Result<crate::BlobId, crate::error::Error> {
+            let bytes = data.len() as u64;
+            let active = self.activity.active.fetch_add(1, Ordering::SeqCst) + 1;
+            let total = self.activity.bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+            let _guard = ActivePut {
+                activity: &self.activity,
+                bytes,
+            };
+            self.activity.peak.fetch_max(active, Ordering::SeqCst);
+            self.activity.peak_bytes.fetch_max(total, Ordering::SeqCst);
+            assert!(active <= self.concurrency);
+            assert!(
+                total <= self.budget || (active == 1 && bytes > self.budget),
+                "oversized objects must be exclusive"
+            );
+            if data.starts_with(b"file") {
+                match self.activity.mode.load(Ordering::SeqCst) {
+                    1 if !data.starts_with(b"file000000") => {
+                        return Err(crate::error::Error::from("injected staging failure"));
+                    }
+                    1 | 2 => {
+                        self.activity.started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    _ => {}
                 }
-                1 | 2 => {
-                    self.activity.started.notify_one();
-                    std::future::pending::<()>().await;
-                }
-                _ => {}
             }
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            self.inner.put_slice(data).await
         }
-        if self.delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
-        }
-        self.inner.put_slice(data).await
     }
 }
 

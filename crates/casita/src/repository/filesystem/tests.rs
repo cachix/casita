@@ -1,6 +1,6 @@
 use super::*;
-use crate::blob::{BlobBatchGuard, BlobWriter, MemoryBlobStore};
-use crate::metadata::{DataPinLease, MemoryMetadataStore};
+use crate::blob::{BlobWriter, MemoryBlobStore};
+use crate::metadata::MemoryMetadataStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
@@ -66,52 +66,42 @@ impl Drop for ActiveWrite {
     }
 }
 
-#[async_trait]
-impl BlobStore for PausedDirectories {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn write_scope(&self) -> crate::metadata::BackendWriteScope {
-        self.inner.write_scope()
-    }
-
-    fn begin_pinned_batch(&self, pin: DataPinLease) -> Result<BlobBatchGuard, crate::error::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
-
-    async fn has(&self, digest: &BlobId) -> Result<bool, crate::error::Error> {
-        self.inner.has(digest).await
-    }
-
-    async fn open_read(
-        &self,
-        digest: &BlobId,
-    ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
-        self.inner.open_read(digest).await
-    }
-
-    async fn open_write(&self) -> Box<dyn BlobWriter> {
-        self.inner.open_write().await
-    }
-
-    async fn put_slice(&self, data: &[u8]) -> Result<BlobId, crate::error::Error> {
-        let index = self.started.fetch_add(1, Ordering::SeqCst);
-        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        let _active = ActiveWrite(self.active.clone());
-        assert!(active <= DIRECTORY_STAGE_CONCURRENCY);
-        if index + 1 == DIRECTORY_STAGE_CONCURRENCY {
-            self.window_full.notify_one();
+crate::test_util::blob::impl_blob_store! {
+    crate, inner, PausedDirectories {
+        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+            self.inner.publication()
         }
-        // Complete later children before the first child. Its parent must
-        // still follow it in the publication queue, including with batch=1.
-        if index == 0 {
-            self.resume.notified().await;
-            if self.fail {
-                return Err(std::io::Error::other("injected directory failure").into());
+
+        async fn open_read(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
+            self.inner.open_read(digest).await
+        }
+
+        async fn open_write(&self) -> Box<dyn BlobWriter> {
+            self.inner.open_write().await
+        }
+
+        async fn put_slice(&self, data: &[u8]) -> Result<BlobId, crate::error::Error> {
+            let index = self.started.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            let _active = ActiveWrite(self.active.clone());
+            assert!(active <= DIRECTORY_STAGE_CONCURRENCY);
+            if index + 1 == DIRECTORY_STAGE_CONCURRENCY {
+                self.window_full.notify_one();
             }
+            // Complete later children before the first child. Its parent must
+            // still follow it in the publication queue, including with batch=1.
+            if index == 0 {
+                self.resume.notified().await;
+                if self.fail {
+                    return Err(std::io::Error::other("injected directory failure").into());
+                }
+            }
+            tokio::task::yield_now().await;
+            self.inner.put_slice(data).await
         }
-        tokio::task::yield_now().await;
-        self.inner.put_slice(data).await
     }
 }
 

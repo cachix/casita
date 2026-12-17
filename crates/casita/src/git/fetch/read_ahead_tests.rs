@@ -78,6 +78,39 @@ impl BlobStore for GatedStore {
     ) -> Result<Option<Box<dyn BlobReader>>, Error> {
         self.open_read(digest).await
     }
+    async fn open_proof(
+        &self,
+        digest: &crate::experimental::BlobId,
+        size: u64,
+    ) -> Result<Option<Box<dyn crate::experimental::BlobStreamReader>>, crate::experimental::Error>
+    {
+        self.inner.open_proof(digest, size).await
+    }
+
+    async fn open_proof_scoped(
+        &self,
+        digest: &crate::experimental::BlobId,
+        size: u64,
+        pin: crate::experimental::DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn crate::experimental::BlobStreamReader>>, crate::experimental::Error>
+    {
+        self.inner
+            .open_proof_scoped(digest, size, pin, catalog)
+            .await
+    }
+
+    async fn overwrite(
+        &self,
+        digest: &crate::experimental::BlobId,
+        size: u64,
+        offset: u64,
+        replacement: &[u8],
+    ) -> Result<(crate::experimental::BlobId, bytes::Bytes), crate::experimental::Error> {
+        self.inner
+            .overwrite(digest, size, offset, replacement)
+            .await
+    }
 }
 
 async fn fixture(with_large: bool) -> Repository<GatedStore, MemoryMetadataStore> {

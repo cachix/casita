@@ -723,112 +723,82 @@ impl MetadataStore for HiddenObjectMetadataStore {
     }
 }
 
-#[async_trait]
-impl<BS: BlobStore> BlobStore for FailingDeleteStore<BS> {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn write_scope(&self) -> crate::metadata::BackendWriteScope {
-        self.inner.write_scope()
-    }
+crate::test_util::blob::impl_blob_store! {
+    crate, inner, FailingDeleteStore<BS> {
+        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+            self.inner.publication()
+        }
 
-    fn begin_pinned_batch(
-        &self,
-        pin: crate::metadata::DataPinLease,
-    ) -> Result<crate::blob::BlobBatchGuard, crate::error::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
+        async fn open_read(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
+            self.inner.open_read(digest).await
+        }
 
-    async fn has(&self, digest: &BlobId) -> Result<bool, crate::error::Error> {
-        self.inner.has(digest).await
-    }
+        async fn open_write(&self) -> Box<dyn BlobWriter> {
+            self.inner.open_write().await
+        }
 
-    async fn open_read(
-        &self,
-        digest: &BlobId,
-    ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
-        self.inner.open_read(digest).await
-    }
-
-    async fn open_write(&self) -> Box<dyn BlobWriter> {
-        self.inner.open_write().await
-    }
-
-    async fn chunks(&self, digest: &BlobId) -> Result<Option<Vec<ChunkMeta>>, crate::error::Error> {
-        self.inner.chunks(digest).await
+        async fn chunks(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Vec<ChunkMeta>>, crate::error::Error> {
+            self.inner.chunks(digest).await
+        }
     }
 }
 
-#[async_trait]
-impl BlobStore for SharedBlobStore {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn write_scope(&self) -> crate::metadata::BackendWriteScope {
-        self.inner.write_scope()
-    }
+crate::test_util::blob::impl_blob_store! {
+    crate, inner, SharedBlobStore {
+        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+            self.inner.publication()
+        }
 
-    fn begin_pinned_batch(
-        &self,
-        pin: crate::metadata::DataPinLease,
-    ) -> Result<crate::blob::BlobBatchGuard, crate::error::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
+        async fn open_read(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
+            self.inner.open_read(digest).await
+        }
 
-    async fn has(&self, digest: &BlobId) -> Result<bool, crate::error::Error> {
-        self.inner.has(digest).await
-    }
+        async fn open_write(&self) -> Box<dyn BlobWriter> {
+            self.inner.open_write().await
+        }
 
-    async fn open_read(
-        &self,
-        digest: &BlobId,
-    ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
-        self.inner.open_read(digest).await
-    }
-
-    async fn open_write(&self) -> Box<dyn BlobWriter> {
-        self.inner.open_write().await
-    }
-
-    async fn chunks(&self, digest: &BlobId) -> Result<Option<Vec<ChunkMeta>>, crate::error::Error> {
-        self.inner.chunks(digest).await
+        async fn chunks(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Vec<ChunkMeta>>, crate::error::Error> {
+            self.inner.chunks(digest).await
+        }
     }
 }
 
-#[async_trait]
-impl BlobStore for CountingBlobStore {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn write_scope(&self) -> crate::metadata::BackendWriteScope {
-        self.inner.write_scope()
-    }
+crate::test_util::blob::impl_blob_store! {
+    crate, inner, CountingBlobStore {
+        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+            self.inner.publication()
+        }
 
-    fn begin_pinned_batch(
-        &self,
-        pin: crate::metadata::DataPinLease,
-    ) -> Result<crate::blob::BlobBatchGuard, crate::error::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
+        async fn open_read(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.open_read(digest).await
+        }
 
-    async fn has(&self, digest: &BlobId) -> Result<bool, crate::error::Error> {
-        self.inner.has(digest).await
-    }
+        async fn open_write(&self) -> Box<dyn BlobWriter> {
+            self.inner.open_write().await
+        }
 
-    async fn open_read(
-        &self,
-        digest: &BlobId,
-    ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        self.inner.open_read(digest).await
-    }
-
-    async fn open_write(&self) -> Box<dyn BlobWriter> {
-        self.inner.open_write().await
-    }
-
-    async fn chunks(&self, digest: &BlobId) -> Result<Option<Vec<ChunkMeta>>, crate::error::Error> {
-        self.inner.chunks(digest).await
+        async fn chunks(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Vec<ChunkMeta>>, crate::error::Error> {
+            self.inner.chunks(digest).await
+        }
     }
 }
 
@@ -884,6 +854,36 @@ impl BlobStore for LyingWriterStore {
             inner: self.inner.open_write().await,
             lie: self.lie,
         })
+    }
+    async fn open_proof(
+        &self,
+        digest: &crate::experimental::BlobId,
+        size: u64,
+    ) -> Result<Option<Box<dyn crate::experimental::BlobStreamReader>>, crate::experimental::Error>
+    {
+        self.inner.open_proof(digest, size).await
+    }
+
+    async fn open_proof_scoped(
+        &self,
+        digest: &crate::experimental::BlobId,
+        size: u64,
+        pin: crate::experimental::DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn crate::experimental::BlobStreamReader>>, crate::experimental::Error>
+    {
+        self.inner
+            .open_proof_scoped(digest, size, pin, catalog)
+            .await
+    }
+
+    async fn open_read_scoped(
+        &self,
+        digest: &crate::experimental::BlobId,
+        pin: crate::experimental::DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn crate::experimental::BlobReader>>, crate::experimental::Error> {
+        self.inner.open_read_scoped(digest, pin, catalog).await
     }
 }
 
@@ -4690,6 +4690,47 @@ async fn slice_staging_verifies_native_identity_without_reopening_storage() {
             .await,
         Err(RepositoryError::PayloadIdentityMismatch { .. })
     ));
+}
+
+#[tokio::test]
+async fn forwarding_store_preserves_scoped_reads_proofs_and_overwrites() {
+    let repository = Repository::new(
+        SharedBlobStore {
+            inner: MemoryBlobStore::new(),
+        },
+        MemoryMetadataStore::new().unwrap(),
+    );
+    let session = repository.mutation_session().await.unwrap();
+    let original = session.stage_blob(b"cat").await.unwrap();
+    let key = original.record().key().clone();
+    session.publish_unrooted(vec![original]).await.unwrap();
+
+    let (_, mut reader) = repository.open_object(&key).await.unwrap().unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"cat");
+
+    let edited = session.stage_blob_overwrite(&key, 1, b"u").await.unwrap();
+    let edited_key = edited.record().key().clone();
+    session.publish_unrooted(vec![edited]).await.unwrap();
+    let (record, mut verified) = repository
+        .open_object_verified(&edited_key)
+        .await
+        .unwrap()
+        .unwrap();
+    bytes.clear();
+    verified.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"cut");
+
+    let mut stream = repository
+        .payloads()
+        .open_verified(&record.payload(), record.payload_size())
+        .await
+        .unwrap()
+        .unwrap();
+    bytes.clear();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"cut");
 }
 
 #[tokio::test]

@@ -21,42 +21,35 @@ impl CountingBlobStore {
     }
 }
 
-#[async_trait::async_trait]
-impl casita::experimental::BlobStore for CountingBlobStore {
-    fn write_scope(&self) -> casita::experimental::BackendWriteScope {
-        self.inner.write_scope()
-    }
-    fn begin_pinned_batch(
-        &self,
-        pin: casita::experimental::DataPinLease,
-    ) -> Result<casita::experimental::BlobBatchGuard, casita::experimental::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
-    fn publication(&self) -> casita::experimental::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn order_deletions_after(&self, commits: casita::experimental::CommitDurability) {
-        self.inner.order_deletions_after(commits);
-    }
-    async fn has(&self, id: &casita::BlobId) -> Result<bool, casita::experimental::Error> {
-        self.inner.has(id).await
-    }
-    async fn open_read(
-        &self,
-        id: &casita::BlobId,
-    ) -> Result<Option<Box<dyn casita::experimental::BlobReader>>, casita::experimental::Error>
-    {
-        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.open_read(id).await
-    }
-    async fn open_write(&self) -> Box<dyn casita::experimental::BlobWriter> {
-        self.writes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.open_write().await
-    }
-    async fn put_slice(&self, data: &[u8]) -> Result<casita::BlobId, casita::experimental::Error> {
-        self.writes
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.put_slice(data).await
+#[path = "forward_blob_store.rs"]
+mod forward_blob_store;
+pub(crate) use forward_blob_store::impl_blob_store;
+
+impl_blob_store! {
+    casita, inner, CountingBlobStore {
+        fn publication(&self) -> casita::experimental::PayloadPublication<'_> {
+            self.inner.publication()
+        }
+        fn order_deletions_after(&self, commits: casita::experimental::CommitDurability) {
+            self.inner.order_deletions_after(commits);
+        }
+        async fn open_read(
+            &self,
+            id: &casita::BlobId,
+        ) -> Result<Option<Box<dyn casita::experimental::BlobReader>>, casita::experimental::Error>
+        {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.open_read(id).await
+        }
+        async fn open_write(&self) -> Box<dyn casita::experimental::BlobWriter> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.open_write().await
+        }
+        async fn put_slice(&self, data: &[u8]) -> Result<casita::BlobId, casita::experimental::Error> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_slice(data).await
+        }
     }
 }

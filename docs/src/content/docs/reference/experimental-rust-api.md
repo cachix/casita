@@ -206,9 +206,12 @@ take the required hold internally.
 
 ### Payload storage
 
-`BlobStore` is the minimum physical interface: presence checks, seekable reads,
-streaming writes, and optional chunk metadata. Convenience methods provide
-whole-slice writes and reads.
+`BlobStore` provides presence checks, seekable reads, streaming writes, and
+optional chunk metadata. Implement `open_proof`, `overwrite`,
+`open_read_scoped`, `open_proof_scoped`, and `begin_pinned_batch` explicitly.
+Wrappers must pass the supplied data pin and catalog through to scoped
+operations. A backend that cannot honor an operation's contract must return
+an error. Never substitute an unpinned read for a scoped one.
 
 Every implementation states its publication contract through the required
 `publication()` method. `PayloadPublication::Immediate` means each closed
