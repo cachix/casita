@@ -2,9 +2,8 @@
 
 use async_trait::async_trait;
 use casita::experimental::{
-    BlobBatchGuard, BlobGc, BlobId, BlobReader, BlobStore, BlobWriter, ChunkId, DataPin,
-    DataPinLease, Error, MemoryBlobStore, MemoryMetadataStore, MetadataStore, PinResource,
-    PinScope, Repository, flush_repository_leases,
+    BlobGc, BlobId, BlobReader, BlobStore, BlobWriter, ChunkId, DataPin, Error, MemoryBlobStore,
+    MemoryMetadataStore, MetadataStore, PinResource, PinScope, Repository, flush_repository_leases,
 };
 use futures::stream::BoxStream;
 use std::{collections::BTreeSet, sync::Arc};
@@ -20,26 +19,21 @@ struct PausedGc {
     audit: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
-#[async_trait]
-impl BlobStore for PausedGc {
-    fn publication(&self) -> casita::experimental::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn write_scope(&self) -> casita::experimental::BackendWriteScope {
-        self.inner.write_scope()
-    }
+#[path = "support/forward_blob_store.rs"]
+mod forward_blob_store;
 
-    fn begin_pinned_batch(&self, pin: DataPinLease) -> Result<BlobBatchGuard, Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
-    async fn has(&self, blob: &BlobId) -> Result<bool, Error> {
-        self.inner.has(blob).await
-    }
-    async fn open_read(&self, blob: &BlobId) -> Result<Option<Box<dyn BlobReader>>, Error> {
-        self.inner.open_read(blob).await
-    }
-    async fn open_write(&self) -> Box<dyn BlobWriter> {
-        self.inner.open_write().await
+forward_blob_store::impl_blob_store! {
+    casita, inner, PausedGc {
+        fn publication(&self) -> casita::experimental::PayloadPublication<'_> {
+            self.inner.publication()
+        }
+
+        async fn open_read(&self, blob: &BlobId) -> Result<Option<Box<dyn BlobReader>>, Error> {
+            self.inner.open_read(blob).await
+        }
+        async fn open_write(&self) -> Box<dyn BlobWriter> {
+            self.inner.open_write().await
+        }
     }
 }
 

@@ -1,8 +1,7 @@
 use super::*;
-use crate::blob::{BlobBatchGuard, BlobReader};
+use crate::blob::BlobReader;
 use crate::digest::BlobId;
 use crate::format::{FormatLimits, FormatRegistry};
-use crate::metadata::{BackendWriteScope, DataPinLease};
 use crate::{MemoryBlobStore, MemoryMetadataStore};
 use async_trait::async_trait;
 use std::sync::atomic::AtomicUsize;
@@ -73,36 +72,28 @@ impl BlobWriter for ControlledWriter {
     }
 }
 
-#[async_trait]
-impl BlobStore for ControlledStore {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn write_scope(&self) -> BackendWriteScope {
-        self.inner.write_scope()
-    }
-    fn begin_pinned_batch(&self, pin: DataPinLease) -> Result<BlobBatchGuard, crate::error::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
-    async fn has(&self, id: &BlobId) -> Result<bool, crate::error::Error> {
-        self.inner.has(id).await
-    }
-    async fn open_read(
-        &self,
-        id: &BlobId,
-    ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
-        self.inner.open_read(id).await
-    }
-    async fn open_write(&self) -> Box<dyn BlobWriter> {
-        let index = self.control.opened.fetch_add(1, Ordering::SeqCst);
-        let live = self.control.live.fetch_add(1, Ordering::SeqCst) + 1;
-        self.control.peak.fetch_max(live, Ordering::SeqCst);
-        Box::new(ControlledWriter {
-            inner: self.inner.open_write().await,
-            control: self.control.clone(),
-            index,
-            done: None,
-        })
+crate::test_util::blob::impl_blob_store! {
+    crate, inner, ControlledStore {
+        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+            self.inner.publication()
+        }
+        async fn open_read(
+            &self,
+            id: &BlobId,
+        ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
+            self.inner.open_read(id).await
+        }
+        async fn open_write(&self) -> Box<dyn BlobWriter> {
+            let index = self.control.opened.fetch_add(1, Ordering::SeqCst);
+            let live = self.control.live.fetch_add(1, Ordering::SeqCst) + 1;
+            self.control.peak.fetch_max(live, Ordering::SeqCst);
+            Box::new(ControlledWriter {
+                inner: self.inner.open_write().await,
+                control: self.control.clone(),
+                index,
+                done: None,
+            })
+        }
     }
 }
 

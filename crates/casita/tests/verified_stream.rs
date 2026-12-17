@@ -389,35 +389,24 @@ impl casita::experimental::BlobWriter for FaultWriter {
         }
     }
 }
-#[async_trait::async_trait]
-impl casita::experimental::BlobStore for FaultStore {
-    fn write_scope(&self) -> casita::experimental::BackendWriteScope {
-        self.inner.write_scope()
-    }
-    fn begin_pinned_batch(
-        &self,
-        pin: casita::experimental::DataPinLease,
-    ) -> Result<casita::experimental::BlobBatchGuard, casita::experimental::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
-    fn publication(&self) -> casita::experimental::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    async fn has(&self, id: &BlobId) -> Result<bool, casita::experimental::Error> {
-        self.inner.has(id).await
-    }
-    async fn open_read(
-        &self,
-        id: &BlobId,
-    ) -> Result<Option<Box<dyn casita::experimental::BlobReader>>, casita::experimental::Error>
-    {
-        self.inner.open_read(id).await
-    }
-    async fn open_write(&self) -> Box<dyn casita::experimental::BlobWriter> {
-        Box::new(FaultWriter {
-            inner: self.inner.open_write().await,
-            fault: self.fault,
-        })
+counting_blob_store::impl_blob_store! {
+    casita, inner, FaultStore {
+        fn publication(&self) -> casita::experimental::PayloadPublication<'_> {
+            self.inner.publication()
+        }
+        async fn open_read(
+            &self,
+            id: &BlobId,
+        ) -> Result<Option<Box<dyn casita::experimental::BlobReader>>, casita::experimental::Error>
+        {
+            self.inner.open_read(id).await
+        }
+        async fn open_write(&self) -> Box<dyn casita::experimental::BlobWriter> {
+            Box::new(FaultWriter {
+                inner: self.inner.open_write().await,
+                fault: self.fault,
+            })
+        }
     }
 }
 

@@ -164,6 +164,11 @@ fn damaged_in_chain(error: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Content-addressed storage of blobs (raw file contents).
 ///
+/// Implementations must explicitly handle proof streams, scoped reads,
+/// partial overwrites and pinned writes. Wrappers forward each operation to
+/// the appropriate backend. A backend unable to meet an operation's contract
+/// must return an error without weakening verification or retention.
+///
 /// Blob and directory identifiers are deliberately not interchangeable:
 ///
 /// ```compile_fail
@@ -235,13 +240,9 @@ pub trait BlobStore: Send + Sync {
     /// return an error rather than weakening verification.
     async fn open_proof(
         &self,
-        _digest: &BlobId,
-        _size: u64,
-    ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
-        Err(Error::Msg(
-            "payload backend does not support Bao streams".into(),
-        ))
-    }
+        digest: &BlobId,
+        size: u64,
+    ) -> Result<Option<Box<dyn BlobStreamReader>>, Error>;
 
     /// Every returned byte is authenticated against `digest` before release.
     /// Successful EOF authenticates `size`; the caller retains the blob.
@@ -262,15 +263,11 @@ pub trait BlobStore: Send + Sync {
     /// old blob and owns the mutation's staging pin.
     async fn overwrite(
         &self,
-        _digest: &BlobId,
-        _size: u64,
-        _offset: u64,
-        _replacement: &[u8],
-    ) -> Result<(BlobId, Bytes), Error> {
-        Err(Error::Msg(
-            "payload backend does not support partial overwrites".into(),
-        ))
-    }
+        digest: &BlobId,
+        size: u64,
+        offset: u64,
+        replacement: &[u8],
+    ) -> Result<(BlobId, Bytes), Error>;
 
     /// Open a reader whose physical dependencies are protected by `pin`.
     /// The caller protects the supplied exact catalog during this call. Before
@@ -278,32 +275,22 @@ pub trait BlobStore: Send + Sync {
     /// stop depending on mutable catalog lookups. Lazy/prefetched reads that
     /// can still supply bytes to the reader must own the pin.
     /// Backends that cannot make that guarantee must reject this operation.
-    #[doc(hidden)]
     async fn open_read_scoped(
         &self,
-        _digest: &BlobId,
-        _pin: crate::metadata::DataPinLease,
-        _catalog: Option<&[u8]>,
-    ) -> Result<Option<Box<dyn BlobReader>>, Error> {
-        Err(Error::Msg(
-            "payload backend does not implement object-scoped reads".into(),
-        ))
-    }
+        digest: &BlobId,
+        pin: crate::metadata::DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn BlobReader>>, Error>;
 
     /// Open a Bao stream with the same physical-retention contract as
     /// `open_read_scoped`, including every lazy proof metadata dependency.
-    #[doc(hidden)]
     async fn open_proof_scoped(
         &self,
-        _digest: &BlobId,
-        _size: u64,
-        _pin: crate::metadata::DataPinLease,
-        _catalog: Option<&[u8]>,
-    ) -> Result<Option<Box<dyn BlobStreamReader>>, Error> {
-        Err(Error::Msg(
-            "payload backend does not implement scoped Bao reads".into(),
-        ))
-    }
+        digest: &BlobId,
+        size: u64,
+        pin: crate::metadata::DataPinLease,
+        catalog: Option<&[u8]>,
+    ) -> Result<Option<Box<dyn BlobStreamReader>>, Error>;
 
     /// Open a blob as a sequential stream.
     ///
@@ -346,12 +333,8 @@ pub trait BlobStore: Send + Sync {
     /// substituting a repository-wide collection lock.
     fn begin_pinned_batch(
         &self,
-        _pin: crate::metadata::DataPinLease,
-    ) -> Result<BlobBatchGuard, Error> {
-        Err(Error::Msg(
-            "payload backend does not implement online write pins".into(),
-        ))
-    }
+        pin: crate::metadata::DataPinLease,
+    ) -> Result<BlobBatchGuard, Error>;
 
     /// How payloads written through this store become durable relative to
     /// logical commits. There is deliberately no default: a wrapper forwards

@@ -69,33 +69,21 @@ struct PausedRemoteDeletion {
     pause_once: Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[async_trait]
-impl crate::BlobStore for PausedRemoteDeletion {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn write_scope(&self) -> crate::metadata::BackendWriteScope {
-        self.inner.write_scope()
-    }
+crate::test_util::blob::impl_blob_store! {
+    crate, inner, PausedRemoteDeletion {
+        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+            self.inner.publication()
+        }
 
-    fn begin_pinned_batch(
-        &self,
-        pin: crate::metadata::DataPinLease,
-    ) -> Result<crate::blob::BlobBatchGuard, crate::error::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
-
-    async fn has(&self, id: &crate::BlobId) -> Result<bool, crate::error::Error> {
-        self.inner.has(id).await
-    }
-    async fn open_read(
-        &self,
-        id: &crate::BlobId,
-    ) -> Result<Option<Box<dyn crate::BlobReader>>, crate::error::Error> {
-        self.inner.open_read(id).await
-    }
-    async fn open_write(&self) -> Box<dyn crate::BlobWriter> {
-        self.inner.open_write().await
+        async fn open_read(
+            &self,
+            id: &crate::BlobId,
+        ) -> Result<Option<Box<dyn crate::BlobReader>>, crate::error::Error> {
+            self.inner.open_read(id).await
+        }
+        async fn open_write(&self) -> Box<dyn crate::BlobWriter> {
+            self.inner.open_write().await
+        }
     }
 }
 

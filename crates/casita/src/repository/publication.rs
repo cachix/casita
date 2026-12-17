@@ -560,34 +560,21 @@ mod tests {
         calls: Arc<Calls>,
     }
 
-    #[async_trait]
-    impl BlobStore for Storage {
-        fn write_scope(&self) -> crate::metadata::BackendWriteScope {
-            self.payloads.write_scope()
-        }
-
-        fn begin_pinned_batch(
-            &self,
-            pin: crate::metadata::DataPinLease,
-        ) -> Result<crate::blob::BlobBatchGuard, crate::error::Error> {
-            self.payloads.begin_pinned_batch(pin)
-        }
-
-        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-            crate::blob::PayloadPublication::Cataloged(self)
-        }
-        async fn has(&self, digest: &BlobId) -> Result<bool, Error> {
-            self.payloads.has(digest).await
-        }
-        async fn open_read(&self, digest: &BlobId) -> Result<Option<Box<dyn BlobReader>>, Error> {
-            self.payloads.open_read(digest).await
-        }
-        async fn open_write(&self) -> Box<dyn BlobWriter> {
-            assert_eq!(
-                self.calls.enable.load(Ordering::SeqCst),
-                usize::from(self.catalog)
-            );
-            self.payloads.open_write().await
+    crate::test_util::blob::impl_blob_store! {
+        crate, payloads, Storage {
+            fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+                crate::blob::PayloadPublication::Cataloged(self)
+            }
+            async fn open_read(&self, digest: &BlobId) -> Result<Option<Box<dyn BlobReader>>, Error> {
+                self.payloads.open_read(digest).await
+            }
+            async fn open_write(&self) -> Box<dyn BlobWriter> {
+                assert_eq!(
+                    self.calls.enable.load(Ordering::SeqCst),
+                    usize::from(self.catalog)
+                );
+                self.payloads.open_write().await
+            }
         }
     }
 

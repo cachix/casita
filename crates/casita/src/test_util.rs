@@ -8,6 +8,10 @@
 
 use crate::path::PathComponent;
 
+#[cfg(feature = "native")]
+#[path = "../tests/support/forward_blob_store.rs"]
+pub(crate) mod blob;
+
 /// A [`PathComponent`] from a literal, panicking on invalid input.
 pub(crate) fn pc(s: &str) -> PathComponent {
     PathComponent::try_from(s).unwrap()

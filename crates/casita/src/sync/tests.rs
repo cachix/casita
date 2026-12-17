@@ -1276,49 +1276,39 @@ struct OneShotFailingReadStore {
     fail_at: Arc<AtomicUsize>,
 }
 
-#[async_trait]
-impl BlobStore for OneShotFailingReadStore {
-    fn publication(&self) -> crate::blob::PayloadPublication<'_> {
-        self.inner.publication()
-    }
-    fn write_scope(&self) -> crate::metadata::BackendWriteScope {
-        self.inner.write_scope()
-    }
-
-    fn begin_pinned_batch(
-        &self,
-        pin: crate::metadata::DataPinLease,
-    ) -> Result<crate::blob::BlobBatchGuard, crate::error::Error> {
-        self.inner.begin_pinned_batch(pin)
-    }
-
-    async fn has(&self, digest: &BlobId) -> Result<bool, crate::error::Error> {
-        self.inner.has(digest).await
-    }
-
-    async fn open_read(
-        &self,
-        digest: &BlobId,
-    ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
-        let attempt = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
-        if self
-            .fail_at
-            .compare_exchange(attempt, usize::MAX, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            return Err(crate::error::Error::Msg(format!(
-                "injected payload read failure at open {attempt}"
-            )));
+crate::test_util::blob::impl_blob_store! {
+    crate, inner, OneShotFailingReadStore {
+        fn publication(&self) -> crate::blob::PayloadPublication<'_> {
+            self.inner.publication()
         }
-        self.inner.open_read(digest).await
-    }
 
-    async fn open_write(&self) -> Box<dyn BlobWriter> {
-        self.inner.open_write().await
-    }
+        async fn open_read(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Box<dyn BlobReader>>, crate::error::Error> {
+            let attempt = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
+            if self
+                .fail_at
+                .compare_exchange(attempt, usize::MAX, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Err(crate::error::Error::Msg(format!(
+                    "injected payload read failure at open {attempt}"
+                )));
+            }
+            self.inner.open_read(digest).await
+        }
 
-    async fn chunks(&self, digest: &BlobId) -> Result<Option<Vec<ChunkMeta>>, crate::error::Error> {
-        self.inner.chunks(digest).await
+        async fn open_write(&self) -> Box<dyn BlobWriter> {
+            self.inner.open_write().await
+        }
+
+        async fn chunks(
+            &self,
+            digest: &BlobId,
+        ) -> Result<Option<Vec<ChunkMeta>>, crate::error::Error> {
+            self.inner.chunks(digest).await
+        }
     }
 }
 
