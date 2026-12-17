@@ -559,11 +559,16 @@ where
         // No sweep operation reads the mark snapshot. Release it before
         // publication can checkpoint the WAL; pins, the expected revision,
         // and the frozen retained sets protect the collection protocol.
-        drop(plan.logical.snapshot.take());
+        let mut base = publication::PublicationBase::from_snapshot(
+            plan.logical
+                .snapshot
+                .take()
+                .expect("mark snapshot")
+                .as_ref(),
+        );
         if plan.preview.logical_objects == 0 && plan.logical.pins.logical_prune.is_none() {
-            let revision = plan.logical.snapshot_revision;
             let (catalog_commit, removed) = self
-                .sweep_and_publish_catalog(&mut plan, force_reclaim, revision, None)
+                .sweep_and_publish_catalog(&mut plan, force_reclaim, base, None)
                 .await?;
             self.finish_payload_collection(&plan, force_reclaim).await?;
             self.reclaim_payload_metadata(&plan, force_reclaim).await?;
@@ -672,8 +677,10 @@ where
             Err(error) => return Err(error),
         };
 
+        // Logical pruning advances the revision without replacing the catalog.
+        base.revision = commit.revision;
         let (catalog_commit, removed) = self
-            .sweep_and_publish_catalog(&mut plan, force_reclaim, commit.revision, swept)
+            .sweep_and_publish_catalog(&mut plan, force_reclaim, base, swept)
             .await?;
         self.finish_payload_collection(&plan, force_reclaim).await?;
         self.reclaim_payload_metadata(&plan, force_reclaim).await?;
@@ -696,7 +703,7 @@ where
         &self,
         plan: &mut CollectionPlan,
         force_reclaim: bool,
-        revision: crate::RepositoryRevision,
+        base: publication::PublicationBase,
         mut removed: Option<CollectionPreview>,
     ) -> Result<(Option<CommitResult>, CollectionPreview), RepositoryError> {
         let result = async {
@@ -710,7 +717,7 @@ where
                         .await?,
                 );
             }
-            self.commit_payload_catalog_from(Some(revision), plan.logical.protection.clone())
+            self.commit_payload_catalog_from(Some(base), plan.logical.protection.clone())
                 .await
         }
         .await;
@@ -755,7 +762,7 @@ where
                     ));
                 }
                 let commit = self
-                    .commit_payload_catalog_from(Some(revision), plan.logical.protection.clone())
+                    .commit_payload_catalog_from(Some(base), plan.logical.protection.clone())
                     .await?;
                 pins.finish_prune(&fence).await?;
                 plan.sweep_pins = pins;
@@ -1333,24 +1340,45 @@ pub(super) async fn mark_named_roots(
     }
     drop(roots);
     let mut frontier = Frontier::default();
-    while let Some(keys) = frontier.load(&mut queue, TRAVERSAL_PAGE).await? {
-        let found = RecordSource::Snapshot(snapshot).batch(keys).await?;
-        for ((from, key), record) in frontier.drain().zip(found) {
-            if !marked.insert(key.clone()).await? {
-                continue;
+    while frontier.load(&mut queue, TRAVERSAL_PAGE).await?.is_some() {
+        // Mark before fetching so repeated edges are read once. Validate
+        // earlier records before the next insertion can spend spill budget
+        // shared with the queue. Keep the original FIFO frontier intact.
+        let mut steps = frontier.drain().peekable();
+        while steps.peek().is_some() {
+            let mut visited = marked.len();
+            let mut pending = Vec::new();
+            for (from, key) in steps.by_ref() {
+                if marked.insert(key.clone()).await? {
+                    pending.push((from, key));
+                    if marked.len() > max_objects || marked.next_insert_will_spill() {
+                        break;
+                    }
+                }
             }
-            if marked.len() > max_objects {
-                return Err(RepositoryError::LimitExceeded(format!(
-                    "collection mark exceeded {max_objects} objects"
-                )));
+            if pending.is_empty() {
+                break;
             }
-            let record = record.ok_or_else(|| {
-                MetadataError::Corruption(match from {
-                    Some(from) => format!("rooted object {from} links to missing {key}"),
-                    None => format!("named root targets missing object {key}"),
-                })
-            })?;
-            queue.push_links(Some(&key), record.links()).await?;
+            let keys: Vec<_> = pending.iter().map(|(_, key)| key.clone()).collect();
+            let found = RecordSource::Snapshot(snapshot).batch(&keys).await?;
+
+            for ((from, key), record) in pending.into_iter().zip(found) {
+                visited += 1;
+                if visited > max_objects {
+                    return Err(RepositoryError::LimitExceeded(format!(
+                        "collection mark exceeded {max_objects} objects"
+                    )));
+                }
+                let record = record.ok_or_else(|| {
+                    MetadataError::Corruption(match from {
+                        Some(from) => format!("rooted object {from} links to missing {key}"),
+                        None => format!("named root targets missing object {key}"),
+                    })
+                })?;
+                for target in record.links() {
+                    queue.push((Some(key.clone()), target.clone())).await?;
+                }
+            }
         }
     }
     Ok(marked)
@@ -1367,17 +1395,18 @@ pub(super) async fn mark_pin_scopes(
     area: &SpillArea,
 ) -> Result<(), RepositoryError> {
     use crate::metadata::{PinResource, PinScope};
+    use crate::spill::MembershipCheck;
 
     let mut queue = TraversalQueue::new(area.clone());
-    if let Some(generation) = pins
+    let generation = pins
         .pins
         .values()
         .filter_map(|pin| match pin.scope {
             PinScope::Snapshot { generation } => Some(generation),
             _ => None,
         })
-        .max()
-    {
+        .max();
+    if let Some(generation) = generation {
         let mut records = snapshot.objects_created_through(generation);
         while let Some(record) = records.next().await {
             let record = record?;
@@ -1406,15 +1435,36 @@ pub(super) async fn mark_pin_scopes(
             }
         }
     }
-    let mut frontier = Frontier::default();
-    while let Some(keys) = frontier.load(&mut queue, TRAVERSAL_PAGE).await? {
-        let records = RecordSource::Snapshot(snapshot).batch(keys).await?;
-        for ((_, key), record) in frontier.drain().zip(records) {
-            let Some(record) = record else { continue };
-            if !marked.insert(key).await? {
+    // The scan expanded every record through its generation. Skip those
+    // records on every frontier, even after long runs of unpublished inputs.
+    let membership = if generation.is_some() {
+        MembershipCheck::BeforeLookup
+    } else {
+        MembershipCheck::OnInsert
+    };
+    loop {
+        let mut keys = Vec::new();
+        while keys.len() < TRAVERSAL_PAGE {
+            let Some((_, key)) = queue.pop().await? else {
+                break;
+            };
+            keys.push(key);
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut pending = marked.pending_insertions(keys, membership).await?;
+        if pending.keys().is_empty() {
+            continue;
+        }
+        let records = RecordSource::Snapshot(snapshot)
+            .batch(pending.keys())
+            .await?;
+        for record in records {
+            let Some((record, count)) = pending.insert_next(record).await? else {
                 continue;
-            }
-            if marked.len() > max_objects {
+            };
+            if count > max_objects {
                 return Err(RepositoryError::LimitExceeded(format!(
                     "collection mark exceeded {max_objects} objects"
                 )));
@@ -1422,5 +1472,4 @@ pub(super) async fn mark_pin_scopes(
             queue.push_links(None, record.links()).await?;
         }
     }
-    Ok(())
 }

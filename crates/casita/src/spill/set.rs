@@ -27,6 +27,44 @@ pub(crate) struct SpillSet<K: SpillKey> {
     len: usize,
 }
 
+/// When to check set membership for a batch of pending insertions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MembershipCheck {
+    /// Skip lookups for keys already in the set.
+    BeforeLookup,
+    /// Check each key only if its lookup succeeds.
+    OnInsert,
+}
+
+/// Pending lookups in caller order. The exclusive borrow keeps membership
+/// checks valid until the corresponding results have been consumed.
+pub(crate) struct PendingInsertions<'a, K: SpillKey> {
+    set: &'a mut SpillSet<K>,
+    keys: std::vec::IntoIter<K>,
+    membership: MembershipCheck,
+}
+
+impl<K: SpillKey> PendingInsertions<'_, K> {
+    pub(crate) fn keys(&self) -> &[K] {
+        self.keys.as_slice()
+    }
+
+    /// Consume one lookup result. Missing values leave the set unchanged.
+    /// Return the value and new cardinality only on the first insertion.
+    pub(crate) async fn insert_next<T>(
+        &mut self,
+        value: Option<T>,
+    ) -> Result<Option<(T, usize)>, Error> {
+        let key = self.keys.next().expect("one lookup result per key");
+        let Some(value) = value else { return Ok(None) };
+        let inserted = match self.membership {
+            MembershipCheck::BeforeLookup => self.set.insert_buffered(key).await?,
+            MembershipCheck::OnInsert => self.set.insert(key).await?,
+        };
+        Ok(inserted.then_some((value, self.set.len())))
+    }
+}
+
 impl<K: SpillKey> SpillSet<K> {
     pub(crate) fn new(area: SpillArea, kind: &'static str) -> Self {
         Self {
@@ -41,6 +79,12 @@ impl<K: SpillKey> SpillSet<K> {
     /// Number of distinct keys the set holds.
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    /// Whether the next distinct key would require a flush.
+    pub(crate) fn next_insert_will_spill(&self) -> bool {
+        let limit = self.area.max_memory_objects();
+        self.memory.len() >= limit || (self.storage.is_some() && self.memory.len() + 1 >= limit)
     }
 
     /// Whether the set has moved to local storage.
@@ -61,12 +105,57 @@ impl<K: SpillKey> SpillSet<K> {
         if self.contains(&key).await? {
             return Ok(false);
         }
-        // Check membership first so duplicates cannot force a spill. Make
-        // space before insertion so the resident set never exceeds its bound.
-        if self.memory.len() >= self.area.max_memory_objects() {
+        self.insert_buffered(key).await
+    }
+
+    /// Prepare a bounded batch of lookups whose successful results will be
+    /// inserted. Checking before lookup is useful for frequently revisited keys.
+    pub(crate) async fn pending_insertions(
+        &mut self,
+        mut keys: Vec<K>,
+        membership: MembershipCheck,
+    ) -> Result<PendingInsertions<'_, K>, Error> {
+        // A cancelled insertion can leave a full buffer pending a flush.
+        // Finish that write before reserving room for the next batch.
+        if self.storage.is_some() && self.should_flush_buffer() {
             self.spill().await?;
         }
-        self.memory.insert(key);
+        if membership == MembershipCheck::BeforeLookup {
+            keys.dedup();
+            let mut present = self.contains_batch(&keys).await?.into_iter();
+            keys.retain(|_| !present.next().expect("one membership flag per key"));
+
+            // The buffer catches repeats until it flushes. If this batch
+            // could cross a flush, keep only first occurrences up front so
+            // no later insertion has to query storage again.
+            let room = self
+                .area
+                .max_memory_objects()
+                .saturating_sub(self.memory.len());
+            if keys.len() > room {
+                let mut seen = BTreeSet::new();
+                keys.retain(|key| seen.insert(key.clone()));
+            }
+        }
+        Ok(PendingInsertions {
+            set: self,
+            keys: keys.into_iter(),
+            membership,
+        })
+    }
+
+    async fn insert_buffered(&mut self, key: K) -> Result<bool, Error> {
+        // A pending batch can repeat a key that just filled the buffer.
+        // Check it before opening storage or spending spill budget.
+        if self.memory.len() >= self.area.max_memory_objects() {
+            if self.memory.contains(&key) {
+                return Ok(false);
+            }
+            self.spill().await?;
+        }
+        if !self.memory.insert(key) {
+            return Ok(false);
+        }
         self.len += 1;
         if self.should_flush_buffer() {
             self.spill().await?;

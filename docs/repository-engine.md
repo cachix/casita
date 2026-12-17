@@ -103,7 +103,12 @@ If the build needs more runs, the changes stay in the queue while it loads
 them. A candidate can start a background rebase or install a completed one.
 While a candidate awaits the metadata commit, later mutations accumulate
 separately. Abort or cancellation restores the captured changes ahead of them.
-Installing the committed catalog makes its retirements available to cleanup.
+A reader can synchronize the catalog before the writer receives its commit
+result. Synchronization replays the prepared delta and newer pending changes
+under the same lock. If the reader observed a successor, acknowledgement
+keeps that newer catalog and replays only the later local writes. This
+prevents an older commit from undoing a subsequent deletion. Acknowledgement
+also makes the committed retirements available to cleanup.
 
 [Reclamation](../crates/casita/src/blob/pack/reclamation.rs) marks the
 installed catalog and pinned historical catalogs. Before each deletion batch
@@ -119,7 +124,10 @@ batch and the unvisited tail.
 steps from the spillable queue in breadth-first order. It retains each
 parent alongside its target, including repeated targets, so diagnostics
 identify the first referring object even across page and spill boundaries.
-Each walk controls when a key counts toward its limit.
+Each walk controls when a key counts toward its limit. Collection marks
+named-root targets before fetching their records so shared edges need only one
+read. Pin traversal waits for a successful lookup before marking a key. This
+keeps absent staging inputs out of the mark set, even at the spill boundary.
 
 | Walk | Handling a missing record |
 | --- | --- |

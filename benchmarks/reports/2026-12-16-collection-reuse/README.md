@@ -103,8 +103,8 @@ Run from the repository root in the development shell. The builds use the
 traversal comparison. Both compile the same probe with default features.
 The patch restores the earlier traversal implementation in the baseline.
 
-On checkouts with separate spill modules, the commands redirect the
-queue change to its new file and use the checkout's lockfile. These runs
+On checkouts with separate spill modules, the adapted patch keeps the
+current named-root marking algorithm in both builds and uses the checkout's lockfile. These runs
 compare the two implementations with the current dependencies.
 
 ```sh
@@ -117,14 +117,13 @@ cp -R docs/src "$work/after/docs/"
 if test -f "$work/after/crates/casita/src/spill/queue.rs"
 then
     cp Cargo.lock "$work/after/"
-    spill_path=spill/queue.rs
+    patch_file="$report/restore-split.patch.gz"
 else
     gzip -dc "$report/Cargo.lock.gz" > "$work/after/Cargo.lock"
-    spill_path=spill.rs
+    patch_file="$report/restore.patch.gz"
 fi
 cp -R "$work/after" "$work/before"
-gzip -dc "$report/restore.patch.gz" | sed "s@crates/casita/src/spill\.rs@crates/casita/src/$spill_path@g" | \
-    (cd "$work/before" && git apply -)
+gzip -dc "$patch_file" | (cd "$work/before" && git apply -)
 for version in after before
 do
     touch "$work/$version/crates/casita/src/repository/closure.rs"

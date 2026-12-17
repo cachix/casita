@@ -118,6 +118,7 @@ The main staging methods are:
 
 - `stage_blob` and `stage_blob_reader` for raw payloads;
 - `stage_object` for a caller-selected generic key and payload;
+- `stage_linked` for a `casita.linked.v1` object with required links and an opaque body;
 - `stage_directory` for canonical directory data;
 - `stage_existing` when the payload already exists in the same store; and
 - `stage_git_blob_file` and `stage_git_blob_files` to reuse stored native Git
@@ -141,6 +142,18 @@ Records and root changes commit atomically. A root is published only after its
 resulting closure is complete and valid. Unrelated revision races can be
 retried; an observed root mismatch is returned as
 `ConditionalPublishResult::RootMismatch` without overwriting the changed name.
+
+To retain several objects under one name, collect their keys in a
+`BTreeSet<ObjectKey>`, call `stage_linked(&keys, &[])` and publish the
+result with `publish_rooted`. An empty set keeps the name with no outgoing
+links. Use `publish_if_roots_match` to guard against concurrent writers. See
+[optional references](../../guides/custom-formats/#retain-optional-references-locally).
+
+`Repository::set_root_if_matches(name, target, expected, retention)` provides
+the same conditional publication for one existing target, with an optional
+retention-policy change in the same commit. `expected: None` requires absence;
+`retention: None` preserves the policy. An explicit policy requires a backend
+that supports root retention.
 
 `publish_closures` verifies staged or existing targets with normal format and
 link checks before atomically publishing records and requested witnesses.

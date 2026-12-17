@@ -622,6 +622,9 @@ impl Repository {
     }
 
     /// Restore a filesystem graph into an empty or absent destination directory.
+    ///
+    /// Checkout does not flush the tree to stable storage. Keep a root for
+    /// the graph so you can repeat the checkout after a power loss.
     pub async fn checkout(&self, root: &ObjectKey, target: impl AsRef<Path>) -> Result<(), Error> {
         self.inner.checkout(root, target).await.app()
     }

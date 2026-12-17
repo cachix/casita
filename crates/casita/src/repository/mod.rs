@@ -82,6 +82,8 @@ pub use retention::{OwnedRetentionHold, RetentionHold};
 pub use root_policy::RootRetention;
 use traversal::{Frontier, RecordSource, TRAVERSAL_PAGE};
 
+#[cfg(test)]
+mod collection_mark_tests;
 mod collection_timing;
 #[cfg(test)]
 mod mutation_catalog_tests;
@@ -340,5 +342,9 @@ mod collection_benchmark;
 #[cfg(test)]
 mod fsck_benchmark;
 
+#[cfg(test)]
+mod catalog_sync_tests;
+#[cfg(test)]
+mod physical_fsck_tests;
 #[cfg(test)]
 mod tests;

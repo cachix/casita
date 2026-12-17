@@ -19,7 +19,7 @@
 use std::io;
 
 use bao_tree::io::fsm::{CreateOutboard, decode_ranges, encode_ranges_validated};
-use bao_tree::io::outboard::PreOrderOutboard;
+use bao_tree::io::outboard::{EmptyOutboard, PreOrderOutboard};
 use bao_tree::io::round_up_to_chunks;
 use bao_tree::{BaoTree, BlockSize, ByteRanges};
 use bytes::{Bytes, BytesMut};
@@ -40,50 +40,13 @@ fn to_hash(digest: &BlobId) -> bao_tree::blake3::Hash {
     bao_tree::blake3::Hash::from(*digest.digest().as_bytes())
 }
 
-// Slice proofs can include parents below the retained 16 KiB group level.
-// Accept and discard those already-verified nodes as well; bao-tree's
-// EmptyOutboard rejects saves outside its retained geometry.
-struct DiscardOutboard {
-    root: bao_tree::blake3::Hash,
-    tree: BaoTree,
-}
-
-impl bao_tree::io::fsm::Outboard for DiscardOutboard {
-    fn root(&self) -> bao_tree::blake3::Hash {
-        self.root
-    }
-    fn tree(&self) -> BaoTree {
-        self.tree
-    }
-    async fn load(
-        &mut self,
-        _: bao_tree::TreeNode,
-    ) -> io::Result<Option<(bao_tree::blake3::Hash, bao_tree::blake3::Hash)>> {
-        Ok(None)
-    }
-}
-
-impl bao_tree::io::fsm::OutboardMut for DiscardOutboard {
-    async fn save(
-        &mut self,
-        _: bao_tree::TreeNode,
-        _: &(bao_tree::blake3::Hash, bao_tree::blake3::Hash),
-    ) -> io::Result<()> {
-        Ok(())
-    }
-    async fn sync(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The `[offset, offset + len)` range a slice covers within a blob of `size`
 /// bytes.
 ///
 /// The single place the range rule lives: `offset + len` must not overflow
 /// (rather than panicking in debug or wrapping in release), and a slice can only
 /// cover bytes the blob actually has. An empty range is valid at any in-range
-/// offset; callers short-circuit on it rather than handing it to bao-tree, which
-/// rejects empty range sets.
+/// offset and requires no proof.
 pub(crate) fn covered(offset: u64, len: u64, size: u64) -> io::Result<std::ops::Range<u64>> {
     let end = offset
         .checked_add(len)
@@ -116,8 +79,6 @@ pub async fn encode_slice<D: AsyncSliceReader>(
     len: u64,
 ) -> Result<Vec<u8>, Error> {
     let range = covered(offset, len, size)?;
-    // an empty range encodes to nothing; bao-tree rejects empty range sets, and
-    // decode_slice short-circuits the same case.
     if range.is_empty() {
         return Ok(Vec::new());
     }
@@ -150,7 +111,7 @@ pub async fn decode_slice(
     if range.is_empty() {
         return Ok(Bytes::new());
     }
-    let mut outboard = DiscardOutboard {
+    let mut outboard = EmptyOutboard {
         root: to_hash(digest),
         tree: BaoTree::new(size, BLOCK_SIZE),
     };

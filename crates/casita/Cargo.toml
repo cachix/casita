@@ -17,7 +17,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 blake3 = "1.8"
-sha2 = "0.10"
+sha2 = "0.11"
 md-5 = { version = "0.11", optional = true }
 nix-archive = { version = "0.6.0", optional = true }
 sha1-checked = "0.10"
@@ -26,11 +26,11 @@ bstr = "1"
 thiserror = "2"
 data-encoding = "2"
 async-trait = "0.1"
-async-compression = { version = "0.4", default-features = false, features = ["tokio", "gzip", "zlib"], optional = true }
+async-compression = { version = "0.4.54", default-features = false, features = ["tokio", "gzip", "zlib"], optional = true }
 auto_impl = "1"
 futures = "0.3"
 # Everything below is the native repository profile.
-tokio = { version = "1", features = [
+tokio = { version = "1.53.3", features = [
   "io-util",
   "io-std",
   "fs",
@@ -50,14 +50,17 @@ object_store = { version = "0.14", optional = true }
 wal3 = { version = "=0.1.0", git = "https://github.com/domenkozar/chroma", rev = "0c870b88a3b93dd67e60acf49c7e49ba2016de3c", package = "wal3", optional = true }
 chroma-storage = { version = "=0.1.0", git = "https://github.com/domenkozar/chroma", rev = "0c870b88a3b93dd67e60acf49c7e49ba2016de3c", package = "chroma-storage", optional = true }
 chroma-config = { version = "=0.1.0", git = "https://github.com/domenkozar/chroma", rev = "0c870b88a3b93dd67e60acf49c7e49ba2016de3c", package = "chroma-config", optional = true }
-aws-sdk-s3 = { version = "=1.144.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"], optional = true }
+aws-sdk-s3 = { version = "=1.165.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"], optional = true }
+# Chroma permits older aws-config releases that use Smithy schema 0.2.
+# Existing consumer locks need schema 1.x to match the SDK's aws-types.
+aws-config = { version = "1.13", default-features = false, optional = true }
 # Security floors for independently resolved S3 and OCI consumers. The lockfile
 # is not published; latest-only workspace resolution does not protect existing
 # downstream locks. Keep the constraints inactive for the offline native core.
 rustls = { version = "0.23.46", default-features = false, optional = true }
 rustls-webpki = { version = "0.103.16", default-features = false, optional = true }
 fastcdc = { version = "5", features = ["tokio"], optional = true }
-zstd = { version = "0.13", optional = true }
+zstd = { version = "0.14.5", optional = true }
 tokio-util = { version = "0.7", features = ["io", "io-util"], optional = true }
 tokio-stream = { version = "0.1", features = ["sync"], optional = true }
 async-stream = { version = "0.3", optional = true }
@@ -65,20 +68,16 @@ tracing = { version = "0.1", optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"], optional = true }
 # Turso is the native state engine. Its experimental multi-process WAL keeps
 # separate casita processes on one SQLite-format database coordinated without
-# enabling MVCC (casita deliberately serializes writes). Keep the exact
-# integration revision based on 0.8.0 containing the WAL fixes from
-# tursodatabase/turso#8476 and #8851 until those fixes are available upstream.
-# Downstream consumers inherit this engine directly without needing a Cargo
-# patch or a version wrapper.
-turso = { version = "=0.8.0", git = "https://github.com/cachix/turso.git", rev = "9065e04cb09cb21a6b586dcbe75f1fb8ef3fc549", default-features = false, optional = true }
+# enabling MVCC (casita deliberately serializes writes).
+turso = { version = "=0.9.0-pre.9", default-features = false, optional = true }
 # Handle-rooted filesystem access for import and materialization. Every
 # descendant is resolved relative to an already open directory handle
 # (`openat`/`openat2` on Unix, handle-relative reparse-aware opens on Windows),
 # which is what contains a checkout or an import beneath its selected root.
 # Casita denies unsafe code, so the raw syscalls live here rather than inline.
-cap-std = { version = "4", optional = true }
-cap-fs-ext = { version = "4", optional = true }
-bao-tree = { version = "0.16", optional = true }
+cap-std = { version = "4.0.3", optional = true }
+cap-fs-ext = { version = "4.0.3", optional = true }
+bao-tree = { version = "0.17", optional = true }
 iroh-io = { version = "0.6", optional = true }
 # Zlib encoding for native Git pack serving.
 flate2 = { version = "1", optional = true }
@@ -87,24 +86,24 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"], 
 http-body-util = { version = "0.1", optional = true }
 # Strict Git pkt-line framing for the native fetch service. The protocol
 # negotiation remains Casita-owned because gix-protocol is client-side.
-gix-packetline = { version = "0.21", default-features = false, features = ["blocking-io"], optional = true }
+gix-packetline = { version = "0.24", default-features = false, features = ["blocking-io"], optional = true }
 # Canonical pack headers and Git-compatible incremental SHA-1/SHA-256 hashing.
 # The high-level gix pack generator is intentionally disabled because it
 # buffers each compressed object before writing it.
-gix-hash = { version = "0.25", default-features = false, features = ["sha1", "sha256"], optional = true }
-gix-pack = { version = "0.72", default-features = false, features = ["sha1", "sha256"], optional = true }
-tar-codec = { version = "=0.0.15", optional = true }
+gix-hash = { version = "0.28", default-features = false, features = ["sha1", "sha256"], optional = true }
+gix-pack = { version = "0.77", default-features = false, features = ["sha1", "sha256"], optional = true }
+tar-codec = { version = "=0.0.21", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
-gix = { version = "0.85", default-features = false, features = ["revision", "sha1", "sha256", "parallel", "pack-cache-lru-dynamic"], optional = true }
+gix = { version = "0.90", default-features = false, features = ["revision", "sha1", "sha256", "parallel", "pack-cache-lru-dynamic"], optional = true }
 oci-client = { version = "0.18", default-features = false, features = ["rustls-tls"], optional = true }
 crossbeam-channel = { version = "0.5", optional = true }
-dirs = { version = "6", optional = true }
-serde_json = { version = "1", optional = true }
+dirs = { version = "7", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-toml = { version = "0.9", default-features = false, features = ["parse", "serde"], optional = true }
+toml = { version = "1", default-features = false, features = ["parse", "serde"], optional = true }
 jsonrpc-core = { version = "18", default-features = false, optional = true }
 tempfile = { version = "3", optional = true }
-getrandom = { version = "0.3", optional = true }
+getrandom = { version = "0.4", optional = true }
 # Memory metadata revisions share B+tree nodes and copy only changed paths.
 imbl = { version = "7", optional = true }
 fs4 = { version = "1.1", default-features = false, optional = true }
@@ -114,7 +113,7 @@ fs4 = { version = "1.1", default-features = false, optional = true }
 # cap-std's job on both platforms (see `fs_root`).
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
-rustix = { version = "1.1", features = ["fs"], optional = true }
+rustix = { version = "1.1.6", features = ["fs"], optional = true }
 
 [features]
 default = ["cli"]
@@ -206,6 +205,7 @@ s3 = [
   "dep:chroma-storage",
   "dep:chroma-config",
   "dep:aws-sdk-s3",
+  "dep:aws-config",
 ]
 
 [[bin]]
@@ -218,19 +218,21 @@ name = "gix_casita_odb"
 required-features = ["git", "experimental"]
 
 [dev-dependencies]
+# nix-archive's independent Git hash oracle still takes digest 0.10.
+sha2_compat = { package = "sha2", version = "0.10" }
 tar = "0.4.46"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 proptest = "1"
 tempfile = "3"
 bytes = "1"
-serde_json = "1"
+serde_json = "1.0.157"
 # a multi-threaded runtime for the coordination concurrency test; the library
 # itself needs only the current-thread runtime, so this feature is test-only.
 # `process` lets integration tests spawn helper processes without `cli` or `ssh`.
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util", "process"] }
+tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "test-util", "process"] }
 # default features (plotters/rayon HTML report) are dropped so benches build
 # without pulling the whole plotting stack; async_tokio drives the async paths.
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
 
 # Both benches measure the local payload store, so they only exist in the
 # native profile; without this the portable profile fails to build its targets.
@@ -246,6 +248,11 @@ required-features = ["native", "experimental"]
 
 [[bench]]
 name = "tar_import"
+harness = false
+required-features = ["native", "experimental"]
+
+[[bench]]
+name = "tar_scaling"
 harness = false
 required-features = ["native", "experimental"]
 
@@ -388,3 +395,16 @@ required-features = ["ssh", "experimental"]
 name = "metadata_verification"
 harness = false
 required-features = ["experimental"]
+
+[[bench]]
+name = "retention_set"
+harness = false
+required-features = ["native", "experimental"]
+
+[[example]]
+name = "packed_archive_read"
+required-features = ["native", "experimental"]
+
+[[example]]
+name = "packed_read_latency"
+required-features = ["native", "experimental"]

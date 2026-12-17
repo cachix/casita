@@ -31,7 +31,7 @@ mod storage;
 mod test_support;
 
 pub(crate) use queue::TraversalQueue;
-pub(crate) use set::{FrozenSpillSet, SpillSet};
+pub(crate) use set::{FrozenSpillSet, MembershipCheck, SpillSet};
 pub(crate) use storage::SpillArea;
 #[cfg(test)]
 pub(crate) use test_support::SpillOpenPauseHandle;

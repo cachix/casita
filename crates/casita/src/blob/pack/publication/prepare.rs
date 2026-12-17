@@ -22,11 +22,14 @@ impl PackedChunks {
             None => PreparedCatalog::unchanged(),
             Some((state, catalog)) => {
                 let packed = self.clone();
-                PreparedCatalog::new(Some(catalog), move |outcome| {
+                let parent = state.parent;
+                let mut prepared = PreparedCatalog::new(Some(catalog), move |outcome| {
                     packed
-                        .resolve_prepared_catalog(state, outcome == CatalogOutcome::Committed)
+                        .resolve_prepared_catalog(state, outcome)
                         .map_err(Into::into)
-                })
+                });
+                prepared.parent = parent;
+                prepared
             }
         };
         Ok(prepared.with_protection(pins))
@@ -44,19 +47,28 @@ impl PackedChunks {
     }
 
     #[cfg(test)]
-    pub(crate) fn finish_state_catalog(self: &Arc<Self>, committed: bool) -> io::Result<()> {
+    pub(crate) fn finish_state_catalog(
+        self: &Arc<Self>,
+        outcome: CatalogOutcome,
+    ) -> io::Result<()> {
         let Some(prepared) = self.prepared_index_catalog.lock().unwrap().take() else {
             return Ok(());
         };
-        self.resolve_prepared_catalog(prepared, committed)
+        self.resolve_prepared_catalog(prepared, outcome)
     }
 
     fn resolve_prepared_catalog(
         self: &Arc<Self>,
         prepared: PreparedIndexCatalog,
-        committed: bool,
+        outcome: CatalogOutcome,
     ) -> io::Result<()> {
-        let result = self.finish_prepared_catalog(prepared, committed);
+        let mut transition = self.catalog_transition.lock().unwrap();
+        let install_state = transition
+            .take()
+            .map_or(PreparedCatalogInstallState::Eligible, |replay| {
+                replay.install_state
+            });
+        let result = self.finish_prepared_catalog(prepared, outcome, install_state);
         self.catalog_prepared.store(false, Ordering::Release);
         result
     }
@@ -126,6 +138,14 @@ impl PackedChunks {
             }
         };
         #[cfg(test)]
+        {
+            let hook = self.catalog_prepare_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                let _ = hook.reached.send(());
+                let _ = hook.resume.await;
+            }
+        }
+        #[cfg(test)]
         let build_started = Instant::now();
         let built = match &mut rebase {
             PreparedRebase::Install(install) => {
@@ -186,6 +206,10 @@ impl PackedChunks {
         };
         witness.version = None;
         let prepared = PreparedIndexCatalog {
+            parent: previous
+                .external
+                .map(|r| Digest::from(blake3::hash(&r.encode())))
+                .or(previous.pointer_digest),
             sidecars,
             changes: preparation.into_changes(),
             witness,
@@ -196,10 +220,11 @@ impl PackedChunks {
     }
 
     /// Return None when the lazy view must first load its immutable runs.
-    /// Keep the index, pending changes and background job locked in that
+    /// Lock the transition, index, pending changes and background job in that
     /// order. Only detach changes once capture can no longer fail.
     fn capture_catalog(&self) -> io::Result<Option<CapturedCatalog<'_>>> {
         let previous = self.index_catalog.lock().unwrap().clone();
+        let mut transition = self.catalog_transition.lock().unwrap();
         let index = self.index.read().unwrap();
         let mut pending = self.pending_catalog.lock().unwrap();
         let lazy = self.lazy_catalog.read().unwrap().clone();
@@ -260,8 +285,17 @@ impl PackedChunks {
         } else {
             PreparedRebase::None
         };
-        let preparation =
-            CatalogPreparation::new(self, std::mem::take(&mut *pending), rebase.armed_id());
+        *transition = Some(PreparedCatalogReplay {
+            generation: previous.generation.saturating_add(1),
+            delta: delta.clone(),
+            install_state: PreparedCatalogInstallState::Eligible,
+        });
+        let preparation = CatalogPreparation::new(
+            self,
+            std::mem::take(&mut *pending),
+            rebase.armed_id(),
+            ReplayCleanup::ClearOnRollback,
+        );
         Ok(Some(CapturedCatalog {
             previous,
             candidate,
@@ -275,14 +309,40 @@ impl PackedChunks {
     fn finish_prepared_catalog(
         self: &Arc<Self>,
         prepared: PreparedIndexCatalog,
-        committed: bool,
+        outcome: CatalogOutcome,
+        install_state: PreparedCatalogInstallState,
     ) -> io::Result<()> {
-        let publication =
-            CatalogPreparation::new(self, prepared.changes, prepared.rebase.armed_id());
-        if !committed {
+        let publication = CatalogPreparation::new(
+            self,
+            prepared.changes,
+            prepared.rebase.armed_id(),
+            ReplayCleanup::LeaveUntouched,
+        );
+        if outcome == CatalogOutcome::Aborted {
             // The same guard restores changes on cancellation and explicit abort.
             return Ok(());
         }
+        if !matches!(install_state, PreparedCatalogInstallState::Eligible) {
+            // Metadata acknowledged this batch. Never put its changes back
+            // into pending, even when a reader observed the commit first.
+            self.finish_sidecars(prepared.sidecars);
+            publication.publish();
+            if let PreparedCatalogInstallState::Successor(synchronized) = install_state {
+                let (mut index, mut lazy) = *synchronized;
+                let mut current = self.index.write().unwrap();
+                let pending = self.pending_catalog.lock().unwrap();
+                if !pending.is_empty() {
+                    let delta = encode_index_mutations(&current, &pending)?;
+                    let decoded = decode_index_delta(&delta)?;
+                    lazy.apply(&decoded);
+                    apply_decoded_index_delta(&mut index, decoded);
+                }
+                *current = index;
+                *self.lazy_catalog.write().unwrap() = lazy;
+            }
+            return Ok(());
+        }
+
         let mut witness = prepared.witness;
         let mut rebase = prepared.rebase;
         if let PreparedRebase::Install(install) = &mut rebase {

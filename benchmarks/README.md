@@ -1,5 +1,120 @@
 # Benchmark suite
 
+## Retention sets
+
+Run `cargo bench --no-default-features --features native,experimental --bench retention_set`
+or append `-- --test` for correctness only. The cases also run in
+`benchmark all --suites core-primitives`.
+
+The memory and local cases replace one member of a flat selection of existing
+raw blobs. `manual` uses a sorted slice, `LinkedObject::encode`, `stage_object`
+and `publish_rooted`. `replace` uses `stage_linked` on an ordered set
+and the same `publish_rooted` call.
+`unchanged` republishes the current set with the same helper. At 32, 256,
+1024 and 4096 members, `grouped` prepublishes the stable members as one
+linked object. Each replacement then links to that group and the changing
+blob. This assumes one known changing slot. Each run starts
+with a warm repository. The timer includes session acquisition through root
+publication and excludes preparing the input, draining lease releases,
+correctness checks and collection.
+
+An independent root keeps all candidate blobs available. Rotate through 33
+choices and collect every 32 replacements so the next manifest has no cached
+closure. Each iteration checks that condition, the resulting root, canonical
+key, exact links and payload length. The 256-key traversal batch and the
+64 and 128 KiB payload boundaries are covered on both sides. A v1 manifest
+of these blob keys takes 33 + 70 × members bytes before compression.
+
+## Packed reader demand progress
+
+`benchmark run pack-demand-progress` fills a delivery channel while its
+prefetched window handle is left unpolled. Independently running windows must
+release their I/O slots so a demanded chunk can complete. Cases with 2, 3, 4,
+and 8 speculative requests cover both sides of the four-request limit; range
+GETs are delayed by 100 ms. Every case verifies the demanded bytes and digest,
+releases the blocked channel, joins the window, and checks that every request
+and compressed-buffer permit is returned. Cancellation is also covered by the
+packed-fetch seek and park tests. The suite is included in `benchmark all`.
+Its timings measure demand progress, not storage throughput.
+
+```sh
+benchmark run pack-demand-progress --repetitions 3 --output /tmp/demand-progress.json
+benchmark all --suites pack-demand-progress --output /tmp/demand-progress-all
+```
+
+Use `--probe-binary` and `--no-build` with an existing Casita library test binary.
+
+For storage throughput, build `crates/casita/examples/packed_archive_read.rs`
+with identical release flags for each revision:
+
+```sh
+cargo build --release -p casita --no-default-features \
+  --features native,experimental --example packed_archive_read
+```
+
+Copy each resulting binary before changing revisions. Compare an existing repository
+blob with alternating process order, one excluded warmup per revision, and
+verified EOF plus expected size on every read:
+
+```sh
+benchmark run pack-demand-progress \
+  --archive-binary serial=/path/to/serial-probe \
+  --archive-binary demand-slot=/path/to/fixed-probe \
+  --repository /path/to/repository --object-key casita.blob.v1:KEY \
+  --expected-bytes 799102676 --repetitions 6 --output /tmp/archive-comparison.json
+```
+
+The archive mode reuses the registered suite and retains failed reads/timeouts.
+Its page cache is uncontrolled, so report warm process reads separately from
+cold storage or latency-shaped network measurements. It does not measure FUSE.
+
+## Packed reader latency
+
+`benchmark run pack-demand-latency` reads deterministic incompressible blobs
+through the production packed reader over an in-memory object store. A calibrated
+per-GET delay models request latency. It does not model TCP, shared bandwidth,
+disk, or FUSE. Cold means a fresh Casita compressed-chunk cache. Every read must
+match the expected bytes and an independent BLAKE3 digest. A fitting warm cache
+must issue zero pack GETs. Failures and timeouts remain in the raw report.
+
+The standard sizes 15/17 and 63/65 MiB straddle the 16 MiB fetch-window and
+64 MiB shared-buffer boundaries. Cache capacities zero and 192 MiB cover
+origin reads and fully fitting cached reads. Three binaries rotate through all
+six process orders; two binaries alternate. Fixture setup is outside the read
+timer and uses the unthrottled backend. Build each revision with identical flags:
+
+```sh
+cargo build --release -p casita --no-default-features \
+  --features native,experimental --example packed_read_latency
+benchmark run pack-demand-latency --profile standard --repetitions 3 \
+  --probe-binary /path/to/fixed --baseline-probe-binary /path/to/serial \
+  --original-probe-binary /path/to/original --no-build \
+  --delay-ms 0,20,80 --cache-mib 0,192 --output /tmp/packed-latency.json
+benchmark all --suites pack-demand-latency --output /tmp/packed-latency-all
+```
+
+The suite is registered for `benchmark all`; its bounded smoke matrix includes
+1, 17, and 65 MiB at zero and 20 ms. Successful-read medians must be accompanied
+by failure counts. They cannot characterize a variant that stalls.
+
+The retained [2026-10-02 report](reports/2026-10-02-demand-request-slot/get-delay.json)
+contains 432 verified reads across original, serial, and demand-slot readers,
+with three repetitions per case on one Linux host. At 20 ms per GET, reserving
+one demand slot increased cold origin-read time by 11–19% against the original;
+at 80 ms, by 16–26%. Zero-delay cases showed no slowdown, and every fitting
+warm cache issued zero pack GETs. This small deterministic fixture did not
+reproduce the real repository's deadlock. These numbers describe this request
+latency model and do not predict shared-bandwidth or real-S3 throughput.
+
+The [2026-10-04 refactor report](reports/2026-10-04-prefetch-progress/get-delay.json)
+compares independently running prefetch windows with the reserved-slot fix and
+the original four-slot reader. All 432 reads passed verification. At 80 ms per
+GET, cold read times were 13–22% lower than the reserved-slot fix and within
+about 6% of the original. Zero-delay and 20 ms cases varied between cells; no
+claim of zero scheduling overhead follows from these three-run medians. Builds
+were running on this host during the comparison. Warm fitting-cache reads all
+issued zero pack GETs. Use `--variant-binary LABEL=PATH` for named controls.
+
 ## WAL3 commit preparation
 
 `benchmark run wal3-commit-preparation --iterations 100 --output /tmp/wal3-commit-preparation.json`
@@ -479,6 +594,14 @@ Additional coverage is available through:
   unspecified; this does not claim deterministic coverage of every crash point.
 - `generations --generations N`: tiny updates and unchanged imports against
   retained histories, with root, fsck and restore gates for every generation.
+- `catalog-synchronization`: changing and unchanged state-catalog selection for
+  materialized and sharded bases, at 16 and `--entries` base manifests, with
+  0/1/64 pending changes. Legacy and queryable deferred runs add one manifest
+  and report listing/materialization time after each changed-root selection.
+  Exact membership and publication/reopen checks gate each case. The in-memory
+  component probe reports latency and catalog requests/bytes;
+  see [the synchronization invariants and regression coverage](catalog-state-synchronization.md)
+  and [before/after measurements](reports/2026-10-05-catalog-synchronization/README.md).
 - `catalog-maintenance`, `catalog-durability`, `logical-state`: the previously
   unregistered native maintenance and logical-state probes.
 
@@ -602,6 +725,63 @@ collections are separate observations, with raw iterations and process RSS
 retained. This isolates metadata collection, not graph traversal or payload
 reclamation. The first collection follows seeding and does not imply a cold OS
 cache. The paging investigation's paired results remain in the report above.
+
+### Collection graph marking
+
+The [named-root comparison](reports/2026-12-16-collection-mark/README.md)
+measures shared records and the effect of small spill buffers on lookup batches.
+The [snapshot comparison](reports/2026-12-15-snapshot-marking.md)
+covers closure-only pins, mixed dependencies and spill offsets.
+
+```console
+$ benchmark run collection-mark --profile smoke --repetitions 1 --output benchmarks/results/collection-mark.json
+```
+
+Both profiles also run 256 distinct parents with 8, 255 and 257 memory keys
+alongside the usual 256-key case. Compare `batch_calls` with `record_reads`
+to see how spill boundaries split requests for the same number of keys.
+Explicit `--parents` or `--memory-limits` values override the extra cases.
+
+Named-root and pin marking run over reopened Turso metadata in which each
+parent has one edge: to a shared leaf, to its own leaf, or, for a single-root
+chain, to the next directory. Smoke uses 127, 128, 255, 256, 257, 511, 512 and
+513 parents. Standard adds 8,192 and checks the distinct `snapshot-forward`
+case at 8,064, 8,191 and 8,193 parents with a 256-key spill buffer to vary
+where a flush falls within a batch. Both use 256- and 250,000-key (default) spill
+limits, so the small cases straddle the spill limit and the 256-key traversal
+frontier, and 511 to 513 parents bracket two full frontiers. Use `--shape`,
+`--parents`, `--memory-limits`, `--iterations` and `--repetitions` to select
+dimensions. Repeat `--mode` to select traversal modes.
+
+- `named` marks named roots; `pins` protects every parent through closure pins.
+- `snapshot-full` pins the final generation without closure pins.
+  `snapshot-partial` and `snapshot-sparse` combine closure pins with a snapshot
+  pin covering half the parents or only the first one.
+- `snapshot-forward` publishes unrooted parents before their leaves and pins
+  only the parents' generation. With distinct leaves every dependency is new.
+- `snapshot-mixed` runs only with distinct leaves. The first
+  `min(parents - 1, 512)` parents have newer leaves. All following parents
+  point to scanned leaves. At 513 parents the first covered leaf follows two
+  complete frontiers of misses.
+
+By default the suite compares the original unfiltered traversal (`legacy`)
+with `current`. Choose `--baseline adaptive` to compare against an experimental
+two-batch fallback, `--baseline prefix` for filtering all direct scan
+dependencies only, or `--baseline recheck` for filtering every frontier and
+repeating membership checks on insertion. Use `--strategy` to run just one
+strategy. For `named` and `pins`, `legacy` compares the previous traversal
+with the current one. Other baselines run the current traversal under both
+labels as a timing control. Each process runs one strategy and mode.
+Pairs run adjacently, in reversed order on even repetitions.
+
+Every process checks exact membership, cardinality, spill status, scanned
+record count and reopened revision. Named roots and closure pins check exact
+lookup counts under both labels. Snapshot cases also check exact lookup
+counts for `current` and `recheck`, and mixed cases check all strategies.
+Timing excludes fixture construction, audits and returned mark-set cleanup.
+The output retains record reads, scanned records, spill files and bytes, and
+process RSS. The suite is
+registered in `benchmark all`, revision comparisons and the dashboard.
 
 ### Ordered metadata inventory
 
@@ -2266,6 +2446,20 @@ remaining bytes are new content; on hash-only rebuild pairs it stores 2 to
 that does not exist in Casita; exact rows model the current backend without
 pack, catalog, or transfer costs.
 
+## Tar path and hardlink scaling
+
+The `tar_scaling` Criterion target runs in `core-primitives` and `benchmark all`.
+It imports 256, 1,024 and 4,096 entries into fresh memory repositories.
+Flat archives repeat a tiny executable file under distinct names. Forward
+chains use the same names, each linking to the next until the final file.
+Both must produce the same independently constructed directory. Each iteration
+checks the published root, counts and payload bytes outside the timed import.
+
+```sh
+devenv shell cargo bench --features experimental --bench tar_scaling
+devenv shell cargo test --features experimental --bench tar_scaling
+```
+
 ## Pipelined tar imports
 
 The permanent `tar_import` Criterion target compares `max_in_flight_files=1`
@@ -2373,6 +2567,23 @@ comparisons. Standard counts cross the 16-object admission window. Byte budgets
 65,535/65,536/65,537 cross the 64 KiB fixture-object size, alongside the default
 64 MiB budget. Concurrency 1 is the serial control. A byte budget governs decoded
 staging bodies, not Gix caches, decoding workspace, payload-store memory or RSS.
+
+The `git-closure-source-window-*` and `git-view-source-window-*` cases straddle
+the current 32 MiB and previous 128 MiB thresholds for reopening a Git source.
+Closures use 1 MiB blobs and views use 64 KiB blobs. The `oversized-32` and
+`oversized-128` cases each import two blobs of 33 MiB or 129 MiB respectively.
+`benchmark all --profile smoke` selects the outer counts and concurrency 16.
+Direct runs keep the manifest counts and concurrency unless overridden.
+
+`git-ingest-concurrency --file-bytes N` sets a uniform blob size. Git independently
+inventories reachable and newly added bytes per revision. Dashboards and
+`benchmark revisions` group samples by operation, file count, blob size, layout,
+concurrency and byte budget.
+
+Git views select refs and pinned revisions from object headers, so the importer
+can skip the decoded-object cache. The
+[Git import results](reports/2026-12-16-git-source-window.md) include incremental
+imports below both thresholds to isolate the effect of this change.
 
 ```sh
 benchmark run git-ingest-concurrency --profile standard --repetitions 3 \
@@ -2860,8 +3071,12 @@ checks exact reuse counters, archive identity, root preservation, full checkout
 contents and executable bits, and fsck. Corrupted incoming bytes must fail even
 when the destination already has their payload.
 
-All four runners participate in `benchmark all`:
+The following runners participate in `benchmark all`.
 
+- `file-publication` times a small archive with and without `--force`, then
+  workspace creation and reuse against a warmed, isolated global repository.
+  It checks verified archive bytes, temporary cleanup and the workspace UUID.
+  With `--baseline-bin` it alternates binary order each round.
 - `casitar-scaling`: payload sizes around 64 KiB and object-count scaling.
 - `casitar-import-profile`: opt-in import phase timings.
 - `casitar-pin-profile`: pin-journal counts with a bounded append budget.
@@ -2872,6 +3087,9 @@ including the directory, on opposite sides of the 256-record publication batch.
 The standard import matrix also includes 4,096 files.
 
 ```sh
+benchmark run file-publication --repetitions 20 \
+  --casita-bin target/release/casita --baseline-bin /path/to/main/casita \
+  --output publication.json
 benchmark run casitar-pin-profile --profile smoke --repetitions 1 \
   --casita-bin /absolute/candidate --baseline-bin /absolute/baseline \
   --output /absolute/boundary.json
@@ -2996,19 +3214,19 @@ not exclusive access: competing workloads can still add noise. Paired summaries
 include each workload's median and range of paired wall-time reductions; fewer
 than five pairs are explicitly marked as insufficient samples.
 
-The default source-byte windows include 1023/1024/1025 and 2047/2048/2049
+The default byte budgets include 1023/1024/1025 and 2047/2048/2049
 bytes: the former straddle single-body admission and the latter straddle
 two-body read-ahead for 1 KiB blobs. Paired reports preserve every sample,
 including noisy or negative results.
 
 Dashboards and `benchmark revisions` report one observation per operation,
 variant and complete workload: backend, layout, file count and size, content,
-concurrency and source window. Only repetitions of one configuration share an
+concurrency and byte budget. Only repetitions of one configuration share an
 observation.
 
 `git-closure-import-small-files` registers the workload where storing a
 witness per blob was a large share of import cost: 16384 64-byte files from
-a packed source into a local repository, with a 64 MiB source window and 16
+a packed source into a local repository, with a 64 MiB byte budget and 16
 objects staged concurrently. It uses the same probe and correctness gates,
 and is included in `benchmark all`. Deriving Git blob completeness was
 measured on it against the last `stored-blobs` revision:
@@ -3187,3 +3405,16 @@ upload concurrency, memory admission, and the inline-hashing boundary. It runs
 in `benchmark all`. See the
 [cases, correctness gates, and measurement notes](chunk-hash-batch.md)
 for reproducible commands and retained paired reports.
+
+### Full physical fsck latency
+
+`python -m benchmarks.cli run physical-fsck --profile standard --output benchmarks/results/physical-fsck.json`
+measures complete physical byte, digest, and size verification over synthetic
+packed payloads with zero or one millisecond of modeled storage wait per read.
+Standard cases cover 6/7/8/9/166/840 files, including both sides of the bounded
+read window; these file counts are not Relay revision counts. Each sample also
+requires exact payload counts, a clean full logical audit, and rejection of
+subsequent physical pack corruption. Those audits are outside timing. The suite
+is included in `benchmark all` and accepts an immutable `--probe-binary` with
+`--no-build`. This controlled wait model is not a paced Relay, cold-cache,
+provider-capacity, or device/network qualification.

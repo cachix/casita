@@ -196,7 +196,16 @@ SUITE_BUILD_SPECS["git-ingest-concurrency"] = SuiteBuildSpec(
     ("build", "--release", "--features", "cli,git", "--bin", "casita"),
     "--casita-bin", "casita", relative_artifact="release/casita",
 )
+SUITE_BUILD_SPECS["git-closure-source-window-32"] = SUITE_BUILD_SPECS["git-closure-import"]
+SUITE_BUILD_SPECS["git-closure-source-window-128"] = SUITE_BUILD_SPECS["git-closure-import"]
+SUITE_BUILD_SPECS["git-closure-source-window-oversized-32"] = SUITE_BUILD_SPECS["git-closure-import"]
+SUITE_BUILD_SPECS["git-closure-source-window-oversized-128"] = SUITE_BUILD_SPECS["git-closure-import"]
+SUITE_BUILD_SPECS["git-view-source-window-32"] = SUITE_BUILD_SPECS["git-ingest-concurrency"]
+SUITE_BUILD_SPECS["git-view-source-window-128"] = SUITE_BUILD_SPECS["git-ingest-concurrency"]
+SUITE_BUILD_SPECS["git-view-source-window-oversized-32"] = SUITE_BUILD_SPECS["git-ingest-concurrency"]
+SUITE_BUILD_SPECS["git-view-source-window-oversized-128"] = SUITE_BUILD_SPECS["git-ingest-concurrency"]
 SUITE_BUILD_SPECS["metadata-scan"] = SUITE_BUILD_SPECS["metadata-collection"]
+SUITE_BUILD_SPECS["collection-mark"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["memory-snapshots"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["memory-publication"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["memory-index-lifecycle"] = SUITE_BUILD_SPECS["metadata-collection"]
@@ -219,8 +228,18 @@ SUITE_BUILD_SPECS["filesystem-outputs"] = SUITE_BUILD_SPECS["metadata-collection
 SUITE_BUILD_SPECS["filesystem-reuse"] = dataclasses.replace(SUITE_BUILD_SPECS["repository"], records_revision=False)
 SUITE_BUILD_SPECS["output-import"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["catalog-wal"] = SUITE_BUILD_SPECS["metadata-collection"]
+SUITE_BUILD_SPECS["physical-fsck"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["scoped-catalog"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["pack-fragmentation"] = SUITE_BUILD_SPECS["metadata-collection"]
+SUITE_BUILD_SPECS["pack-demand-latency"] = SuiteBuildSpec(
+    ("build", "--release", "-p", "casita", "--no-default-features", "--features", "native,experimental", "--example", "packed_read_latency"),
+    "--probe-binary", "packed_read_latency", relative_artifact="release/examples/packed_read_latency",
+    supports_report=False,
+)
+
+SUITE_BUILD_SPECS["pack-demand-progress"] = dataclasses.replace(
+    SUITE_BUILD_SPECS["metadata-collection"], supports_report=False,
+)
 SUITE_BUILD_SPECS["ingest-concurrency"] = SUITE_BUILD_SPECS["pack-gc"]
 SUITE_BUILD_SPECS["ingest-scheduling"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["fsck"] = SuiteBuildSpec(

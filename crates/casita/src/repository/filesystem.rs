@@ -1,6 +1,7 @@
 //! Filesystem ingestion within an existing mutation lifetime.
 
 use super::*;
+use crate::filesystem::root::Exclusion;
 use std::collections::HashSet;
 
 const DIRECTORY_STAGE_CONCURRENCY: usize = 16;
@@ -33,7 +34,7 @@ where
         path: impl AsRef<Path>,
         name: Option<RootName>,
         recognize: bool,
-        excluded: Option<&Path>,
+        excluded: Option<Exclusion>,
         file_concurrency: std::num::NonZeroUsize,
     ) -> Result<ObjectKey, RepositoryError> {
         self.import_path_inner_with_retention(
@@ -52,17 +53,13 @@ where
         path: impl AsRef<Path>,
         name: Option<RootName>,
         recognize: bool,
-        excluded: Option<&Path>,
+        excluded: Option<Exclusion>,
         file_concurrency: std::num::NonZeroUsize,
         retention: Option<crate::RootRetention>,
     ) -> Result<ObjectKey, RepositoryError> {
         let (mut keys, _) = self
             .import_paths_inner_with_retention(
-                vec![(
-                    path.as_ref().to_path_buf(),
-                    name,
-                    excluded.map(Path::to_path_buf),
-                )],
+                vec![(path.as_ref().to_path_buf(), name, excluded)],
                 recognize,
                 file_concurrency,
                 false,
@@ -74,7 +71,7 @@ where
 
     pub(crate) async fn import_paths_inner(
         &self,
-        paths: Vec<(PathBuf, Option<RootName>, Option<PathBuf>)>,
+        paths: Vec<(PathBuf, Option<RootName>, Option<Exclusion>)>,
         recognize: bool,
         file_concurrency: std::num::NonZeroUsize,
         forest: bool,
@@ -85,7 +82,7 @@ where
 
     pub(crate) async fn import_paths_inner_with_retention(
         &self,
-        paths: Vec<(PathBuf, Option<RootName>, Option<PathBuf>)>,
+        paths: Vec<(PathBuf, Option<RootName>, Option<Exclusion>)>,
         recognize: bool,
         file_concurrency: std::num::NonZeroUsize,
         forest: bool,

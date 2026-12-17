@@ -364,7 +364,7 @@ impl PackedChunks {
         Ok(())
     }
 
-    async fn catalog_references_retirement(
+    pub(in crate::blob::pack) async fn catalog_references_retirement(
         &self,
         path: &Path,
         tombstones: &mut Option<HashSet<Digest>>,
@@ -386,16 +386,19 @@ impl PackedChunks {
                 || self.location(&ChunkId::new(digest)).await?.is_some()),
             TOMBSTONES_KIND => {
                 if tombstones.is_none() {
-                    let mut records: HashSet<_> = self
-                        .index
-                        .read()
-                        .unwrap()
-                        .tombstone_records
-                        .values()
-                        .flatten()
-                        .copied()
-                        .collect();
-                    let lazy = self.lazy_catalog.read().unwrap().clone();
+                    let (mut records, lazy) = self
+                        .materialized_catalog(|index, lazy| {
+                            let records: HashSet<_> = index
+                                .tombstone_records
+                                .values()
+                                .flatten()
+                                .copied()
+                                .collect();
+                            (records, lazy.clone())
+                        })
+                        .await?;
+                    #[cfg(test)]
+                    self.pause_catalog_read().await;
                     if let Some(base) = lazy.base {
                         for reference in &base.map.packs {
                             let bytes = self.load_catalog_shard(*reference).await?;
@@ -463,10 +466,16 @@ impl PackedChunks {
         &self,
         digest: BlobId,
     ) -> io::Result<bool> {
-        if self.index.read().unwrap().manifests.contains(&digest) {
+        let lazy = self
+            .materialized_catalog(|index, lazy| {
+                (!index.manifests.contains(&digest)).then(|| lazy.clone())
+            })
+            .await?;
+        let Some(lazy) = lazy else {
             return Ok(true);
-        }
-        let lazy = self.lazy_catalog.read().unwrap().clone();
+        };
+        #[cfg(test)]
+        self.pause_catalog_read().await;
         if lazy.removed_manifests.contains(&digest) {
             return Ok(false);
         }
@@ -535,11 +544,20 @@ impl PackedChunks {
         Ok(())
     }
 
-    async fn catalog_contains_pack(&self, pack: PackId) -> io::Result<bool> {
-        if self.index.read().unwrap().packs.contains_key(&pack) {
+    pub(in crate::blob::pack) async fn catalog_contains_pack(
+        &self,
+        pack: PackId,
+    ) -> io::Result<bool> {
+        let lazy = self
+            .materialized_catalog(|index, lazy| {
+                (!index.packs.contains_key(&pack)).then(|| lazy.clone())
+            })
+            .await?;
+        let Some(lazy) = lazy else {
             return Ok(true);
-        }
-        let lazy = self.lazy_catalog.read().unwrap().clone();
+        };
+        #[cfg(test)]
+        self.pause_catalog_read().await;
         if lazy.changed_packs.contains(&pack) {
             return Ok(false);
         }

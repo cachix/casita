@@ -449,3 +449,93 @@ async fn a_set_that_outgrows_its_spill_budget_fails() {
     let error = result.expect_err("a one byte budget cannot hold a spilled set");
     assert!(error.to_string().contains("limit is 1"), "{error}");
 }
+
+#[tokio::test]
+async fn repeated_misses_remain_unique_across_a_mid_batch_flush() {
+    for limit in [1, 2, 3, 5, 8, 16] {
+        for membership in [MembershipCheck::OnInsert, MembershipCheck::BeforeLookup] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut set = SpillSet::new(area(&temp, limit), "misses");
+            let mut expected = BTreeSet::new();
+            for batch in [[0, 1, 2, 3, 4, 5], [1, 6, 6, 7, 8, 6], [8, 9, 7, 6, 9, 9]] {
+                let keys = batch.map(key).to_vec();
+                let mut pending = set
+                    .pending_insertions(keys.clone(), membership)
+                    .await
+                    .unwrap();
+                let mut accepted = Vec::new();
+                let lookups = pending.keys().to_vec();
+                for k in lookups {
+                    let value = (k != key(7)).then_some(k);
+                    if let Some(item) = pending.insert_next(value).await.unwrap() {
+                        accepted.push(item);
+                    }
+                }
+                let mut first = Vec::new();
+                for k in keys {
+                    if k != key(7) && expected.insert(k.clone()) {
+                        first.push((k, expected.len()));
+                    }
+                }
+                assert_eq!(accepted, first);
+                assert_eq!(set.len(), expected.len());
+            }
+            let actual: Vec<_> = set.into_stream().try_collect().await.unwrap();
+            assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelled_pending_insertions_retry_the_flush_without_marking_unread_keys() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut set = SpillSet::new(area(&temp, 2), "pending");
+    set.insert_batch(&[key(1), key(2), key(3)]).await.unwrap();
+    {
+        let mut batch = set
+            .pending_insertions(vec![key(4), key(5)], MembershipCheck::BeforeLookup)
+            .await
+            .unwrap();
+        let _guard = batch.set.storage.as_ref().unwrap().lock_connection().await;
+        let mut insert = Box::pin(batch.insert_next(Some(())));
+        assert!(futures::poll!(&mut insert).is_pending());
+    }
+    assert_eq!(set.memory.len(), 2);
+    let mut retry = set
+        .pending_insertions(vec![key(4), key(5)], MembershipCheck::BeforeLookup)
+        .await
+        .unwrap();
+    assert_eq!(retry.keys(), &[key(5)]);
+    assert_eq!(retry.insert_next(Some(())).await.unwrap(), Some(((), 5)));
+    assert_eq!(set.memory.len(), 1);
+    let actual: Vec<_> = set.into_stream().try_collect().await.unwrap();
+    assert_eq!(actual, (1..=5).map(key).collect::<Vec<_>>());
+    assert!(files(&temp).is_empty());
+}
+
+#[tokio::test]
+async fn pending_lookups_spill_only_for_a_new_present_record_beyond_capacity() {
+    for membership in [MembershipCheck::BeforeLookup, MembershipCheck::OnInsert] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut set = SpillSet::new(area(&temp, 2), "pending");
+        set.insert_batch(&[key(1), key(2)]).await.unwrap();
+        {
+            let mut batch = set
+                .pending_insertions(vec![key(2), key(3)], membership)
+                .await
+                .unwrap();
+            if membership == MembershipCheck::OnInsert {
+                assert_eq!(batch.insert_next(Some(())).await.unwrap(), None);
+            }
+            assert_eq!(batch.keys(), &[key(3)]);
+            assert_eq!(batch.insert_next(None::<()>).await.unwrap(), None);
+        }
+        assert!(!set.spilled());
+        let mut batch = set
+            .pending_insertions(vec![key(3)], membership)
+            .await
+            .unwrap();
+        assert_eq!(batch.insert_next(Some(())).await.unwrap(), Some(((), 3)));
+        assert!(set.spilled());
+    }
+}

@@ -21,11 +21,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
       - name: Independently resolved TLS dependency regressions
         run: python3 .github/scripts/check_tls_dependencies.py
-      - uses: EmbarkStudios/cargo-deny-action@v2.1.1
-        with:
-          rust-version: "1.96.0"
-          command: check
-          arguments: --all-features
+      # Use the upstream binary directly so pulling a Docker Hub image cannot
+      # prevent the dependency checks from starting.
+      - name: Check advisories, licenses, and sources
+        env:
+          DENY_VERSION: "0.20.2"
+          DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          archive="cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/$archive"
+          echo "$DENY_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" --strip-components=1 "${archive%.tar.gz}/cargo-deny"
+          "$RUNNER_TEMP/cargo-deny" --all-features check
 
   # The pull request's actual base commit is the intended compatibility
   # baseline. This also works before Casita has a published crates.io release.

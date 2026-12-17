@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Context;
 
 use super::*;
 use crate::blob::{BlobBatchGuard, BlobReader, BlobWriter};
@@ -132,7 +133,7 @@ async fn stalled_reads_overlap_are_bounded_and_cancel_with_the_pack() {
         .unwrap();
     let selected = (0..service.inner.records.len() as u32).collect();
     repository.payloads().stalled.store(true, Ordering::SeqCst);
-    let mut output = VecAsyncWriter::default();
+    let mut output = Vec::new();
     let mut fetch = Box::pin(service.write_prepared_pack(selected, &mut output, false, false));
     assert!(futures::poll!(&mut fetch).is_pending());
     // A serial reader would admit only one; an unbounded reader would admit 24.
@@ -141,7 +142,7 @@ async fn stalled_reads_overlap_are_bounded_and_cancel_with_the_pack() {
     assert_eq!(repository.payloads().active.load(Ordering::SeqCst), 8);
     drop(fetch);
     assert_eq!(repository.payloads().active.load(Ordering::SeqCst), 0);
-    assert_eq!(output.into_inner().len(), 12); // only the pack header escaped
+    assert_eq!(output.len(), 12); // only the pack header escaped
 }
 
 #[tokio::test]
@@ -159,7 +160,7 @@ async fn read_ahead_stops_before_a_streaming_object() {
     // object's stream, which would prevent either path from making progress.
     let selected = (large - 1..service.inner.records.len() as u32).collect();
     repository.payloads().stalled.store(true, Ordering::SeqCst);
-    let mut output = VecAsyncWriter::default();
+    let mut output = Vec::new();
     let mut fetch = Box::pin(service.write_prepared_pack(selected, &mut output, false, false));
     assert!(futures::poll!(&mut fetch).is_pending());
     assert_eq!(repository.payloads().active.load(Ordering::SeqCst), 1);
@@ -301,7 +302,7 @@ async fn pipeline_cancellation_drops_reads_and_stops_at_streaming_boundaries() {
     assert!(large > 0 && large + 1 < service.inner.records.len() as u32);
     let selected = (large - 1..service.inner.records.len() as u32).collect();
     repository.payloads().stalled.store(true, Ordering::SeqCst);
-    let mut output = VecAsyncWriter::default();
+    let mut output = Vec::new();
     let mut fetch = Box::pin(service.write_prepared_pack_with_read_batch(
         selected,
         &mut output,

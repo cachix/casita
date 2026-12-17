@@ -13,6 +13,11 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Added
 
+- The experimental Rust API adds `MutationSession::stage_linked` to stage a
+  `casita.linked.v1` object from a set of required links and an opaque body.
+  Applications can publish it under a local root to retain several objects
+  together.
+
 - `GitClosureImport` imports selected native Git closures without named views or
   per-revision inventories. It reuses verified subtrees and returns a retained
   reader protecting the result until application roots are published. A
@@ -121,6 +126,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Changed
 
+- Tar import accepts a `./` root directory and normalizes `.` components in
+  member paths and hard link targets before detecting duplicates and conflicts.
+
 - Tar and OCI filesystem imports use `tar-codec` instead of `astral-tokio-tar`.
   The decoder requires UTF-8 paths and link targets and rejects legacy v7,
   mixed POSIX/GNU framing, sparse files, and unknown PAX vendor extensions.
@@ -129,6 +137,17 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   The experimental `TarImportError::UnsupportedEntry` now carries
   `tar_codec::SpecialKind`.
 
+- Native Git imports release pack mappings and caches sooner by lowering the
+  source reopening threshold from 128 MiB to 32 MiB of decoded objects.
+  Closure imports drop the old source before opening the next one.
+- Git view imports use object headers to select refs and pinned revisions.
+  Deferring full reads until traversal removes the need for the 64 MiB Gix
+  cache of decoded objects.
+- Collection reads each object record once while marking named roots, even
+  when many roots or parents share the object.
+- After a snapshot pin's generation scan, pin marking skips metadata
+  lookups for every scanned object, including those reached through other
+  pins or newer descendants.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
@@ -263,6 +282,27 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   out.
 
 ### Fixed
+
+- Catalog synchronization preserves flushed and prepared payload changes across
+  concurrent publication, retries, and cancellation. Readers capture a coherent
+  catalog view and retry deferred-run loading when synchronization replaces it.
+
+- On Unix, `casita init` now publishes a fully synced `.casita` marker and
+  syncs the workspace directory on creation and reuse. If the directory
+  sync fails, retrying `init` preserves the workspace UUID. Workspace imports
+  skip marker staging files left by concurrent or interrupted initialization.
+- On Unix, `casita archive create` and the Casitar Rust API sync the destination
+  directory after publishing an archive. If the directory sync fails, export
+  reports an error and leaves the complete archive in place.
+
+- Combined and repairing blob stores support object-scoped reads and Bao
+  proofs. Repair uploads use the reader's pin during concurrent collection.
+
+- Blob overwrites now report `InvalidInput` for non-blob objects and
+  replacement ranges outside the blob or beyond the integer limit.
+
+- Memory and SQLite now reject validation marks for missing objects with
+  `MissingObject`, matching WAL3 even when the commit sets no roots.
 
 - NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
   archive decoder occupied a blocking worker while waiting on the consumer,

@@ -198,6 +198,30 @@
       "gate": false
     },
     {
+      "id": "objects",
+      "measure": "objects",
+      "unit": "objects",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
+      "id": "reachable_source_bytes",
+      "measure": "git-reachable-source-bytes",
+      "unit": "bytes",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
+      "id": "new_source_bytes",
+      "measure": "git-new-source-bytes",
+      "unit": "bytes",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
       "id": "wall_seconds",
       "measure": "wall-seconds",
       "unit": "seconds",
@@ -698,6 +722,86 @@
         "smoke",
         "standard"
       ]
+    },
+    {
+      "id": "git-closure-source-window-32",
+      "suite_id": "native-git",
+      "title": "Git closure source reopening: 32 MiB boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.git_closure_import",
+      "default_arguments": ["--counts", "31,32,33", "--file-bytes", "1048576", "--max-buffered-bytes", "67108864", "--concurrency", "16", "--layout", "packed", "--backend", "local", "--content", "random"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact native identities and bytes", "complete closure verification", "below and above decoded source reopening threshold"]
+    },
+    {
+      "id": "git-closure-source-window-128",
+      "suite_id": "native-git",
+      "title": "Git closure source reopening: 128 MiB boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.git_closure_import",
+      "default_arguments": ["--counts", "127,128,129", "--file-bytes", "1048576", "--max-buffered-bytes", "67108864", "--concurrency", "16", "--layout", "packed", "--backend", "local", "--content", "random"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact native identities and bytes", "complete closure verification", "below and above decoded source reopening threshold"]
+    },
+    {
+      "id": "git-closure-source-window-oversized-32",
+      "suite_id": "native-git",
+      "title": "Git closure source reopening: oversized-32 MiB boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.git_closure_import",
+      "default_arguments": ["--counts", "2", "--file-bytes", "34603008", "--max-buffered-bytes", "67108864", "--concurrency", "16", "--layout", "packed", "--backend", "local", "--content", "random"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact native identities and bytes", "complete closure verification", "oversized objects and subsequent source reads"]
+    },
+    {
+      "id": "git-closure-source-window-oversized-128",
+      "suite_id": "native-git",
+      "title": "Git closure source reopening: oversized-128 MiB boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.git_closure_import",
+      "default_arguments": ["--counts", "2", "--file-bytes", "135266304", "--max-buffered-bytes", "67108864", "--concurrency", "16", "--layout", "packed", "--backend", "local", "--content", "random"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact native identities and bytes", "complete closure verification", "oversized objects and subsequent source reads"]
+    },
+    {
+      "id": "git-view-source-window-32",
+      "suite_id": "native-git",
+      "title": "Git view source reopening: 32 MiB boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.git_ingest_concurrency",
+      "default_arguments": ["--counts", "511,512,513", "--file-bytes", "65536", "--max-buffered-bytes", "67108864", "--concurrency", "1,16", "--layouts", "delta"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact native identities and bytes", "reachable source byte inventory, checkout and fsck", "below and above decoded source reopening threshold"]
+    },
+    {
+      "id": "git-view-source-window-128",
+      "suite_id": "native-git",
+      "title": "Git view source reopening: 128 MiB boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.git_ingest_concurrency",
+      "default_arguments": ["--counts", "2046,2047,2048,2049", "--file-bytes", "65536", "--max-buffered-bytes", "67108864", "--concurrency", "1,16", "--layouts", "delta"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact native identities and bytes", "reachable source byte inventory, checkout and fsck", "below and above decoded source reopening threshold"]
+    },
+    {
+      "id": "git-view-source-window-oversized-32",
+      "suite_id": "native-git",
+      "title": "Git view source reopening: oversized-32 MiB boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.git_ingest_concurrency",
+      "default_arguments": ["--counts", "2", "--file-bytes", "34603008", "--max-buffered-bytes", "67108864", "--concurrency", "1,16", "--layouts", "packed"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact native identities and bytes", "reachable source byte inventory, checkout and fsck", "oversized objects and subsequent source reads"]
+    },
+    {
+      "id": "git-view-source-window-oversized-128",
+      "suite_id": "native-git",
+      "title": "Git view source reopening: oversized-128 MiB boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.git_ingest_concurrency",
+      "default_arguments": ["--counts", "2", "--file-bytes", "135266304", "--max-buffered-bytes", "67108864", "--concurrency", "1,16", "--layouts", "packed"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact native identities and bytes", "reachable source byte inventory, checkout and fsck", "oversized objects and subsequent source reads"]
     },
     {
       "id": "git-ingest-scheduling",
@@ -1318,6 +1422,17 @@
       ]
     },
     {
+      "id": "collection-mark",
+      "suite_id": "collection-and-fsck",
+      "title": "Collection marks over shared graphs, deep chains, mixed snapshot dependencies and lookup batches across spill limits",
+      "kind": "module",
+      "target": "benchmarks.suites.collection_mark",
+      "profiles": [
+        "smoke",
+        "standard"
+      ]
+    },
+    {
       "id": "repository",
       "suite_id": "repository-e2e",
       "title": "Repository workflow comparison",
@@ -1367,6 +1482,8 @@
         "--bench",
         "tar_import",
         "--bench",
+        "tar_scaling",
+        "--bench",
         "filesystem_import",
         "--bench",
         "dedup",
@@ -1376,6 +1493,8 @@
         "optimization",
         "--bench",
         "metadata_verification",
+        "--bench",
+        "retention_set",
         "--bench",
         "compression_handoff",
         "--bench",
@@ -1637,6 +1756,17 @@
       ]
     },
     {
+      "id": "physical-fsck",
+      "suite_id": "collection-and-fsck",
+      "title": "Full-byte physical fsck under bounded storage latency",
+      "kind": "module",
+      "target": "benchmarks.suites.physical_fsck",
+      "profiles": [
+        "smoke",
+        "standard"
+      ]
+    },
+    {
       "id": "fsck",
       "suite_id": "collection-and-fsck",
       "title": "Full repository fsck under sustained spill and at the metadata-cache cutoff",
@@ -1781,6 +1911,15 @@
       ]
     },
     {
+      "id": "catalog-synchronization",
+      "suite_id": "blob-backends",
+      "title": "Catalog synchronization with clean and pending overlays",
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": ["--probe", "catalog-synchronization"],
+      "profiles": ["custom"]
+    },
+    {
       "id": "catalog-durability",
       "suite_id": "blob-backends",
       "title": "Durable catalog publication batching",
@@ -1863,6 +2002,16 @@
       "profiles": [
         "smoke",
         "standard"
+      ]
+    },
+    {
+      "id": "file-publication",
+      "suite_id": "casitar",
+      "title": "Archive create and replace, workspace marker creation and reuse",
+      "kind": "module",
+      "target": "benchmarks.suites.file_publication",
+      "profiles": [
+        "custom"
       ]
     },
     {
@@ -2085,6 +2234,24 @@
       ]
     },
     {
+      "id": "pack-demand-latency",
+      "suite_id": "blob-backends",
+      "title": "Verified packed reads across calibrated GET delays and cache boundaries",
+      "kind": "module",
+      "target": "benchmarks.suites.pack.demand_latency",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact bytes", "independent BLAKE3", "matching variant fixtures", "calibrated GET delay", "fitting warm cache issues no pack GETs"]
+    },
+    {
+      "id": "pack-demand-progress",
+      "suite_id": "blob-backends",
+      "title": "Demand progress and paired verified archive reads",
+      "kind": "module",
+      "target": "benchmarks.suites.pack.demand_progress",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact bytes", "verified chunk digest", "demand completes while prefetch delivery is blocked", "all request and buffer permits released"]
+    },
+    {
       "id": "pack-read-planning",
       "suite_id": "blob-backends",
       "title": "Bounded read planning over audited physical traces (I/O model only)",
@@ -2241,12 +2408,29 @@
         "verified-stream",
         "proof-verified-overwrite",
         "paged-metadata-overwrite",
+        "retention-set",
         "concurrent-repair",
         "canonical-encode",
         "canonical-decode",
         "directory-lookup"
       ],
       "cases": {
+        "retention-set": {
+          "runner": "cargo bench --no-default-features --features native,experimental --bench retention_set",
+          "correctness_runner": "cargo bench --no-default-features --features native,experimental --bench retention_set -- --test",
+          "backends": ["memory", "local"],
+          "members": [1, 32, 255, 256, 257, 935, 936, 1024, 1871, 1872, 4096],
+          "variants": ["manual", "replace", "unchanged", "grouped"],
+          "grouped_members": [32, 256, 1024, 4096],
+          "metrics": ["wall time per publication"],
+          "correctness": [
+            "initial closure covers all members and optional stable group",
+            "changed selection absent and unchanged selection present before timing",
+            "canonical linked v1 object key and exact published root",
+            "stored direct links and encoded payload length"
+          ],
+          "included_in": "benchmark all --suites core-primitives"
+        },
         "nar-partial-hit": {
           "runner": "cargo bench --bench nar_associations -- nar_partial",
           "correctness_runner": "cargo bench --bench nar_associations -- nar_partial --test",
@@ -2595,6 +2779,16 @@
             "whole-blob digest",
             "exact reference FastCDC chunk identities and sizes",
             "full readback for every file"
+          ]
+        },
+        "tar-import-scaling": {
+          "runner": "cargo bench --features experimental --bench tar_scaling",
+          "shapes": ["flat", "forward-chain"],
+          "entries": [256, 1024, 4096],
+          "correctness": [
+            "independently constructed canonical and published root",
+            "file, hardlink, entry and byte counts",
+            "payload readback"
           ]
         },
         "tar-import-pipeline": {

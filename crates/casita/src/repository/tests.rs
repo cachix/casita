@@ -2658,6 +2658,61 @@ async fn conditional_publication_retries_an_unrelated_revision_race() {
 }
 
 #[tokio::test]
+async fn conditional_root_set_retries_unrelated_revisions_and_checks_retention_support() {
+    let stale_once = Arc::new(AtomicBool::new(false));
+    let state = StaleOnceMetadataStore {
+        inner: MemoryMetadataStore::new().unwrap(),
+        stale_once: stale_once.clone(),
+    };
+    // This wrapper intentionally does not opt into root-retention records.
+    let repository = Repository::new(MemoryBlobStore::new(), state);
+    let session = repository.mutation_session().await.unwrap();
+    let object = session.stage_blob(b"conditional target").await.unwrap();
+    let key = object.record().key().clone();
+    session.publish(vec![object], Vec::new()).await.unwrap();
+    let name = RootName::try_from("releases/current").unwrap();
+    stale_once.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        repository
+            .set_root_if_matches(name.clone(), key.clone(), None, None)
+            .await
+            .unwrap(),
+        ConditionalPublishResult::Committed(_)
+    ));
+    assert!(!stale_once.load(Ordering::SeqCst));
+    let before = repository.metadata().snapshot().await.unwrap();
+    assert_eq!(before.root(&name).await.unwrap(), Some(key.clone()));
+    assert!(matches!(
+        repository
+            .set_root_if_matches(
+                name.clone(),
+                key.clone(),
+                Some(key.clone()),
+                Some(RootRetention::Evictable),
+            )
+            .await,
+        Err(RepositoryError::Metadata(
+            MetadataError::UnsupportedMetadata
+        ))
+    ));
+    assert_eq!(
+        repository.metadata().snapshot().await.unwrap().revision(),
+        before.revision()
+    );
+    assert!(matches!(
+        repository
+            .set_root_if_matches(name, key.clone(), None, None)
+            .await
+            .unwrap(),
+        ConditionalPublishResult::RootMismatch {
+            expected: None,
+            actual: Some(actual),
+            ..
+        } if actual == key
+    ));
+}
+
+#[tokio::test]
 async fn conditional_publication_reports_a_concurrent_root_change() {
     #[derive(Clone)]
     struct RepointOnceMetadataStore {
@@ -4048,6 +4103,119 @@ async fn interrupted_emergency_sweep_is_collectible_and_retryable() {
     let recovered = ledger.inventory().await.unwrap();
     assert!(recovered.logical_prune.is_none());
     assert!(recovered.deletions.is_empty());
+}
+
+#[tokio::test]
+async fn missing_named_root_precedes_a_later_mark_limit_error() {
+    let hidden = Arc::new(StdRwLock::new(None));
+    let repository = Repository::new(
+        MemoryBlobStore::new(),
+        HiddenObjectMetadataStore {
+            inner: MemoryMetadataStore::new().unwrap(),
+            hidden: hidden.clone(),
+        },
+    );
+    let session = repository.mutation_session().await.unwrap();
+    let first = session.stage_blob(b"first").await.unwrap();
+    let first_key = first.record().key().clone();
+    let second = session.stage_blob(b"second").await.unwrap();
+    let second_key = second.record().key().clone();
+    session
+        .publish(
+            vec![first, second],
+            vec![
+                RootChange::Set {
+                    name: "a".parse().unwrap(),
+                    target: first_key.clone(),
+                },
+                RootChange::Set {
+                    name: "b".parse().unwrap(),
+                    target: second_key,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    *hidden.write().unwrap() = Some(first_key);
+    let snapshot = repository.metadata().snapshot().await.unwrap();
+    assert!(matches!(
+        mark_named_roots(snapshot.as_ref(), 1, &repository.spill_area()).await,
+        Err(RepositoryError::Metadata(MetadataError::Corruption(message)))
+            if message.contains("named root targets missing object")
+    ));
+    *hidden.write().unwrap() = None;
+    let snapshot = repository.metadata().snapshot().await.unwrap();
+    assert!(matches!(
+        mark_named_roots(snapshot.as_ref(), 1, &repository.spill_area()).await,
+        Err(RepositoryError::LimitExceeded(_))
+    ));
+}
+
+#[tokio::test]
+async fn named_root_errors_follow_frontier_order_even_when_spilling() {
+    use super::collection_mark_tests::legacy_mark_named_roots;
+
+    let hidden = Arc::new(StdRwLock::new(None));
+    let repository = Repository::with_formats(
+        MemoryBlobStore::new(),
+        HiddenObjectMetadataStore {
+            inner: MemoryMetadataStore::new().unwrap(),
+            hidden: hidden.clone(),
+        },
+        FormatRegistry::new([Arc::new(SyntheticFormat::default()) as Arc<dyn ObjectFormat>])
+            .unwrap(),
+        FormatLimits::default(),
+    );
+    let mutation = repository.mutation_session().await.unwrap();
+    let first = stage_graph(&mutation, 1, &[]).await;
+    let second = stage_graph(&mutation, 2, &[]).await;
+    let root = stage_graph(&mutation, 3, &[1, 2]).await;
+    let children = root.record().links().to_vec();
+    let root_key = root.record().key().clone();
+    mutation
+        .publish_rooted(vec![first, second, root], "root".parse().unwrap(), root_key)
+        .await
+        .unwrap();
+    drop(mutation);
+
+    // At three memory keys the queue fits, but marking the second child
+    // spills. A missing first child must still surface as corruption.
+    for missing in [None, Some(&children[0]), Some(&children[1])] {
+        *hidden.write().unwrap() = missing.cloned();
+        let snapshot = repository.metadata().snapshot().await.unwrap();
+        for max_memory_objects in [2, 3, 4] {
+            for max_spill_bytes in [1, SpillLimits::default().max_spill_bytes] {
+                let area = || {
+                    SpillArea::new(
+                        None,
+                        SpillLimits {
+                            max_memory_objects,
+                            max_spill_bytes,
+                        },
+                    )
+                };
+                for limit in 1..=3 {
+                    let previous = legacy_mark_named_roots(snapshot.as_ref(), limit, &area())
+                        .await
+                        .err();
+                    let current = mark_named_roots(snapshot.as_ref(), limit, &area())
+                        .await
+                        .err();
+                    assert_eq!(
+                        format!("{current:?}"),
+                        format!("{previous:?}"),
+                        "missing {missing:?}, memory {max_memory_objects}, bytes {max_spill_bytes}, limit {limit}"
+                    );
+                    if missing == Some(&children[0]) && max_memory_objects == 3 && limit >= 2 {
+                        assert!(matches!(
+                            current,
+                            Some(RepositoryError::Metadata(MetadataError::Corruption(_)))
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]

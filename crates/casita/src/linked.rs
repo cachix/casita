@@ -61,17 +61,47 @@ impl LinkedObject {
         if links.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(LinkedObjectError::NonCanonicalLinks);
         }
+        Self::encode_ordered(links.iter(), body, u64::MAX).ok_or(LinkedObjectError::LengthOverflow)
+    }
+
+    // Both callers supply canonical keys. Check the framing and body against
+    // the staging budget before copying a potentially large application body.
+    fn encode_ordered<'a>(
+        links: impl ExactSizeIterator<Item = &'a ObjectKey>,
+        body: &[u8],
+        limit: u64,
+    ) -> Option<Vec<u8>> {
+        let mut remaining = limit
+            .checked_sub(body.len() as u64)?
+            .checked_sub(LINKED_MAGIC.len() as u64 + 16)?;
         let mut encoded = Vec::new();
         encoded.extend_from_slice(LINKED_MAGIC);
         encoded.extend_from_slice(&(links.len() as u64).to_le_bytes());
         for link in links {
             let key = link.encode();
+            remaining = remaining.checked_sub(8 + key.len() as u64)?;
             encoded.extend_from_slice(&(key.len() as u64).to_le_bytes());
             encoded.extend_from_slice(&key);
         }
         encoded.extend_from_slice(&(body.len() as u64).to_le_bytes());
         encoded.extend_from_slice(body);
-        Ok(encoded)
+        Some(encoded)
+    }
+
+    #[cfg(feature = "native")]
+    pub(crate) fn encode_set(
+        links: &std::collections::BTreeSet<ObjectKey>,
+        body: &[u8],
+        limits: &FormatLimits,
+    ) -> Result<Vec<u8>, FormatError> {
+        if links.len() > limits.max_links_per_object {
+            return Err(FormatError::LinkLimit {
+                actual: links.len(),
+                limit: limits.max_links_per_object,
+            });
+        }
+        let limit = limits.max_metadata_bytes.min(limits.max_payload_bytes);
+        Self::encode_ordered(links.iter(), body, limit).ok_or(FormatError::MetadataLimit { limit })
     }
 
     /// Decode one canonical payload into its links and borrowed body.

@@ -39,10 +39,19 @@ impl CatalogChanges {
 }
 
 pub(super) struct PreparedIndexCatalog {
+    parent: Option<Digest>,
     sidecars: BTreeMap<BlobId, u64>,
     changes: CatalogChanges,
     witness: IndexCatalogWitness,
     rebase: PreparedRebase,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplayCleanup {
+    /// On rollback, lock the transition, restore pending changes, and clear replay.
+    ClearOnRollback,
+    /// Restore pending changes without touching the replay slot.
+    LeaveUntouched,
 }
 
 /// Pending deltas belong to this guard across catalog-building awaits. Both
@@ -51,6 +60,7 @@ struct CatalogPreparation<'a> {
     packed: &'a PackedChunks,
     changes: Option<CatalogChanges>,
     background_start: Option<u64>,
+    replay_cleanup: ReplayCleanup,
 }
 
 impl<'a> CatalogPreparation<'a> {
@@ -58,11 +68,13 @@ impl<'a> CatalogPreparation<'a> {
         packed: &'a PackedChunks,
         changes: CatalogChanges,
         background_start: Option<u64>,
+        replay_cleanup: ReplayCleanup,
     ) -> Self {
         Self {
             packed,
             changes: Some(changes),
             background_start,
+            replay_cleanup,
         }
     }
 
@@ -85,6 +97,12 @@ impl Drop for CatalogPreparation<'_> {
         let Some(mutations) = self.changes.take() else {
             return;
         };
+        // In-progress preparation owns the replay slot before its first await.
+        // Restore pending ownership before making that replay unavailable.
+        let mut transition = match self.replay_cleanup {
+            ReplayCleanup::ClearOnRollback => Some(self.packed.catalog_transition.lock().unwrap()),
+            ReplayCleanup::LeaveUntouched => None,
+        };
         self.packed
             .pending_catalog
             .lock()
@@ -97,6 +115,9 @@ impl Drop for CatalogPreparation<'_> {
             }
         }
         self.packed.index_dirty.store(true, Ordering::Release);
+        if let Some(transition) = transition.as_mut() {
+            **transition = None;
+        }
     }
 }
 
@@ -322,7 +343,8 @@ impl PackedChunks {
                 lazy,
             )
         };
-        let preparation = CatalogPreparation::new(self, mutations, None);
+        let preparation =
+            CatalogPreparation::new(self, mutations, None, ReplayCleanup::LeaveUntouched);
         let mutations = preparation.changes.as_ref().unwrap();
         let delta = if mutations.is_empty() {
             None
