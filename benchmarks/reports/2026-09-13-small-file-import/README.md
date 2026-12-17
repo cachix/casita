@@ -79,10 +79,17 @@ Obrador SDK CPU is reported separately in its real/replay study.
 ## Reproduce
 
 Use Casita `4788d7e` with this benchmark file and its Cargo `[[bench]]` registration
-for both baseline and candidate. Copy the retained `Cargo.lock` into each
-worktree before building. The benchmark file is identical in both binaries;
-apply only `buffered-stage.patch` to the candidate. Preserve each executable
-before rebuilding the other:
+for both baseline and candidate. Apply `buffered-stage.patch` only to the
+candidate. From this report directory, restore the [archived lockfile](Cargo.lock.gz)
+into each fresh worktree before building.
+
+```sh
+gzip -dc Cargo.lock.gz > /path/to/baseline-worktree/Cargo.lock
+gzip -dc Cargo.lock.gz > /path/to/candidate-worktree/Cargo.lock
+```
+
+Run the Cargo command in each worktree and preserve each executable.
+Run the comparison from the current repository root.
 
 ```sh
 cargo bench --locked --features experimental --bench filesystem_import --no-run --message-format=json
