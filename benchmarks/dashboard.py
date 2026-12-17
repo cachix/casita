@@ -14,7 +14,7 @@ import sys
 from collections import defaultdict
 from typing import Any, Iterable, Sequence
 
-from benchmarks.suites import git_closure_audit, git_closure_import, git_ingest_concurrency
+from benchmarks.suites import git_closure_audit, git_closure_import, git_closure_links, git_ingest_concurrency
 from benchmarks.suites import repository as common
 from benchmarks.metrics import MetricRegistryError, load_metric_registry
 
@@ -344,10 +344,14 @@ def normalize_graph_traversal_result(path: pathlib.Path, result: dict[str, Any])
 
 
 GIT_CLOSURE_WORKLOADS = {
+    "casita.git-closure-links.v1": ("git-closure-import-links", git_closure_links.WORKLOAD),
     "casita.git-closure-import.v1": ("git-closure-import", git_closure_import.WORKLOAD),
     "casita.git-closure-audit.v1": ("git-closure-audit", git_closure_audit.WORKLOAD),
 }
 GIT_CLOSURE_COUNTS = (
+    "writer_rotations",
+    "written_bytes",
+    "peak_rss_bytes",
     "imported_objects",
     "reused_objects",
     "source_bytes",
@@ -828,6 +832,9 @@ def normalize_lifecycle_result(path: pathlib.Path, result: dict[str, Any]) -> di
             ("generations", "seed_batch_size", "operations", "working_set_bytes", "cache_bytes", "promotion_reads", "pack_target_bytes", "rtt_ms", "bandwidth_kib_per_connection", "subtree_files", "file_bytes", "path_depth", "concurrency", "variant", "spill_memory_objects", "reader_admission")
             if name in sample})
         scale.update({name: sample[name] for name in ("batch_width", "pattern", "requests", "ledger_context", "shape", "max_buffered_bytes") if name in sample})
+        if result.get("result_schema") == "casita.mutation-rotation.v1":
+            scale.update(mode=sample["mode"], eligible=sample["eligible"],
+                         batch_size=config["batch_size"], group_size=config["group_size"])
         if result.get("result_schema") == "casita.casitar-scaling.v1":
             scale.update({name: sample[name] for name in ("family", "files", "seeded_file_percent")})
             if config.get("import_profile"):
@@ -899,6 +906,10 @@ def normalize_result(path: pathlib.Path) -> dict[str, Any]:
     if result.get("result_schema") == "casita.casitar-scaling.v1" and result.get("complete") is False:
         raise ValueError(f"incomplete Casitar benchmark: {path}")
     result_schema = str(result.get("result_schema", ""))
+    if result_schema == "casita.mutation-rotation.v1":
+        if result.get("complete") is not True:
+            raise ValueError("incomplete mutation rotation matrix cannot be compared")
+        return normalize_lifecycle_result(path, result)
     if result_schema == "casita.filesystem-outputs.v1":
         return normalize_filesystem_outputs(path, result)
     if result_schema in {"casita.git-import-profile.v1", "casita.pin-growth.v1"}:

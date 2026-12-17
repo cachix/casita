@@ -1,5 +1,6 @@
 //! Staging, conditional publication, and mutation lifetimes.
 
+use super::publication::Discovery;
 use super::*;
 use crate::linked::LinkedObject;
 
@@ -232,10 +233,19 @@ where
     /// automatic start policy.
     #[tracing::instrument(name = "repository.mutation_session", skip_all)]
     pub async fn mutation_session(&self) -> Result<MutationSession<'_, PS, SS>, RepositoryError> {
-        let discovery_refreshed = match self.profile.mutation_start() {
-            Some(start) => start.before_mutation(self.profile.spill_limits()).await?,
-            None => false,
+        let discovery = match self.profile.mutation_start() {
+            Some(start) if start.before_mutation(self.profile.spill_limits()).await? => {
+                Discovery::Reuse
+            }
+            _ => Discovery::Refresh,
         };
+        self.prepare_mutation_session(discovery).await
+    }
+
+    async fn prepare_mutation_session(
+        &self,
+        discovery: Discovery,
+    ) -> Result<MutationSession<'_, PS, SS>, RepositoryError> {
         let pin = crate::metadata::DataPinLease::acquire(
             self.state.pin_store().await?,
             crate::metadata::DataPin {
@@ -251,7 +261,7 @@ where
         // change identity; refreshing every negative probe would amplify one
         // logical transfer into thousands of object-store requests.
         self.publication
-            .admit_mutation(&self.payloads, &self.state, discovery_refreshed, &pin)
+            .admit_mutation(&self.payloads, &self.state, discovery, &pin)
             .await?;
         Ok(MutationSession {
             repository: self,
@@ -277,6 +287,9 @@ where
 }
 
 /// One coordinated staging and mutation lifetime.
+///
+/// The current writer protects published objects and reused selections until
+/// the next successful [`Self::rotate`] or until the session is dropped.
 pub struct MutationSession<'a, PS, SS> {
     pub(super) repository: &'a Repository<PS, SS>,
     pub(super) protection: Arc<DataProtection>,
@@ -295,6 +308,39 @@ where
     PS: BlobStore,
     SS: MetadataStore,
 {
+    /// Replace this operation's staging pin and payload batch, releasing the
+    /// resources accumulated by earlier publications. Acquire independent
+    /// retention for any committed objects you still need **before** rotating:
+    /// their protection is not transferred to the replacement pin.
+    ///
+    /// This continues the same logical mutation, so it does not repeat its
+    /// advisory start maintenance or discovery refresh. Catalog protection and
+    /// synchronization still run. Start an independent operation with
+    /// [`Repository::mutation_session`] instead.
+    ///
+    /// Failure or cancellation leaves the original session intact. Staged
+    /// objects borrow their session and must be published or dropped first:
+    ///
+    /// ```compile_fail,E0502
+    /// # use casita::experimental::{BlobStore, MetadataStore, MutationSession, RepositoryError};
+    /// async fn rotate_with_staged<PS: BlobStore, SS: MetadataStore>(
+    ///     session: &mut MutationSession<'_, PS, SS>,
+    /// ) -> Result<(), RepositoryError> {
+    ///     let staged = session.stage_blob(b"pending").await?;
+    ///     session.rotate().await?;
+    ///     session.publish_unrooted(vec![staged]).await?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub async fn rotate(&mut self) -> Result<(), RepositoryError> {
+        let replacement = self
+            .repository
+            .prepare_mutation_session(Discovery::Reuse)
+            .await?;
+        *self = replacement;
+        Ok(())
+    }
+
     pub(crate) fn write_scope(&self) -> crate::metadata::BackendWriteScope {
         self.repository
             .payloads
@@ -1475,8 +1521,9 @@ where
     /// accumulate the transitive object inventory. Target count and
     /// staged-object count are each bounded by `max_batch_objects`. Already
     /// verified closures may be trusted, so this is a completeness check
-    /// rather than a fresh corruption audit. Witnesses do not retain objects:
-    /// after the mutation and other holds end, they remain collectible.
+    /// rather than a fresh corruption audit. The session protects the checked
+    /// graphs until its next successful rotation or drop. Witnesses alone
+    /// do not retain objects.
     pub async fn publish_closures(
         &self,
         staged: Vec<StagedObject<'_>>,

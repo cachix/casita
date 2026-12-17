@@ -60,7 +60,7 @@ class RevisionArgumentTests(unittest.TestCase):
             set(revisions.SUPPORTED_SUITES),
             {
                 "metadata-collection", "output-import", "filesystem-outputs", "filesystem-reuse",
-                "mutation-catalog", "catalog-wal", "cleanup-batches", "catalog-marking", "held-catalog-gc",
+                "mutation-catalog", "mutation-rotation", "catalog-wal", "cleanup-batches", "catalog-marking", "held-catalog-gc",
                 "collection-mark",
                 "memory-snapshots",
                 "memory-publication",
@@ -82,7 +82,9 @@ class RevisionArgumentTests(unittest.TestCase):
                 "git-view-source-window-32", "git-view-source-window-128",
                 "git-view-source-window-oversized-32", "git-view-source-window-oversized-128",
                 "chunk-upload-completion", "chunk-manifest-stream", "chunk-hash-batch",
-                "git-import-profile", "git-closure-import", "git-closure-import-small-files", "git-closure-audit", "git-blob-file", "git-verified-stream", "pin-growth", "small-blob-pins",
+                "git-import-profile", "git-closure-import", "git-closure-import-small-files",
+                "git-closure-import-rotation", "git-closure-import-links", "git-closure-audit",
+                "git-blob-file", "git-verified-stream", "pin-growth", "small-blob-pins",
                 "git-fetch-s3", "git-fetch-local", "git-pack-cached",
                 "git-pack-delayed", "git-pack-boundary",
                 "nixpkgs",
@@ -158,6 +160,8 @@ class RevisionArgumentTests(unittest.TestCase):
             "--helper=/tmp/other",
             "--benchmark-bin=/tmp/other",
             "--probe-binary=/tmp/other",
+            "--baseline-binary=/tmp/other",
+            "--revision-role=baseline",
             "--casita=/tmp/other",
         ):
             with self.assertRaisesRegex(revisions.RevisionBenchmarkError, "controlled"):
