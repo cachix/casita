@@ -28,6 +28,7 @@ def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--casita", default=shutil.which("casita") or "casita")
     parser.add_argument("--baseline-casita", help="alternate a second immutable CLI on each identical fixture")
+    add_spill_option(parser)
     parser.add_argument("--seed-probe", type=pathlib.Path,
                         help="library test executable for untimed exclusive fixture construction")
     parser.add_argument("--profile", choices=PROFILES, default="standard")
@@ -185,13 +186,10 @@ def run_fixture(args, result, work, files):
                 if sample["exit_code"]:
                     raise common.BenchmarkError(f"fsck exited {sample['exit_code']}: {sample['stderr']}")
                 metrics = parse_fsck(sample["stdout"], objects, audit["revision"])
-                # Metadata caching accepts exactly N records, whereas SpillSet
-                # moves to disk as soon as it reaches N entries. The at-limit
-                # case therefore keeps the record cache AND spills traversal sets.
-                if offset <= 0 and not metrics["spill_files_opened"]:
-                    raise common.BenchmarkError("the at/below-inventory limit did not exercise spill")
-                if offset > 0 and metrics["spill_files_opened"]:
-                    raise common.BenchmarkError("the above-inventory limit unexpectedly spilled")
+                spill = expects_spill(artifact, threshold, objects)
+                if (bool(metrics["spill_files_opened"]) != spill
+                        or bool(metrics["spill_peak_bytes"]) != spill):
+                    raise common.BenchmarkError("unexpected fsck spill at this inventory limit")
                 if graph.active_spill_files(repository):
                     raise common.BenchmarkError("fsck left active spill files behind")
                 sample.update(status="ok", metrics=metrics,
@@ -209,13 +207,22 @@ def run_fixture(args, result, work, files):
     save(args, result)
 
 
-def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.repetitions < 1 or args.spill_bytes < 1:
-        parser.error("repetitions and spill bytes must be positive")
-    args.artifacts = []
-    for variant, requested in (("baseline", args.baseline_casita), ("candidate", args.casita)):
+def add_spill_option(parser):
+    parser.add_argument("--baseline-spills-at-limit", action="store_true",
+                        help="require the earlier baseline behavior of spilling exactly at capacity")
+
+
+def expects_spill(artifact, limit, objects):
+    # These tree fixtures have unique children and a queue smaller than the set.
+    return limit < objects or (limit == objects and artifact.get("spills_at_limit", False))
+
+
+def cli_artifacts(parser, baseline, candidate, baseline_spills_at_limit=False):
+    """Resolve immutable CLI identities before timing paired graph walks."""
+    if baseline_spills_at_limit and baseline is None:
+        parser.error("--baseline-spills-at-limit requires a baseline")
+    artifacts = []
+    for variant, requested in (("baseline", baseline), ("candidate", candidate)):
         if requested is None:
             continue
         executable = shutil.which(requested)
@@ -224,9 +231,19 @@ def main(argv=None):
         path = str(pathlib.Path(executable).resolve())
         with open(path, "rb") as handle:
             digest = hashlib.file_digest(handle, "sha256").hexdigest()
-        args.artifacts.append({"variant": variant, "path": path, "sha256": digest})
-    if len({artifact["sha256"] for artifact in args.artifacts}) != len(args.artifacts):
+        artifacts.append({"variant": variant, "path": path, "sha256": digest,
+                          "spills_at_limit": variant == "baseline" and baseline_spills_at_limit})
+    if len({artifact["sha256"] for artifact in artifacts}) != len(artifacts):
         parser.error("baseline and candidate binaries must have distinct hashes")
+    return artifacts
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.repetitions < 1 or args.spill_bytes < 1:
+        parser.error("repetitions and spill bytes must be positive")
+    args.artifacts = cli_artifacts(parser, args.baseline_casita, args.casita, args.baseline_spills_at_limit)
     args.casita = args.artifacts[-1]["path"]
     seed_artifact = None
     if args.seed_probe:
