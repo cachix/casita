@@ -50,6 +50,10 @@
 //! handle opening the database again meanwhile does not have its new locks
 //! released by the old descriptors' close.
 //!
+//! Windows keeps the database and WAL open without delete sharing. This
+//! blocks removal and renaming while those handles are live. It does not
+//! exclude SQLite readers, writers or checkpoints.
+//!
 //! Opening, writes and payload deletions also check that the database and WAL
 //! at their paths are the files the engine opened, so a commit that reached
 //! files a new process would not read is never acknowledged, and nothing is
@@ -238,6 +242,16 @@ impl Paths {
 fn open_live_file(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        // Share reads and writes with Turso and other processes. Omitting
+        // FILE_SHARE_DELETE prevents DeleteFileW from leaving a live file
+        // delete-pending, where reopening it looks like an ACL failure.
+        const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        options.share_mode(SHARE_READ_WRITE);
+    }
     options.open(path)
 }
 
@@ -247,6 +261,9 @@ fn open_live_file(path: &Path) -> io::Result<std::fs::File> {
 struct SharedEngine {
     database: Database,
     log: FileIdentity,
+    // Keep delete protection through the engine's shutdown checkpoint.
+    #[cfg(windows)]
+    _log_guard: std::fs::File,
 }
 
 /// One handle's paths and its share of the engine and locks. Release the
@@ -303,7 +320,7 @@ impl DatabaseFiles {
         let mut log_file = open_live_file(&paths.log)?;
         if fence.database.metadata()?.len() == 0 && log_file.metadata()?.len() > 0 {
             // Only Turso can decide whether these frames are an orphan.
-            // Let it discard them before opening the first writer.
+            // Let it discard them without a Windows delete guard or a writer.
             // Closing that temporary engine can release process-scoped locks.
             drop(log_file);
             drop(build()?);
@@ -318,7 +335,12 @@ impl DatabaseFiles {
         fence.verify(&paths, log)?;
         let writer = connect(&database)?;
         fence.verify(&paths, log)?;
-        let engine = Arc::new(SharedEngine { database, log });
+        let engine = Arc::new(SharedEngine {
+            database,
+            log,
+            #[cfg(windows)]
+            _log_guard: log_file,
+        });
         *slot = Some(engine.clone());
         drop(slot);
         Ok((
@@ -394,7 +416,7 @@ impl Drop for Share {
 }
 
 /// State shared by every handle to one database file in this process.
-/// Windows shares the engine and identity checks, but takes no SQLite locks.
+/// Windows uses file sharing modes in place of Unix SQLite locks.
 #[derive(Debug)]
 struct Fence {
     /// Turso also owns the coordination path for the lifetime of the
@@ -764,6 +786,39 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn live_files_refuse_deletion_until_the_last_handle_closes() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("casita.sqlite");
+        let log = Paths::of(&path).log;
+        // Exercise first open with an existing, non-empty database and WAL.
+        drop(TursoDb::open(&path).unwrap());
+        assert!(path.metadata().unwrap().len() > 0);
+        assert!(log.exists());
+        let db = TursoDb::open(&path).unwrap();
+        let sibling = TursoDb::open(&path).unwrap();
+        drop(db);
+        for file in [&path, &log] {
+            // A classic delete requires DELETE access. The sharing check
+            // fails before the file can become delete-pending.
+            const DELETE: u32 = 0x0001_0000;
+            const ERROR_SHARING_VIOLATION: i32 = 32;
+            let error = std::fs::OpenOptions::new()
+                .access_mode(DELETE)
+                .open(file)
+                .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+            assert!(std::fs::remove_file(file).is_err());
+            sibling.files().before_change().unwrap();
+        }
+        drop(sibling);
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[tokio::test]
     async fn a_replaced_write_ahead_log_invalidates_the_shared_engine_for_good() {
         let directory = tempfile::tempdir().unwrap();
@@ -773,15 +828,22 @@ mod tests {
         let sibling = TursoDb::open(&path).unwrap();
         db.files().before_change().unwrap();
         // Reads find nothing wrong until a check sees the files.
+        #[cfg(unix)]
         std::fs::remove_file(&log).unwrap();
         db.files().before_read().unwrap();
 
+        #[cfg(unix)]
         let error = condition(db.files().verify());
+        // Windows refuses actual removal. Exercise the same identity
+        // mismatch using a different file as the expected WAL.
+        #[cfg(windows)]
+        let error = {
+            let files = db.files();
+            condition(files.fence.verify(&files.paths, files.fence.identity))
+        };
         assert!(matches!(&error, MetadataError::DatabaseReplaced { path } if *path == log));
         assert_eq!(error.retry_disposition(), RetryDisposition::Never);
-        // A process opening now creates a different log, and nothing makes
-        // the handle usable again. Windows may keep a removed file's name
-        // until its last handle closes.
+        // Creating a different log cannot make the engine usable again.
         #[cfg(unix)]
         std::fs::write(&log, b"").unwrap();
         assert!(matches!(

@@ -66,9 +66,11 @@ Casita is unsupported. Locks belong to the process, so they cannot exclude
 that client. Closing any descriptor for the database releases the process's
 locks until Casita takes them again. Avoid opening the live files directly.
 
-Windows has no SQLite lock protection. Close all SQLite tools before
-starting Casita. Commits made while a tool was open can be lost when
-it closes.
+On Windows, Casita keeps the database and WAL open without delete sharing.
+This blocks deletion and renaming while those handles are open. SQLite tools
+can still read, write or checkpoint the database, and a reader that outlives
+Casita can remove the WAL after Casita exits. Close all SQLite tools before
+starting Casita.
 
 On all platforms, Casita checks the database and log when it opens the
 repository, commits or deletes a payload. If it detects that either file
