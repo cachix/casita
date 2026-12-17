@@ -1223,8 +1223,13 @@ mod tests {
         {
             self.inner.try_collection_lease().await
         }
-        fn coordinates_payload_catalog(&self) -> bool {
-            self.inner.coordinates_payload_catalog()
+        fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+            // The custom snapshot exposes only the object graph.
+            crate::metadata::MetadataCapabilities {
+                records: false,
+                root_retention: false,
+                ..self.inner.capabilities()
+            }
         }
         async fn pin_store(
             &self,

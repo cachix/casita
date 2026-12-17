@@ -102,8 +102,14 @@ impl MetadataStore for CatalogState {
     ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError> {
         self.inner.try_collection_lease().await
     }
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
+    fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+        self.inner.capabilities()
+    }
+    async fn commit_checked(
+        &self,
+        mutation: MetadataMutation,
+    ) -> Result<CommitResult, MetadataError> {
+        self.inner.commit_checked(mutation).await
     }
     async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
         self.inner.snapshot().await

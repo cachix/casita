@@ -234,8 +234,11 @@ async fn benchmark_retained_history() {
         sample["operation"] = json!("tiny-delta-publication");
         sample["generations"] = json!(point);
         sample["seed_batch_size"] = json!(seed_batch_size);
-        sample["coordinates_payload_catalog"] =
-            json!(repository.metadata().coordinates_payload_catalog());
+        sample["coordinates_payload_catalog"] = json!(
+            repository
+                .metadata_capabilities()
+                .coordinates_payload_catalog
+        );
         sample["seeded_generations"] = json!(measured_start - start);
         sample["delta_bytes"] = json!(256);
         sample["repository_bytes"] = json!(stored);

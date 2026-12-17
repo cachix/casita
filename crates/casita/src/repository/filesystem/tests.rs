@@ -21,42 +21,27 @@ struct OrderedCheckpoints {
     limit: usize,
 }
 
-#[async_trait]
-impl MetadataStore for OrderedCheckpoints {
-    async fn try_collection_lease(
-        &self,
-    ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError> {
-        self.inner.try_collection_lease().await
-    }
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
-    }
-    async fn pin_store(&self) -> Result<Arc<dyn crate::metadata::PinStore>, MetadataError> {
-        self.inner.pin_store().await
-    }
-
-    async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-        self.inner.snapshot().await
-    }
-
-    async fn commit(
-        &self,
-        revision: &crate::RepositoryRevision,
-        mutation: crate::metadata::MetadataMutation,
-    ) -> Result<CommitResult, MetadataError> {
-        assert!(mutation.objects().len() <= self.limit);
-        let snapshot = self.inner.snapshot().await?;
-        let mut staged = HashSet::new();
-        for object in mutation.objects() {
-            for child in object.record().links() {
-                assert!(
-                    staged.contains(child) || snapshot.object(child).await?.is_some(),
-                    "parent published before child: {child:?}"
-                );
+crate::test_util::native::impl_metadata_store! {
+    OrderedCheckpoints {
+        async fn commit(
+            &self,
+            revision: &crate::RepositoryRevision,
+            mutation: crate::metadata::MetadataMutation,
+        ) -> Result<CommitResult, MetadataError> {
+            assert!(mutation.objects().len() <= self.limit);
+            let snapshot = self.inner.snapshot().await?;
+            let mut staged = HashSet::new();
+            for object in mutation.objects() {
+                for child in object.record().links() {
+                    assert!(
+                        staged.contains(child) || snapshot.object(child).await?.is_some(),
+                        "parent published before child: {child:?}"
+                    );
+                }
+                staged.insert(object.record().key().clone());
             }
-            staged.insert(object.record().key().clone());
+            self.inner.commit(revision, mutation).await
         }
-        self.inner.commit(revision, mutation).await
     }
 }
 

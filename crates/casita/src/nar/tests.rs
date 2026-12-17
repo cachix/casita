@@ -1081,11 +1081,8 @@ impl MetadataStore for FactlessMetadataStore {
     ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError> {
         self.0.try_collection_lease().await
     }
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.0.coordinates_payload_catalog()
-    }
-    fn supports_metadata_records(&self) -> bool {
-        self.0.supports_metadata_records()
+    fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
+        self.0.capabilities()
     }
     async fn commit_checked(
         &self,
@@ -1131,6 +1128,22 @@ async fn generic_import_dispatch_and_unaudited_backend_fallback() {
         FactlessMetadataStore(crate::MemoryMetadataStore::new().unwrap()),
     );
     let report = custom.import(NarImport::new(HELLO)).await.unwrap();
+    // Opting out of verification facts must preserve the store's root policy.
+    let name = RootName::try_from("cache/hello").unwrap();
+    let target = object_key(report.root()).unwrap();
+    custom
+        .set_root_with_retention(
+            name.clone(),
+            target.clone(),
+            crate::RootRetention::Evictable,
+        )
+        .await
+        .unwrap();
+    custom.touch_root(&name, &target).await.unwrap();
+    assert_eq!(
+        custom.root_retention(&name).await.unwrap(),
+        Some(crate::RootRetention::Evictable)
+    );
     for _ in 0..2 {
         let measured = ensure_nar(report.reader(), report.root(), &NarRequirements::default())
             .await

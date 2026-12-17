@@ -20,6 +20,47 @@ pub(crate) mod native {
     use crate::blob::{BlobStore, ChunkedBlobStore};
     use crate::digest::BlobId;
 
+    /// Test stores that intercept revisioned commits but otherwise use
+    /// their inner store's snapshots, checked commits, and coordination.
+    macro_rules! impl_metadata_store {
+        ($store:ty { $($method:item)* }) => {
+            #[async_trait::async_trait]
+            impl $crate::metadata::MetadataStore for $store {
+                fn capabilities(&self) -> $crate::metadata::MetadataCapabilities {
+                    self.inner.capabilities()
+                }
+
+                async fn try_collection_lease(
+                    &self,
+                ) -> Result<Option<$crate::metadata::RepositoryLease>, $crate::metadata::MetadataError> {
+                    self.inner.try_collection_lease().await
+                }
+
+                async fn pin_store(
+                    &self,
+                ) -> Result<std::sync::Arc<dyn $crate::metadata::PinStore>, $crate::metadata::MetadataError> {
+                    self.inner.pin_store().await
+                }
+
+                async fn snapshot(
+                    &self,
+                ) -> Result<std::sync::Arc<dyn $crate::metadata::MetadataSnapshot>, $crate::metadata::MetadataError> {
+                    self.inner.snapshot().await
+                }
+
+                async fn commit_checked(
+                    &self,
+                    mutation: $crate::metadata::MetadataMutation,
+                ) -> Result<$crate::metadata::CommitResult, $crate::metadata::MetadataError> {
+                    self.inner.commit_checked(mutation).await
+                }
+
+                $($method)*
+            }
+        };
+    }
+    pub(crate) use impl_metadata_store;
+
     /// Write `data` as a blob, returning its digest.
     pub(crate) async fn write_blob(store: &impl BlobStore, data: &[u8]) -> BlobId {
         let mut w = store.open_write().await;

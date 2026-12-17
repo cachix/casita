@@ -1208,39 +1208,20 @@ mod tests {
     }
 
     #[cfg(all(feature = "git", unix))]
-    #[async_trait]
-    impl MetadataStore for CountingCompactState {
-        async fn try_collection_lease(
-            &self,
-        ) -> Result<Option<crate::metadata::RepositoryLease>, crate::metadata::MetadataError>
-        {
-            self.inner.try_collection_lease().await
-        }
-        fn coordinates_payload_catalog(&self) -> bool {
-            self.inner.coordinates_payload_catalog()
-        }
-        async fn pin_store(
-            &self,
-        ) -> Result<std::sync::Arc<dyn crate::metadata::PinStore>, crate::metadata::MetadataError>
-        {
-            self.inner.pin_store().await
-        }
+    crate::test_util::native::impl_metadata_store! {
+        CountingCompactState {
+            async fn commit(
+                &self,
+                expected: &RepositoryRevision,
+                mutation: crate::MetadataMutation,
+            ) -> Result<crate::CommitResult, MetadataError> {
+                self.inner.commit(expected, mutation).await
+            }
 
-        async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-            self.inner.snapshot().await
-        }
-
-        async fn commit(
-            &self,
-            expected: &RepositoryRevision,
-            mutation: crate::MetadataMutation,
-        ) -> Result<crate::CommitResult, MetadataError> {
-            self.inner.commit(expected, mutation).await
-        }
-
-        async fn compact_transient_state(&self) -> Result<(), MetadataError> {
-            self.compactions.fetch_add(1, Ordering::Relaxed);
-            Ok(())
+            async fn compact_transient_state(&self) -> Result<(), MetadataError> {
+                self.compactions.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
         }
     }
 

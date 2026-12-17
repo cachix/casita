@@ -728,7 +728,7 @@ mod tests {
         let revision = store.commit(&initial, seed).await.unwrap().revision;
 
         for checked in [false, true] {
-            if checked && !store.supports_metadata_records() {
+            if checked && !store.capabilities().records {
                 continue;
             }
             let mut invalid = MetadataMutation::new();
@@ -776,7 +776,16 @@ mod tests {
 
     #[tokio::test]
     async fn memory_state_store_shares_the_contract() {
-        check_builtin_state_store(&MemoryMetadataStore::new().unwrap()).await;
+        let store = MemoryMetadataStore::new().unwrap();
+        assert_eq!(
+            store.capabilities(),
+            crate::metadata::MetadataCapabilities {
+                records: true,
+                root_retention: true,
+                coordinates_payload_catalog: false,
+            }
+        );
+        check_builtin_state_store(&store).await;
     }
 
     #[tokio::test]
@@ -785,6 +794,14 @@ mod tests {
         let store = crate::TursoMetadataStore::open(directory.path().join("conformance.sqlite"))
             .await
             .unwrap();
+        assert_eq!(
+            store.capabilities(),
+            crate::metadata::MetadataCapabilities {
+                records: true,
+                root_retention: true,
+                coordinates_payload_catalog: true,
+            }
+        );
         check_builtin_state_store(&store).await;
     }
 
@@ -833,6 +850,14 @@ mod tests {
             crate::metadata::Wal3MetadataStore::open(storage, "conformance/state", "writer")
                 .await
                 .unwrap();
+        assert_eq!(
+            store.capabilities(),
+            crate::metadata::MetadataCapabilities {
+                records: false,
+                root_retention: false,
+                coordinates_payload_catalog: true,
+            }
+        );
         check_builtin_state_store(&store).await;
     }
 }

@@ -36,8 +36,14 @@ impl MetadataStore for PausingCommit {
         self.inner.pin_store().await
     }
 
-    fn coordinates_payload_catalog(&self) -> bool {
-        true
+    fn capabilities(&self) -> casita::experimental::MetadataCapabilities {
+        self.inner.capabilities()
+    }
+    async fn commit_checked(
+        &self,
+        mutation: MetadataMutation,
+    ) -> Result<CommitResult, MetadataError> {
+        self.inner.commit_checked(mutation).await
     }
     async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
         self.inner.snapshot().await

@@ -313,8 +313,14 @@ struct StaleOnceMetadata {
 }
 #[async_trait::async_trait]
 impl MetadataStore for StaleOnceMetadata {
-    fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
+    fn capabilities(&self) -> casita::experimental::MetadataCapabilities {
+        self.inner.capabilities()
+    }
+    async fn commit_checked(
+        &self,
+        mutation: casita::experimental::MetadataMutation,
+    ) -> Result<casita::experimental::CommitResult, casita::experimental::MetadataError> {
+        self.inner.commit_checked(mutation).await
     }
     async fn try_collection_lease(
         &self,

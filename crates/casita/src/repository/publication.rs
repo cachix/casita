@@ -11,6 +11,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 pub(super) struct Publication {
     payloads: Arc<dyn BlobStore>,
     metadata: Arc<dyn MetadataStore>,
+    pub(super) capabilities: crate::metadata::MetadataCapabilities,
     lock: Option<Arc<Mutex<()>>>,
     #[cfg(test)]
     maintenance_pause: Arc<std::sync::Mutex<Option<Arc<MaintenancePause>>>>,
@@ -84,7 +85,8 @@ impl Publication {
         payloads: Arc<PS>,
         metadata: Arc<SS>,
     ) -> Self {
-        let lock = if metadata.coordinates_payload_catalog() {
+        let capabilities = metadata.capabilities();
+        let lock = if capabilities.coordinates_payload_catalog {
             payloads.publication().enable_state_catalog();
             Some(Arc::new(Mutex::new(())))
         } else {
@@ -93,6 +95,7 @@ impl Publication {
         Self {
             payloads,
             metadata,
+            capabilities,
             lock,
             #[cfg(test)]
             maintenance_pause: Arc::default(),
@@ -699,9 +702,6 @@ mod tests {
         {
             self.metadata.try_collection_lease().await
         }
-        fn supports_metadata_records(&self) -> bool {
-            true
-        }
         async fn pin_store(
             &self,
         ) -> Result<std::sync::Arc<dyn crate::metadata::PinStore>, crate::metadata::MetadataError>
@@ -709,9 +709,18 @@ mod tests {
             self.metadata.pin_store().await
         }
 
-        fn coordinates_payload_catalog(&self) -> bool {
+        fn capabilities(&self) -> crate::metadata::MetadataCapabilities {
             assert_eq!(self.calls.capabilities.fetch_add(1, Ordering::SeqCst), 0);
-            self.catalog
+            crate::metadata::MetadataCapabilities {
+                coordinates_payload_catalog: self.catalog,
+                ..self.metadata.capabilities()
+            }
+        }
+        async fn commit_checked(
+            &self,
+            mutation: MetadataMutation,
+        ) -> Result<CommitResult, MetadataError> {
+            self.metadata.commit_checked(mutation).await
         }
         async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
             self.metadata.snapshot().await
@@ -828,6 +837,11 @@ mod tests {
             assert_eq!(calls.capabilities.load(Ordering::SeqCst), 1);
             assert_eq!(calls.enable.load(Ordering::SeqCst), usize::from(catalog));
             let erased = repository.clone().into_builtin();
+            assert_eq!(
+                erased.metadata_capabilities(),
+                repository.metadata_capabilities()
+            );
+            assert!(erased.metadata_capabilities().root_retention);
             let guard = repository.publication.lock().await;
             match &erased.publication.lock {
                 None => assert!(guard.is_none()),

@@ -148,6 +148,8 @@ pub fn decode_object_record(encoded: &[u8]) -> Result<ObjectRecord, LogicalEncod
 }
 
 #[cfg(feature = "native")]
+pub use crate::metadata::MetadataCapabilities;
+#[cfg(feature = "native")]
 pub use crate::metadata::{
     BackendWriteScope, CommitResult, DataPin, DataPinLease, FactsEdit, FilePinStore,
     MemoryMetadataStore, MemoryPinStore, MemoryVerificationFacts, MetadataError, MetadataMutation,

@@ -91,7 +91,7 @@ where
         self.write_scope().run(async {
 
         if retention.is_some() {
-            if !self.repository.state.supports_root_retention() {
+            if !self.repository.metadata_capabilities().root_retention {
                 return Err(MetadataError::UnsupportedMetadata.into());
             }
             if paths.len() != 1 || paths[0].1.is_none() {

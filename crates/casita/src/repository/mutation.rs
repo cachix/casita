@@ -1059,7 +1059,7 @@ where
         checks: Vec<crate::MetadataCheck>,
         changes: Vec<crate::MetadataChange>,
     ) -> Result<CommitResult, RepositoryError> {
-        if !self.repository.state.supports_metadata_records() {
+        if !self.repository.metadata_capabilities().records {
             return Err(MetadataError::UnsupportedMetadata.into());
         }
         let mut mutation = MetadataMutation::with_metadata(checks, changes)?;

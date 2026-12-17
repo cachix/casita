@@ -627,6 +627,22 @@ impl VerificationFacts for MemoryVerificationFacts {
     }
 }
 
+/// Stable guarantees of a metadata backend. Repository construction reads
+/// them once, including when a wrapper supplies the backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetadataCapabilities {
+    /// Snapshots expose opaque records and commits support atomic record checks
+    /// and changes, including [`MetadataStore::commit_checked`].
+    pub records: bool,
+    /// Root changes atomically maintain the built-in retention policy.
+    /// This requires record support and an explicit commitment to the policy.
+    pub root_retention: bool,
+    /// Commits and snapshots preserve the physical payload catalog witness.
+    /// Disabling this for a coordinating store would publish records without
+    /// their payload catalog.
+    pub coordinates_payload_catalog: bool,
+}
+
 /// Atomic storage of repository metadata: records, roots, and one revision.
 ///
 /// Payload bytes belong to the separate [`crate::blob::BlobStore`]. A composed
@@ -636,17 +652,10 @@ impl VerificationFacts for MemoryVerificationFacts {
 #[async_trait]
 #[auto_impl(&, Arc, Box)]
 pub trait MetadataStore: Send + Sync {
-    /// Whether this store atomically preserves opaque records and checks.
-    fn supports_metadata_records(&self) -> bool {
-        false
-    }
-
-    /// Whether root changes also maintain the built-in retention-policy
-    /// record atomically. Custom stores opt in only after implementing that
-    /// invariant; opaque application-record support alone is insufficient.
-    fn supports_root_retention(&self) -> bool {
-        false
-    }
+    /// Return the guarantees this store provides for its lifetime.
+    /// Wrappers must forward the inner capabilities and the operations they
+    /// advertise, including checked commits for stores that support records.
+    fn capabilities(&self) -> MetadataCapabilities;
 
     /// Where this store keeps locally verified facts, if it keeps any.
     ///
@@ -704,14 +713,6 @@ pub trait MetadataStore: Send + Sync {
     /// [`RepositoryLease::process_local`]. There is deliberately no default,
     /// so a wrapper cannot silently drop a shared store's exclusion.
     async fn try_collection_lease(&self) -> Result<Option<RepositoryLease>, MetadataError>;
-
-    /// Whether commits and snapshots preserve [`MetadataMutation`]'s physical
-    /// payload catalog witness.
-    /// Repository construction reads this capability once to select its
-    /// publication strategy; it must remain stable for the backend's lifetime.
-    /// Wrappers must forward it: answering `false` for a coordinating store
-    /// would publish records without their payload catalog.
-    fn coordinates_payload_catalog(&self) -> bool;
 
     /// Open one immutable, internally consistent snapshot.
     async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError>;
@@ -928,15 +929,12 @@ impl MetadataStore for MemoryMetadataStore {
     async fn try_collection_lease(&self) -> Result<Option<RepositoryLease>, MetadataError> {
         Ok(Some(RepositoryLease::process_local()))
     }
-    fn coordinates_payload_catalog(&self) -> bool {
-        false
-    }
-    fn supports_metadata_records(&self) -> bool {
-        true
-    }
-
-    fn supports_root_retention(&self) -> bool {
-        true
+    fn capabilities(&self) -> MetadataCapabilities {
+        MetadataCapabilities {
+            records: true,
+            root_retention: true,
+            coordinates_payload_catalog: false,
+        }
     }
     fn verification_facts(&self) -> Option<Arc<dyn VerificationFacts>> {
         Some(self.facts.clone())
