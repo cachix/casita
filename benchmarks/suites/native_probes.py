@@ -21,6 +21,10 @@ PROBES = {
     "raw-blob-closures": "repository::closure_benchmarks::benchmark_raw_blob_closures",
     "s3wal-checkpoint-memory": "metadata::s3wal::experiments::benchmark_checkpoint_memory",
     "s3wal-checkpoint-replay": "metadata::s3wal::experiments::benchmark_checkpoint_replay",
+    "s3wal-checkpoint-s3": "metadata::s3wal::tests::benchmark_checkpoint_s3",
+    "s3wal-collection-dense": "metadata::s3wal::experiments::benchmark_dense_collection",
+    "s3wal-collection-sparse": "metadata::s3wal::experiments::benchmark_sparse_collection",
+    "s3wal-publication-isolated": "repository::s3wal_publication_benchmark::benchmark_s3wal_publication_isolated",
     "s3wal-checkpoint-traversal": "metadata::s3wal::experiments::benchmark_checkpoint_traversal",
     "s3wal-publication-checkpoints": "repository::s3wal_publication_benchmark::benchmark_s3wal_publication_checkpoints",
     "rooting-verification": "repository::rooting_benchmark::benchmark_rooting_verification",
@@ -242,10 +246,6 @@ def check_checkpoint_reads(metrics, case, reads, gets):
         raise common.BenchmarkError(f"expected {reads} s3wal reads and {gets} GETs for {case}")
     check_shard_counts(metrics, case, reads, gets)
 
-def check_shard_counts(metrics, case, reads, gets):
-    if metrics.get(case + "_shard_reads") != reads or metrics.get(case + "_shard_gets") != gets:
-        raise common.BenchmarkError(f"expected {reads} s3wal reads and {gets} GETs for {case}")
-
 def check_memory_case(metrics, case, reads, gets, records, links):
     check_checkpoint_reads(metrics, case, reads, gets)
     if (metrics.get(case + "_peak_records") != records or
@@ -261,6 +261,10 @@ def check_publication_case(metrics, prefix, phases):
                 metrics.get(f"{prefix}_{phase}_shard_puts") != 0 for phase in phases)):
         raise common.BenchmarkError(f"missing or invalid checkpoint case: {prefix}")
 
+def check_shard_counts(metrics, case, reads, gets):
+    if metrics.get(case + "_shard_reads") != reads or metrics.get(case + "_shard_gets") != gets:
+        raise common.BenchmarkError(f"expected {reads} s3wal reads and {gets} GETs for {case}")
+
 def validate_checkpoint_memory(metrics):
     if (metrics.get("memory_validated") != 1 or
             metrics.get("largest_shard_bytes", 0) <= 8 * 1024**2 or
@@ -271,6 +275,9 @@ def validate_checkpoint_memory(metrics):
         reads, gets, records = checkpoint_order_counts(shards, count, order, phase)
         check_memory_case(metrics, case, reads, gets, records, 64)
     for links in (1, 64):
+        for iteration in range(2):
+            for projection in ("bits", "checked"):
+                check_memory_case(metrics, f"projection_{links}_{iteration}_{projection}", 1, 0, 0, links)
         for budget, walk_peak in WALK_PEAKS.items():
             retain_peak = 960 if links == 1 else RETAIN_LONG_PEAKS[budget]
             check_memory_case(metrics, f"walk_{links}_links_{budget}_mib", 16, 0, walk_peak, links)
@@ -322,6 +329,18 @@ def validate_checkpoint_replay(metrics):
                         metrics[case + "_shard_gets"] or metrics[case + "_shard_reads"] != (2 if commits == 1 and count == 513 else commits)):
                     raise common.BenchmarkError(f"invalid s3wal replay case: {case}")
 
+def validate_checkpoint_s3(metrics):
+    if metrics.get("s3_validated") != 1 or metrics.get("s3_working_bytes", 0) <= 0:
+        raise common.BenchmarkError("incomplete S3 checkpoint fixture")
+    for width in (1, 2, 3, 4, 5, 8):
+        for phase in ("cold", "repeat"):
+            check_checkpoint_reads(metrics, f"s3_off_{width}_{phase}", width, width)
+    for size, gets in (("half", 8), ("short", 8), ("full", 0)):
+        check_checkpoint_reads(metrics, f"s3_{size}_8_cold", 8, 8)
+        check_checkpoint_reads(metrics, f"s3_{size}_8_repeat", 8, gets)
+    for case in ("s3_uneven", "s3_slow_first", "s3_slow_last"):
+        check_checkpoint_reads(metrics, case, 8, 8)
+
 def validate_checkpoint_traversal(metrics):
     if metrics.get("traversal_validated") != 1:
         raise common.BenchmarkError("incomplete s3wal traversal probe")
@@ -341,6 +360,24 @@ def validate_checkpoint_traversal(metrics):
     # At 2,048 retained objects a single dense scan replaces sparse 1,024-key pages.
     for count in (1023, 1024, 1025, 2047, 2048, 2049):
         check_checkpoint_reads(metrics, f"retain_{count}", 2 if 1024 < count < 2048 else 1, 0)
+
+def validate_isolated(metrics, probe):
+    if probe == "s3wal-publication-isolated":
+        prefix = "s3wal_b512_warm"
+        check_publication_case(metrics, prefix, ("before", "after"))
+        check_checkpoint_reads(metrics, prefix + "_before", 0, 0)
+        check_checkpoint_reads(metrics, prefix + "_after", 1, 0)
+        phases = ("coordination_wait", "snapshot", "validation", "payload_prepare", "state_commit", "payload_finish")
+        for part in ("before", "after"):
+            if any(f"{prefix}_{part}_phase_{phase}_nanos" not in metrics for phase in phases):
+                raise common.BenchmarkError(f"incomplete isolated publication phases: {part}")
+    else:
+        if metrics.get("collection_validated") != 1:
+            raise common.BenchmarkError("invalid isolated retention")
+        if probe == "s3wal-collection-dense":
+            check_checkpoint_reads(metrics, "retain_2048", 1, 0)
+        else:
+            check_checkpoint_reads(metrics, "retain_2047", 2, 0)
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -396,6 +433,10 @@ def main(argv=None):
             if args.probe == "raw-blob-closures" and not any(key.startswith("s3wal_") for key in metrics):
                 raise common.BenchmarkError("raw-blob-closures probe binary lacks the s3 feature: "
                                             "no s3wal case ran")
+            if args.probe == "s3wal-checkpoint-s3":
+                validate_checkpoint_s3(metrics)
+            if args.probe in ("s3wal-collection-dense", "s3wal-collection-sparse", "s3wal-publication-isolated"):
+                validate_isolated(metrics, args.probe)
             if args.probe == "s3wal-checkpoint-memory":
                 validate_checkpoint_memory(metrics)
             if args.probe == "s3wal-checkpoint-replay":

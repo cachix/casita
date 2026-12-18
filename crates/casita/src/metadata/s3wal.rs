@@ -3861,6 +3861,14 @@ mod tests {
         )
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "run through benchmark run s3wal-checkpoint-s3 with rustfs on PATH"]
+    async fn benchmark_checkpoint_s3() {
+        let _lock = rustfs_test_lock().lock().await;
+        let server = Rustfs::start();
+        experiments::cold_reads(rustfs_storage(&server).await).await;
+    }
+
     async fn rustfs_repository(
         storage: Arc<dyn object_store::ObjectStore>,
         prefix: &str,
