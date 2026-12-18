@@ -183,6 +183,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   Format checks reuse the first slice and look up any links beyond it.
   Failed batches retry in link order so a later read error cannot mask
   an earlier missing link.
+- Walks keep queued records and witnesses for the next frontier, charging
+  each key and link against `SpillLimits::max_memory_objects`. A held
+  child keeps its first parent and queue position. Beyond the budget a
+  walk can read targets again.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;

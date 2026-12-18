@@ -44,6 +44,14 @@ struct Lookups {
 struct CountingSnapshot {
     inner: Arc<dyn MetadataSnapshot>,
     lookups: Mutex<Lookups>,
+    unavailable: Option<ObjectKey>,
+    watched: Option<ObjectKey>,
+    contacts: Mutex<usize>,
+    contact_limit: Option<usize>,
+    unreadable_witness: Option<ObjectKey>,
+    omit_record: Option<ObjectKey>,
+    #[cfg(feature = "s3")]
+    ownership: Option<Mutex<LinkOwnership>>,
 }
 
 impl CountingSnapshot {
@@ -51,6 +59,14 @@ impl CountingSnapshot {
         Self {
             inner,
             lookups: Mutex::default(),
+            unavailable: None,
+            watched: None,
+            contacts: Mutex::default(),
+            contact_limit: None,
+            unreadable_witness: None,
+            omit_record: None,
+            #[cfg(feature = "s3")]
+            ownership: None,
         }
     }
 
@@ -71,6 +87,9 @@ impl MetadataSnapshot for CountingSnapshot {
 
     async fn object(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, MetadataError> {
         self.count(|lookups| &mut lookups.single);
+        if self.unavailable.as_ref() == Some(key) {
+            return Err(MetadataError::Corruption("unreadable target".into()));
+        }
         self.inner.object(key).await
     }
 
@@ -79,7 +98,20 @@ impl MetadataSnapshot for CountingSnapshot {
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
         self.count(|lookups| &mut lookups.records);
-        self.inner.object_batch(keys).await
+        if self
+            .unavailable
+            .as_ref()
+            .is_some_and(|key| keys.contains(key))
+        {
+            return Err(MetadataError::Corruption("unreadable target".into()));
+        }
+        let mut records = self.inner.object_batch(keys).await?;
+        if let Some(key) = &self.omit_record
+            && let Some(index) = keys.iter().position(|k| k == key)
+        {
+            records.remove(index);
+        }
+        Ok(records)
     }
 
     async fn validated_closures(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, MetadataError> {
@@ -104,7 +136,63 @@ impl MetadataSnapshot for CountingSnapshot {
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
         self.count(|lookups| &mut lookups.witnessed);
+        if let Some(key) = &self.watched {
+            let mut contacts = self.contacts.lock().unwrap();
+            *contacts += keys.iter().filter(|candidate| *candidate == key).count();
+            if self.contact_limit.is_some_and(|limit| *contacts > limit) {
+                return Err(MetadataError::Corruption("repeated target lookup".into()));
+            }
+        }
+
+        if self
+            .unreadable_witness
+            .as_ref()
+            .is_some_and(|key| keys.contains(key))
+        {
+            return Err(MetadataError::Corruption("unreadable witness".into()));
+        }
+        if self
+            .unavailable
+            .as_ref()
+            .is_some_and(|key| keys.contains(key))
+        {
+            return Err(MetadataError::Corruption("unreadable target".into()));
+        }
+        #[cfg(feature = "s3")]
+        if let Some(ownership) = &self.ownership {
+            let mut found = self.inner.witnessed_object_batch(keys).await?;
+            ownership.lock().unwrap().observe(&mut found);
+            return Ok(found);
+        }
         self.inner.witnessed_object_batch(keys).await
+    }
+}
+
+// ObjectRecord exposes weak links to the s3wal test tracker under this feature.
+#[cfg(feature = "s3")]
+#[derive(Default)]
+struct LinkOwnership {
+    links: Vec<std::sync::Weak<[ObjectKey]>>,
+    before_read: Vec<usize>,
+    links_before_read: Vec<usize>,
+}
+
+#[cfg(feature = "s3")]
+impl LinkOwnership {
+    fn observe(&mut self, batch: &mut [Option<WitnessedClosureRecord>]) {
+        self.links.retain(|links| links.strong_count() > 0);
+        self.before_read.push(self.links.len());
+        self.links_before_read
+            .push(self.links.iter().map(|links| links.as_ptr().len()).sum());
+        for found in batch.iter_mut().flatten() {
+            // The memory store owns its records. Give the walk its own
+            // decoded arrays so only its references affect these counts.
+            let record = ObjectRecord::decode(&found.record().encode()).unwrap();
+            if !record.links().is_empty() {
+                self.links.push(record.weak_links());
+            }
+            *found = WitnessedClosureRecord::new(record, found.witness());
+        }
     }
 }
 
@@ -148,23 +236,27 @@ async fn assert_grouped_target_reads(children: Children) {
     session.publish_unrooted(staged).await.unwrap();
 
     let objects = 1 + SUBDIRECTORIES + distinct.len();
-    // Frontiers: the root; 256 subdirectories; the last 44 and the first
-    // 212 file links; the remaining 88 file links. Target reads: the root's
+    // Only the root is read as a frontier key: every other object arrives
+    // with its parent's targets. Target reads, with witnesses: the root's
     // 300 links, then one per frontier holding subdirectories.
     let (status, lookups) = walk_counting(&repository, &root_key, ClosureAudit::Incremental).await;
     assert_eq!(status, ClosureStatus::Complete { objects });
     assert_eq!(
         lookups,
         Lookups {
-            records: 3,
-            witnessed: if matches!(children, Children::Shared) {
-                3
-            } else {
-                4
-            },
+            witnessed: 1 + 3,
             ..Lookups::default()
         }
     );
+    // A tight in-memory budget holds fewer records, so the walk reads more
+    // of them again and reaches the same verdict.
+    let tight = repository.clone().with_spill_limits(SpillLimits {
+        max_memory_objects: 16,
+        ..SpillLimits::default()
+    });
+    let (status, held) = walk_counting(&tight, &root_key, ClosureAudit::Incremental).await;
+    assert_eq!(status, ClosureStatus::Complete { objects });
+    assert!(held.witnessed > lookups.witnessed, "{held:?}");
     // An exhaustive audit reads records alone and also verifies every file,
     // which has no targets to read.
     let (status, lookups) = walk_counting(&repository, &root_key, ClosureAudit::Exhaustive).await;
@@ -172,11 +264,7 @@ async fn assert_grouped_target_reads(children: Children) {
     assert_eq!(
         lookups,
         Lookups {
-            records: if matches!(children, Children::Shared) {
-                6
-            } else {
-                7
-            },
+            records: 1 + 3,
             ..Lookups::default()
         }
     );
@@ -240,6 +328,33 @@ fn set(name: &str, target: &ObjectKey) -> RootChange {
     }
 }
 
+async fn siblings_missing_shared_file(repository: &MemoryRepository) -> (ObjectKey, ObjectKey) {
+    let session = repository.mutation_session().await.unwrap();
+    let mut entries = Vec::new();
+    let mut staged = Vec::new();
+    for name in ["left", "right"] {
+        let parent = Directory::try_from_iter([(component(name), file(b"shared"))]).unwrap();
+        entries.push((
+            component(name),
+            Node::Directory {
+                digest: parent.digest(),
+                size: parent.size(),
+            },
+        ));
+        staged.push(session.stage_directory(&parent).await.unwrap());
+    }
+    let root = session
+        .stage_directory(&Directory::try_from_iter(entries).unwrap())
+        .await
+        .unwrap();
+    let key = root.record().key().clone();
+    let first = root.record().links()[0].clone();
+    staged.push(root);
+    session.publish_unrooted(staged).await.unwrap();
+
+    (key, first)
+}
+
 /// Walk one committed closure incrementally, counting the lookups it issues.
 async fn walk_counting(
     repository: &MemoryRepository,
@@ -294,6 +409,47 @@ async fn witnessed<PS, SS: MetadataStore>(
 ) -> Vec<bool> {
     let snapshot = repository.metadata().snapshot().await.unwrap();
     snapshot.validated_closures(keys).await.unwrap()
+}
+
+#[tokio::test]
+async fn carried_targets_keep_their_stored_witnesses() {
+    let repository = memory_repository();
+    let session = repository.mutation_session().await.unwrap();
+    let blob = session.stage_blob(b"beneath a witness").await.unwrap();
+    let child = Directory::try_from_iter([(component("f"), file(b"beneath a witness"))]).unwrap();
+    let parent = Directory::try_from_iter([(
+        component("child"),
+        Node::Directory {
+            digest: child.digest(),
+            size: child.size(),
+        },
+    )])
+    .unwrap();
+    let child = session.stage_directory(&child).await.unwrap();
+    let child_key = child.record().key().clone();
+    session
+        .publish_closures(vec![blob, child], BTreeSet::from([child_key.clone()]))
+        .await
+        .unwrap();
+    let parent = session.stage_directory(&parent).await.unwrap();
+    let parent_key = parent.record().key().clone();
+    session.publish_unrooted(vec![parent]).await.unwrap();
+
+    // The child's record and witness arrive with the parent's targets, so
+    // the walk settles at the child without another read.
+    let (status, lookups) =
+        walk_counting(&repository, &parent_key, ClosureAudit::Incremental).await;
+    assert_eq!(status, ClosureStatus::Complete { objects: 2 });
+    assert_eq!(
+        lookups,
+        Lookups {
+            witnessed: 2,
+            ..Lookups::default()
+        }
+    );
+    // An audit carries records without witnesses and reads beneath.
+    let (status, _) = walk_counting(&repository, &parent_key, ClosureAudit::Exhaustive).await;
+    assert_eq!(status, ClosureStatus::Complete { objects: 3 });
 }
 
 #[cfg(feature = "s3")]
@@ -378,6 +534,45 @@ async fn duplicate_entries_verify_against_one_link() {
 }
 
 #[tokio::test]
+async fn earlier_missing_link_precedes_a_later_frontier_witness_error() {
+    let repository = memory_repository();
+    let (root, first) = siblings_missing_shared_file(&repository).await;
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    let record = snapshot.inner.object(&root).await.unwrap().unwrap();
+    snapshot.unreadable_witness = Some(record.links()[1].clone());
+    let status = verify_closure_with(
+        repository.closure_verifier(),
+        &snapshot,
+        &BTreeMap::new(),
+        &root,
+        None,
+        ClosureAudit::Incremental,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status,
+        ClosureStatus::Missing {
+            from: Some(first),
+            missing: ObjectKey::blob(blob_id(b"shared")),
+        }
+    );
+}
+
+#[tokio::test]
+async fn incomplete_snapshot_batches_report_corruption() {
+    let repository = memory_repository();
+    let key = ObjectKey::blob(blob_id(b"omitted"));
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    snapshot.omit_record = Some(key.clone());
+    assert!(matches!(
+        closure::checked_object_batch(&snapshot, &[key]).await,
+        Err(MetadataError::Corruption(_))
+    ));
+}
+
+#[tokio::test]
 async fn link_views_answer_only_for_links_and_look_up_past_their_prefix() {
     let repository = memory_repository();
     let session = repository.mutation_session().await.unwrap();
@@ -443,6 +638,77 @@ async fn link_views_answer_only_for_links_and_look_up_past_their_prefix() {
 }
 
 #[tokio::test]
+async fn missing_direct_target_precedes_an_unreadable_later_target() {
+    let repository = memory_repository();
+    let session = repository.mutation_session().await.unwrap();
+    let directory = Directory::try_from_iter([
+        (component("a"), file(b"absent")),
+        (component("b"), file(b"unavailable")),
+    ])
+    .unwrap();
+    let root = session.stage_directory(&directory).await.unwrap();
+    let key = root.record().key().clone();
+    let links = root.record().links().to_vec();
+    session.publish_unrooted(vec![root]).await.unwrap();
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    for position in [1, 0] {
+        snapshot.unavailable = Some(links[position].clone());
+        let status = verify_closure_with(
+            repository.closure_verifier(),
+            &snapshot,
+            &BTreeMap::new(),
+            &key,
+            None,
+            ClosureAudit::Incremental,
+            None,
+        )
+        .await;
+        if position == 1 {
+            assert_eq!(
+                status.unwrap(),
+                ClosureStatus::Missing {
+                    from: Some(key.clone()),
+                    missing: links[0].clone(),
+                }
+            );
+        } else {
+            assert!(matches!(
+                status,
+                Err(RepositoryError::Metadata(MetadataError::Corruption(_)))
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_link_precedes_a_later_siblings_spill_failure() {
+    let repository = memory_repository();
+    let (root, first) = siblings_missing_shared_file(&repository).await;
+    // Only the reached set fills: it holds the root and both parents.
+    // Inserting the second parent fails before its links can be checked.
+    let limited = repository.clone().with_spill_limits(SpillLimits {
+        max_memory_objects: 3,
+        max_spill_bytes: 1,
+    });
+    assert_eq!(
+        limited.verify_closure_incremental(&root).await.unwrap(),
+        ClosureStatus::Missing {
+            from: Some(first),
+            missing: ObjectKey::blob(blob_id(b"shared")),
+        }
+    );
+    publish_blobs(&repository, &[b"shared".to_vec()]).await;
+    let error = limited.verify_closure_incremental(&root).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RepositoryError::Payload(crate::error::Error::LimitExceeded(_))
+        ),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn publication_reads_staged_targets_of_committed_directories() {
     let repository = memory_repository();
     let session = repository.mutation_session().await.unwrap();
@@ -487,6 +753,48 @@ async fn publication_reads_staged_targets_of_committed_directories() {
 }
 
 #[tokio::test]
+async fn reread_siblings_report_the_first_parent_of_a_missing_link() {
+    let repository = memory_repository();
+    let (key, first) = siblings_missing_shared_file(&repository).await;
+    // Each parent costs two keys. Below four, at least one parent is
+    // resolved again, even though both name the same target.
+    for budget in [1, 3, 4, 5] {
+        let limited = repository.clone().with_spill_limits(SpillLimits {
+            max_memory_objects: budget,
+            ..SpillLimits::default()
+        });
+        let snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+        let mut peaks = closure::TraversalPeaks::default();
+        let mut verifier = limited.closure_verifier();
+        verifier.peaks = Some(&mut peaks);
+        let status = verify_closure_with(
+            verifier,
+            &snapshot,
+            &BTreeMap::new(),
+            &key,
+            None,
+            ClosureAudit::Incremental,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(peaks.carried_records, budget / 2);
+        assert_eq!(peaks.carried_keys, 2 * (budget / 2));
+        assert_eq!(peaks.queued, 2);
+        assert_eq!(peaks.target_slots, 2);
+        let lookups = snapshot.lookups();
+        assert_eq!(
+            status,
+            ClosureStatus::Missing {
+                from: Some(first.clone()),
+                missing: ObjectKey::blob(blob_id(b"shared")),
+            }
+        );
+        assert_eq!(lookups.witnessed, 3 + usize::from(budget < 4));
+    }
+}
+
+#[tokio::test]
 async fn sibling_directories_read_independent_targets_together() {
     assert_grouped_target_reads(Children::Independent).await;
 }
@@ -494,6 +802,61 @@ async fn sibling_directories_read_independent_targets_together() {
 #[tokio::test]
 async fn sibling_directories_read_shared_targets_together() {
     assert_grouped_target_reads(Children::Shared).await;
+}
+
+#[tokio::test]
+async fn speculative_witness_failure_waits_for_the_child_frontier() {
+    let repository = memory_repository();
+    let session = repository.mutation_session().await.unwrap();
+    let mut bodies = [b"left".as_slice(), b"right"];
+    bodies.sort_by_key(|body| ObjectKey::blob(blob_id(body)));
+    let directory = session.stage_directory(&files(&bodies)).await.unwrap();
+    let root = directory.record().key().clone();
+    let first = session.stage_blob(bodies[0]).await.unwrap();
+    let unreadable = first.record().key().clone();
+    session
+        .publish_unrooted(vec![directory, first])
+        .await
+        .unwrap();
+
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    snapshot.unreadable_witness = Some(unreadable);
+    let status = verify_closure_with(
+        repository.closure_verifier(),
+        &snapshot,
+        &BTreeMap::new(),
+        &root,
+        None,
+        ClosureAudit::Incremental,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        status,
+        ClosureStatus::Missing {
+            from: Some(root.clone()),
+            missing: ObjectKey::blob(blob_id(bodies[1])),
+        }
+    );
+    // Once both records exist, the broken witness must still surface.
+    let second = session.stage_blob(bodies[1]).await.unwrap();
+    session.publish_unrooted(vec![second]).await.unwrap();
+    snapshot.inner = repository.metadata().snapshot().await.unwrap();
+    let result = verify_closure_with(
+        repository.closure_verifier(),
+        &snapshot,
+        &BTreeMap::new(),
+        &root,
+        None,
+        ClosureAudit::Incremental,
+        None,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(RepositoryError::Metadata(MetadataError::Corruption(_)))
+    ));
 }
 
 #[tokio::test]
@@ -537,14 +900,15 @@ async fn wide_directories_check_targets_in_bounded_slices() {
             objects: CLOSURE_TARGETS + 2
         }
     );
-    // Two slices of targets; the directory format finds the first slice's
-    // records already read and looks up the one link beyond it.
+    // The directory, then two slices of targets. The directory format
+    // finds the first slice's records already read and looks up the one
+    // link beyond it; the walk holds those records for the file frontiers
+    // and reads only that last file again.
     assert_eq!(
         lookups,
         Lookups {
             single: 1,
-            records: 2,
-            witnessed: 1 + (CLOSURE_TARGETS + 1).div_ceil(CLOSURE_FRONTIER),
+            witnessed: 1 + 2 + 1,
             ..Lookups::default()
         }
     );

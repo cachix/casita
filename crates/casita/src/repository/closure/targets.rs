@@ -4,9 +4,11 @@ use std::ops::Range;
 
 use super::*;
 
-/// The records of an object's leading links.
+/// The records of an object's leading links, each with the stored closure
+/// witness the walk reads for it.
 pub(super) struct LeadingTargets<'a> {
     pub(super) records: &'a [Option<ObjectRecord>],
+    pub(super) witnesses: &'a [ClosureWitness],
 }
 
 /// The direct-target records of consecutive frontier objects, read together.
@@ -17,6 +19,8 @@ pub(super) struct TargetGroup {
     /// What each covered position's targets resolved to, in frontier order.
     spans: Vec<TargetSpan>,
     records: Vec<Option<ObjectRecord>>,
+    /// The stored closure witness beside each record.
+    witnesses: Vec<ClosureWitness>,
 }
 
 /// What one frontier object's direct targets resolved to.
@@ -45,6 +49,7 @@ impl TargetGroup {
         match &self.spans[position - self.first] {
             TargetSpan::Present(span) => Ok(LeadingTargets {
                 records: &self.records[span.clone()],
+                witnesses: &self.witnesses[span.clone()],
             }),
             TargetSpan::Missing(missing) => Err(missing),
             TargetSpan::Unread => unreachable!("only covered positions have records"),
@@ -53,10 +58,12 @@ impl TargetGroup {
 
     /// Read the targets of the object at `first`, and of the objects after it
     /// that `reads_targets` expects the walk to verify, in one lookup of at
-    /// most [`CLOSURE_TARGETS`] keys.
+    /// most [`CLOSURE_TARGETS`] keys. Targets resolve as the walk would
+    /// resolve them in a frontier, witnesses included.
     pub(super) async fn read(
         snapshot: &dyn MetadataSnapshot,
         overlay: &BTreeMap<ObjectKey, ObjectRecord>,
+        audit: ClosureAudit,
         frontier: &[Option<ObjectRecord>],
         first: usize,
         reads_targets: impl Fn(usize) -> bool,
@@ -67,7 +74,7 @@ impl TargetGroup {
                 .map_or(&[][..], ObjectRecord::links)
         };
         if first + 1 == frontier.len() || links(first).len() > CLOSURE_TARGETS {
-            return Self::read_one(snapshot, overlay, first, links(first)).await;
+            return Self::read_one(snapshot, overlay, audit, first, links(first)).await;
         }
         let mut keys = Vec::new();
         let mut covered = Vec::new();
@@ -84,11 +91,7 @@ impl TargetGroup {
             keys.extend_from_slice(targets);
             covered.push(Some(start..keys.len()));
         }
-        let result = if keys.is_empty() {
-            Ok(Vec::new())
-        } else {
-            overlay_records(snapshot, overlay, &keys).await
-        };
+        let result = resolve_frontier(snapshot, overlay, &keys, audit).await;
         let found = match result {
             Ok(found) => found,
             // Speculative reads for later siblings cannot decide this
@@ -115,12 +118,13 @@ impl TargetGroup {
     async fn read_one(
         snapshot: &dyn MetadataSnapshot,
         overlay: &BTreeMap<ObjectKey, ObjectRecord>,
+        audit: ClosureAudit,
         first: usize,
         links: &[ObjectKey],
     ) -> Result<Self, MetadataError> {
         let mut leading = Vec::new();
         for (index, slice) in links.chunks(CLOSURE_TARGETS).enumerate() {
-            let found = match overlay_records(snapshot, overlay, slice).await {
+            let found = match resolve_frontier(snapshot, overlay, slice, audit).await {
                 Ok(found) => found,
                 Err(_) => {
                     let remaining = &links[index * CLOSURE_TARGETS..];
@@ -148,7 +152,7 @@ impl TargetGroup {
         overlay: &BTreeMap<ObjectKey, ObjectRecord>,
         first: usize,
         links: &[ObjectKey],
-        leading: Vec<Option<ObjectRecord>>,
+        leading: Vec<Option<WitnessedClosureRecord>>,
     ) -> Result<Self, MetadataError> {
         for link in links {
             if overlay_record(snapshot, overlay, link).await?.is_none() {
@@ -163,13 +167,27 @@ impl TargetGroup {
         ))
     }
 
-    /// A group over resolved targets.
-    fn resolved(first: usize, spans: Vec<TargetSpan>, found: Vec<Option<ObjectRecord>>) -> Self {
-        let records = found;
+    /// A group over resolved targets, keeping each record's witness beside it.
+    fn resolved(
+        first: usize,
+        spans: Vec<TargetSpan>,
+        found: Vec<Option<WitnessedClosureRecord>>,
+    ) -> Self {
+        let mut records = Vec::with_capacity(found.len());
+        let mut witnesses = Vec::with_capacity(found.len());
+        for found in found {
+            witnesses.push(
+                found
+                    .as_ref()
+                    .map_or(ClosureWitness::Absent, WitnessedClosureRecord::witness),
+            );
+            records.push(found.map(WitnessedClosureRecord::into_record));
+        }
         Self {
             first,
             spans,
             records,
+            witnesses,
         }
     }
 

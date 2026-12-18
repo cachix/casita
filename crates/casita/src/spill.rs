@@ -251,6 +251,12 @@ impl SpillArea {
         self.directory.clone().unwrap_or_else(std::env::temp_dir)
     }
 
+    /// Entries one structure may hold in memory, as for the structures that
+    /// spill past it.
+    pub(crate) fn memory_objects(&self) -> usize {
+        self.limits.max_memory_objects
+    }
+
     pub(crate) fn metrics(&self) -> SpillMetrics {
         self.budget.metrics()
     }

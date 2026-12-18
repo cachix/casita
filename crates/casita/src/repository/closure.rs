@@ -47,6 +47,8 @@ pub enum ClosureStatus {
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct TraversalPeaks {
+    pub(super) carried_records: usize,
+    pub(super) carried_keys: usize,
     pub(super) queued: usize,
     pub(super) target_slots: usize,
 }
@@ -324,6 +326,7 @@ async fn walk_closures<PS: BlobStore>(
     let mut proved = Vec::new();
     let mut reachable = SpillSet::new(area.clone(), "closure");
     let mut queue = TraversalQueue::new(area.clone());
+    let mut carried = CarriedRecords::new(area.memory_objects());
     for root in roots {
         queue.push((None, root.clone())).await?;
     }
@@ -332,6 +335,8 @@ async fn walk_closures<PS: BlobStore>(
         // their largest between frontiers.
         #[cfg(test)]
         if let Some(peaks) = peaks.as_deref_mut() {
+            peaks.carried_records = peaks.carried_records.max(carried.records.len());
+            peaks.carried_keys = peaks.carried_keys.max(carried.keys);
             peaks.queued = peaks.queued.max(queue.len());
         }
         // Resolve a whole frontier per state call. Asking for one record at a
@@ -362,7 +367,7 @@ async fn walk_closures<PS: BlobStore>(
                 .pending_insertions(keys.clone(), MembershipCheck::BeforeLookup)
                 .await?;
             // The pending keys form an ordered subsequence. Match each
-            // to its first parent, preserving input order.
+            // to its first parent, keeping carried records aligned.
             let mut next = insertions.keys().iter().peekable();
             let fresh = keys
                 .iter()
@@ -371,11 +376,17 @@ async fn walk_closures<PS: BlobStore>(
             pending = Some(insertions);
             fresh
         };
-        let unread = keys
-            .iter()
-            .zip(&fresh)
-            .filter_map(|(key, fresh)| fresh.then_some(key.clone()))
-            .collect::<Vec<_>>();
+        // Keys whose records arrived with their parents' targets are not
+        // read again.
+        let mut found = Vec::with_capacity(keys.len());
+        let mut unread = Vec::new();
+        for (position, key) in keys.iter().enumerate() {
+            let held = carried.remove(key);
+            if fresh[position] && held.is_none() {
+                unread.push(key.clone());
+            }
+            found.push(held);
+        }
         // A failed read may belong to a later sibling. Keep the successful
         // batch path intact and isolate the failing slot only on error.
         let mut resolution = Ok(());
@@ -420,15 +431,21 @@ async fn walk_closures<PS: BlobStore>(
         };
         let mut records = Vec::with_capacity(keys.len());
         let mut settled = Vec::with_capacity(keys.len());
-        for (fresh, key) in fresh.iter().zip(&keys) {
+        for ((found, fresh), key) in found.into_iter().zip(&fresh).zip(&keys) {
             if !fresh {
                 records.push(None);
                 settled.push(false);
                 continue;
             }
-            let Some(found) = read.next() else {
-                debug_assert!(resolution.is_err());
-                break;
+            let found = match found {
+                Some(held) => Some(held),
+                None => {
+                    let Some(record) = read.next() else {
+                        debug_assert!(resolution.is_err());
+                        break;
+                    };
+                    record
+                }
             };
             let proved = match (&mut proofs, proven.as_deref()) {
                 (Some(proofs), _) => proofs.next().expect("one proof per fresh key"),
@@ -503,7 +520,8 @@ async fn walk_closures<PS: BlobStore>(
 
             if !targets.covers(position) {
                 // Assignment would retain the old group's decoded links
-                // throughout the next lookup.
+                // throughout the next lookup. Queued records have their own
+                // references in the carry set.
                 drop(targets);
                 // Which frontier objects will have their direct targets read, so that
                 // consecutive ones share a lookup. A position the walk ends up
@@ -515,7 +533,8 @@ async fn walk_closures<PS: BlobStore>(
                     })
                 };
                 targets =
-                    TargetGroup::read(snapshot, overlay, &records, position, reads_targets).await?;
+                    TargetGroup::read(snapshot, overlay, audit, &records, position, reads_targets)
+                        .await?;
                 #[cfg(test)]
                 if let Some(peaks) = peaks.as_deref_mut() {
                     peaks.target_slots = peaks.target_slots.max(targets.slots());
@@ -551,10 +570,18 @@ async fn walk_closures<PS: BlobStore>(
                     reason: error.to_string(),
                 });
             }
-            for target in record.links() {
+            for (position, target) in record.links().iter().enumerate() {
+                // A held record already has an earlier position in the
+                // queue. Keep that parent for deterministic diagnostics.
+                if carried.records.contains_key(target) {
+                    continue;
+                }
                 queue
                     .push((Some(record.key().clone()), target.clone()))
                     .await?;
+                if let Some(Some(found)) = leading.records.get(position) {
+                    carried.offer(target, found, leading.witnesses[position]);
+                }
             }
             // Later lookups only inspect the unprocessed suffix.
             records[position] = None;
@@ -578,6 +605,50 @@ async fn walk_closures<PS: BlobStore>(
     Ok(ClosureStatus::Complete {
         objects: reachable.len(),
     })
+}
+
+/// Records the walk read with their parents' targets, held until a frontier
+/// pops their keys.
+///
+/// Each held record counts its own key and its links against a budget of
+/// `SpillLimits::max_memory_objects`, the bound each of the walk's spilling
+/// structures keeps in memory. Past it, a target is read again when its key
+/// is popped.
+struct CarriedRecords {
+    records: HashMap<ObjectKey, WitnessedClosureRecord>,
+    /// Keys the held records occupy, each record's own and its links.
+    keys: usize,
+    budget: usize,
+}
+
+impl CarriedRecords {
+    fn new(budget: usize) -> Self {
+        Self {
+            records: HashMap::new(),
+            keys: 0,
+            budget,
+        }
+    }
+
+    /// Hold a queued target's record, if it fits the budget.
+    fn offer(&mut self, key: &ObjectKey, record: &ObjectRecord, witness: ClosureWitness) {
+        let keys = 1 + record.links().len();
+        if self.keys + keys <= self.budget {
+            self.records.insert(
+                key.clone(),
+                WitnessedClosureRecord::new(record.clone(), witness),
+            );
+            self.keys += keys;
+        }
+    }
+
+    /// Take the record held for a popped key. Every queued key is popped, so
+    /// nothing outlives its walk's queue.
+    fn remove(&mut self, key: &ObjectKey) -> Option<WitnessedClosureRecord> {
+        let held = self.records.remove(key)?;
+        self.keys -= 1 + held.record().links().len();
+        Some(held)
+    }
 }
 
 pub(super) struct RepositoryDirectLinkView<'a, PS> {
