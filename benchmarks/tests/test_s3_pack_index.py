@@ -6,7 +6,7 @@ from benchmarks.suites.pack import s3_index as s3_pack_index
 class S3PackIndexTests(unittest.TestCase):
     def test_metrics_require_state_seeded_cold_and_warm_hits(self):
         text = (
-            "pack-count 3\n"
+            "pack-count 3\nimport-pin-gets 1\nimport-pin-puts 12\n"
             "cold-wall-nanos 20\ncold-command-nanos 24\n"
             "cold-first-snapshot-nanos 4\ncold-repeat-snapshot-nanos 2\n"
             "cold-payload-open-nanos 12\n"
@@ -79,6 +79,8 @@ class S3PackIndexTests(unittest.TestCase):
             },
         )
         invalid = (
+            ("import-pin-puts 12", "import-pin-puts 0"),
+            ("import-pin-gets 1", ""),
             ("warm-footer-range-requests 0", "warm-footer-range-requests 1"),
             ("warm-list-requests 0", "warm-list-requests 1"),
             ("warm-index-pointer-requests 0", "warm-index-pointer-requests 1"),
@@ -92,6 +94,8 @@ class S3PackIndexTests(unittest.TestCase):
     def test_report_groups_repetitions(self):
         metrics = {
             "pack_count": 4,
+            "import_pin_gets": 2,
+            "import_pin_puts": 14,
             "cold_wall_nanos": 20_000_000,
             "warm_wall_nanos": 10_000_000,
             "warm_command_nanos": 13_000_000,
@@ -175,6 +179,7 @@ class S3PackIndexTests(unittest.TestCase):
             "| 32 | 16 MiB | 32 | 4.0 KiB | 1 | 4 | 4.2 KiB | 7.000 ms | 2.000 ms | 1.000 ms | 4.5 KiB | 0.500 ms | 0.250 ms | 0.300 ms | 0.200 ms |",
             report,
         )
+        self.assertIn("| 32 | 16 MiB | 2 | 14 |", report)
         self.assertIn("Overall status: **passed**", report)
         self.assertIn("| 32 | 16 MiB | 3 | 0 | 1 | 2 | 1 | 1 |", report)
 

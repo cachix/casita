@@ -10,7 +10,10 @@ struct Counts {
     write_bytes: AtomicU64,
 }
 
+#[derive(Default)]
 struct Counted {
+    queue: EditQueue<u64>,
+    versioned: bool,
     state: tokio::sync::Mutex<PinInventory>,
     counts: Counts,
 }
@@ -18,6 +21,10 @@ struct Counted {
 #[async_trait]
 impl Backend for Counted {
     type Version = u64;
+
+    async fn edit(&self, operation: Operation) -> Result<Outcome, MetadataError> {
+        optimistic_edit(self, Some(&self.queue), operation).await
+    }
 
     async fn load(&self) -> Result<(PinInventory, u64), MetadataError> {
         let state = self.state.lock().await;
@@ -33,7 +40,7 @@ impl Backend for Counted {
         &self,
         expected: u64,
         state: PinInventory,
-    ) -> Result<bool, MetadataError> {
+    ) -> Result<Exchange<u64>, MetadataError> {
         let bytes = codec::encode(&state)?;
         self.counts.puts.fetch_add(1, Ordering::Relaxed);
         self.counts
@@ -41,10 +48,12 @@ impl Backend for Counted {
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let mut current = self.state.lock().await;
         if current.revision != expected {
-            return Ok(false);
+            return Ok(Exchange::Conflict);
         }
         *current = codec::decode(&bytes)?;
-        Ok(true)
+        Ok(Exchange::Committed(
+            self.versioned.then_some((state, current.revision)),
+        ))
     }
 }
 
@@ -57,8 +66,8 @@ async fn benchmark_remote_pin_cost() {
         for resources in [7, 8, 9, 64] {
             for batch in [1, 8] {
                 let store = Counted {
-                    state: Default::default(),
-                    counts: Counts::default(),
+                    versioned: true,
+                    ..Default::default()
                 };
                 let mut tokens = Vec::new();
                 for _ in 0..writers {
@@ -94,13 +103,14 @@ async fn benchmark_remote_pin_cost() {
                 }
                 assert!(store.state.lock().await.pins.is_empty());
                 let expected = (writers * (2 + resources.div_ceil(batch))) as u64;
-                assert_eq!(store.counts.gets.load(Ordering::Relaxed), expected);
+                let gets = store.counts.gets.load(Ordering::Relaxed);
+                assert_eq!(gets, 1);
                 assert_eq!(store.counts.puts.load(Ordering::Relaxed), expected);
                 println!(
                     "remote_pin_cost_sample {}",
                     serde_json::json!({
                         "writers": writers, "resources": resources, "batch": batch,
-                        "gets": expected, "puts": expected,
+                        "gets": gets, "puts": expected,
                         "read_bytes": store.counts.read_bytes.load(Ordering::Relaxed),
                         "write_bytes": store.counts.write_bytes.load(Ordering::Relaxed),
                         "correctness": "production codec roundtrip; complete inventory; release",
@@ -108,5 +118,36 @@ async fn benchmark_remote_pin_cost() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn only_confirmed_versions_can_save_a_get() {
+    for versioned in [false, true] {
+        let store = Counted {
+            versioned,
+            ..Default::default()
+        };
+        let token = store
+            .register(DataPin {
+                scope: PinScope::Staging,
+                catalog: None,
+                resources: BTreeSet::new(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.counts.gets.load(Ordering::Relaxed), 1);
+        store.release(&token).await.unwrap();
+        assert_eq!(
+            store.counts.gets.load(Ordering::Relaxed),
+            if versioned { 1 } else { 2 }
+        );
+        assert_eq!(store.counts.puts.load(Ordering::Relaxed), 2);
+        assert!(store.inventory().await.unwrap().pins.is_empty());
+        assert_eq!(
+            store.counts.gets.load(Ordering::Relaxed),
+            if versioned { 2 } else { 3 }
+        );
     }
 }
