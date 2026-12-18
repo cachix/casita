@@ -518,7 +518,7 @@ async fn witness_changes(shards: &ObjectShardStorage, links: u32) {
     }
 }
 
-const LOOKUP_BUDGETS_MIB: &[u64] = &[16];
+const LOOKUP_BUDGETS_MIB: &[u64] = &[8, 16, 32, 64];
 const PARENTS: u32 = 8192;
 
 /// One short list and seven long lists per group. Both selections touch the

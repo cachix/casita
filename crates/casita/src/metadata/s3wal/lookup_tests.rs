@@ -1,5 +1,114 @@
 // Included in s3wal::tests to share the checkpoint fixtures.
 
+#[tokio::test]
+async fn decoded_groups_release_shared_links_before_the_next_shard() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "shared-links".into(), 0);
+    let mut state = StateData::empty().unwrap();
+    let mut children = Vec::new();
+    for index in 8..520 {
+        let child = logical_record(index);
+        children.push(child.key().clone());
+        state.objects.insert(child.key().clone(), child);
+    }
+    let mut parents = Vec::new();
+    for index in 0..8 {
+        let base = logical_record(index);
+        parents.push(base.key().clone());
+        let parent =
+            ObjectRecord::new(base.key().clone(), base.payload(), 4, children.clone()).unwrap();
+        let shard = encode_object_shard(&[StoredObject::unvalidated(parent)]).unwrap();
+        shards.put(&shard).await.unwrap();
+        append_object_shard_reference(Arc::make_mut(&mut state.base_objects), shard.reference);
+    }
+
+    let bytes = state.base_objects.objects[0].encoded_bytes;
+    let mut tracker = DecodedRecordTracker::default();
+    for (budget, peak) in [(bytes - 1, 1), (2 * bytes, 2)] {
+        shards.reset_stats();
+        tracker
+            .measure(
+                budget,
+                validate_root_closures_sharded(&shards, &state, &parents, &BTreeSet::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(shards.stats().get_requests, 8);
+        assert_eq!(tracker.peak(), peak);
+        assert_eq!(tracker.peak_links(), peak * children.len());
+    }
+
+    // Omit the children. Collection must check the first group before
+    // fetching the rest of this page, even when its first shard is oversized.
+    let mutation = MetadataMutation::install_retained_objects(parents.into_iter().collect());
+    let retained = mutation.retained_objects().unwrap();
+    shards.reset_stats();
+    let result = tracker
+        .measure(
+            bytes - 1,
+            collect_sparse_retained_shards(&shards, &state, retained.as_ref()),
+        )
+        .await;
+    assert!(matches!(result, Err(MetadataError::InvalidRetainedSet(_))));
+    assert_eq!(shards.stats().get_requests, 1);
+    assert_eq!(tracker.peak(), 1);
+}
+
+#[test]
+fn object_lookup_budget_charges_each_unshadowed_shard_once_per_group() {
+    let mut state = StateData::empty().unwrap();
+    let shards = (1..=3)
+        .map(|start| {
+            let entries = [start * 10, start * 10 + 1]
+                .map(|index| StoredObject::unvalidated(logical_record(index)));
+            encode_object_shard(&entries).unwrap().reference
+        })
+        .collect::<Vec<_>>();
+    let first = shards[0].encoded_bytes;
+    let both = first + shards[1].encoded_bytes;
+    state.base_objects = Arc::new(StateShardMap {
+        objects: shards,
+        object_count: 6,
+        ..StateShardMap::default()
+    });
+    let shadow = logical_record(30);
+    state.objects.insert(shadow.key().clone(), shadow);
+
+    // Missing and shadowed keys may precede or follow an oversized shard.
+    let keys = [0, 30, 10, 11, 11, 30, 15, 20, 10, 21, 31]
+        .map(|index| logical_record(index).key().clone());
+    let prefix = |max_shard_bytes| {
+        ObjectLookupBudget {
+            max_shard_bytes,
+            ..ObjectLookupBudget::STANDARD
+        }
+        .group(&state, keys.iter())
+        .count()
+    };
+    assert_eq!(prefix(first - 1), 7);
+    assert_eq!(prefix(first), 7);
+    assert_eq!(prefix(both - 1), 7);
+    assert_eq!(prefix(both), 10);
+    assert_eq!(prefix(u64::MAX), keys.len());
+}
+
+#[test]
+fn object_lookup_budget_caps_even_missing_keys() {
+    let state = StateData::empty().unwrap();
+    let record = logical_record(0);
+    let keys = std::iter::repeat(record.key());
+    assert_eq!(
+        ObjectLookupBudget::STANDARD
+            .group(&state, keys.clone())
+            .count(),
+        512
+    );
+    assert_eq!(
+        ObjectLookupBudget::COLLECTION.group(&state, keys).count(),
+        1024
+    );
+}
+
 async fn malformed_checkpoint(directory: &tempfile::TempDir) -> S3WalSnapshot {
     let storage =
         Arc::new(object_store::local::LocalFileSystem::new_with_prefix(directory.path()).unwrap());

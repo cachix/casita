@@ -23,11 +23,12 @@ use super::closure::{ClosureWitness, WitnessedClosureRecord};
 #[cfg(test)]
 use super::s3wal_shard::MAX_STATE_MAP_BYTES;
 #[cfg(test)]
-use super::s3wal_shard::decoded_records::DecodedRecordTracker;
+use super::s3wal_shard::decoded_records::{DecodedRecordTracker, LOOKUP_BUDGET_BYTES};
 use super::s3wal_shard::{
     CheckedClosureWitness, DEFAULT_OBJECT_SHARD_TARGET_BYTES, DEFAULT_ROOT_SHARD_TARGET_BYTES,
-    DEFAULT_SHARD_CACHE_BYTES, ObjectShardStorage, Projection, StateShardMap, StoredObject,
-    decode_state_shard_map, encode_object_shard, encode_root_shard, encode_state_shard_map,
+    DEFAULT_SHARD_CACHE_BYTES, ObjectShardRef, ObjectShardStorage, Projection, StateShardMap,
+    StoredObject, decode_state_shard_map, encode_object_shard, encode_root_shard,
+    encode_state_shard_map,
 };
 use super::{
     CommitResult, MetadataError, MetadataMutation, MetadataSnapshot, MetadataStore, RETAINED_PAGE,
@@ -1939,10 +1940,13 @@ async fn apply_delta(
         ));
     }
     let generation = next_generation(state.generation)?;
-    for records in delta.objects.chunks(OBJECT_LOOKUP_BATCH) {
-        let keys = records.iter().map(ObjectRecord::key).collect::<Vec<_>>();
+    let mut records = delta.objects.iter();
+    while records.len() != 0 {
+        let keys = ObjectLookupBudget::STANDARD
+            .group(state, records.clone().map(ObjectRecord::key))
+            .collect::<Vec<_>>();
         let found = lookup_state_objects::<ObjectRecord>(shards, state, &keys).await?;
-        for (record, prefetched) in records.iter().zip(found) {
+        for (record, prefetched) in records.by_ref().take(keys.len()).zip(found) {
             state
                 .insert_object(Cow::Borrowed(record), prefetched.as_ref(), generation)
                 .map_err(|key| {
@@ -2178,15 +2182,21 @@ async fn collect_sparse_retained_shards(
         if page.is_empty() {
             break;
         }
-        let keys = page.iter().collect::<Vec<_>>();
-        let found = lookup_state_objects::<StoredObject>(shards, state, &keys).await?;
-        for (key, stored) in page.iter().zip(found) {
-            let stored = stored.ok_or_else(|| {
-                MetadataError::InvalidRetainedSet(format!("unknown retained key {key}"))
-            })?;
-            validate_retained_links(retained, &stored.record).await?;
-            push_object_shard_entry(shards, &mut map, &mut pending, &mut pending_bytes, stored)
-                .await?;
+        let mut remaining = page.as_slice();
+        while !remaining.is_empty() {
+            let keys = ObjectLookupBudget::COLLECTION
+                .group(state, remaining.iter())
+                .collect::<Vec<_>>();
+            remaining = &remaining[keys.len()..];
+            let found = lookup_state_objects::<StoredObject>(shards, state, &keys).await?;
+            for (key, stored) in keys.into_iter().zip(found) {
+                let stored = stored.ok_or_else(|| {
+                    MetadataError::InvalidRetainedSet(format!("unknown retained key {key}"))
+                })?;
+                validate_retained_links(retained, &stored.record).await?;
+                push_object_shard_entry(shards, &mut map, &mut pending, &mut pending_bytes, stored)
+                    .await?;
+            }
         }
     }
     pager.validate_count()?;
@@ -2205,11 +2215,16 @@ async fn insert_mutation_objects(
     let mut inserted = 0;
     let mut objects = objects.into_iter();
     while objects.len() != 0 {
-        let count = objects.len().min(OBJECT_LOOKUP_BATCH);
-        let keys = objects.as_slice()[..count]
-            .iter()
-            .map(|object| object.record().key())
+        let keys = ObjectLookupBudget::STANDARD
+            .group(
+                state,
+                objects
+                    .as_slice()
+                    .iter()
+                    .map(|object| object.record().key()),
+            )
             .collect::<Vec<_>>();
+        let count = keys.len();
         let found = lookup_state_objects::<ObjectRecord>(shards, state, &keys).await?;
         for (verified, prefetched) in objects.by_ref().take(count).zip(found) {
             let record = Cow::Owned(verified.into_record());
@@ -2364,6 +2379,62 @@ async fn lookup_state_object(
     Ok(found.map(|stored| stored.with_witness(state.witness(key))))
 }
 
+/// Bound internal full-record lookups by the distinct checkpoint shards
+/// they touch. A single shard can exceed the budget on its own.
+#[derive(Clone, Copy)]
+struct ObjectLookupBudget {
+    max_keys: usize,
+    max_shard_bytes: u64,
+}
+
+impl ObjectLookupBudget {
+    const STANDARD: Self = Self {
+        max_keys: OBJECT_LOOKUP_BATCH,
+        max_shard_bytes: 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES,
+    };
+    const COLLECTION: Self = Self {
+        max_keys: RETAINED_PAGE,
+        ..Self::STANDARD
+    };
+
+    fn group<'a>(
+        self,
+        state: &StateData,
+        keys: impl Iterator<Item = &'a ObjectKey>,
+    ) -> impl Iterator<Item = &'a ObjectKey> {
+        let max_shard_bytes = self.max_shard_bytes;
+        #[cfg(test)]
+        let max_shard_bytes = LOOKUP_BUDGET_BYTES
+            .try_with(|&bytes| bytes)
+            .unwrap_or(max_shard_bytes);
+        let mut remaining = max_shard_bytes;
+        let mut current: Option<&ObjectShardRef> = None;
+        let mut previous = BTreeSet::new();
+        keys.take(self.max_keys).take_while(move |&key| {
+            // Stay allocation-free for a run of keys in one shard.
+            if state.base_objects.objects.len() <= 1
+                || current.is_some_and(|shard| &shard.first <= key && key <= &shard.last)
+            {
+                return true;
+            }
+            let Some(shard) = state.base_objects.object_shard(key) else {
+                return true;
+            };
+            if previous.contains(&shard.first) || state.objects.contains_key(key) {
+                return true;
+            }
+            if let Some(last) = current.replace(shard) {
+                if shard.encoded_bytes > remaining {
+                    return false;
+                }
+                previous.insert(&last.first);
+            }
+            remaining = remaining.saturating_sub(shard.encoded_bytes);
+            true
+        })
+    }
+}
+
 /// A key absent from the in-memory state, to be resolved from the
 /// checkpoint's object shards into slot `slot` of a batch result.
 struct PendingLookup<'a> {
@@ -2500,7 +2571,9 @@ async fn validate_root_closures_sharded(
 ) -> Result<(), MetadataError> {
     let mut walk = super::closure::ClosureWalk::new(named, newly_validated);
     loop {
-        let keys = walk.queued().take(OBJECT_LOOKUP_BATCH).collect::<Vec<_>>();
+        let keys = ObjectLookupBudget::STANDARD
+            .group(state, walk.queued())
+            .collect::<Vec<_>>();
         if keys.is_empty() {
             break;
         }
