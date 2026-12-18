@@ -1568,6 +1568,7 @@ async fn cached_measurement_skips_generation_but_fences_partial_facts() {
         assert!(cached.stats().association_hit);
         assert_eq!(cached.nar_sha256(), report.nar_sha256());
         assert_eq!(facts.generations.load(Ordering::SeqCst), 0);
+        drop(cached);
 
         facts.reads.store(0, Ordering::SeqCst);
         facts.invalidate_on.store(invalidate_on, Ordering::SeqCst);
@@ -1593,6 +1594,12 @@ async fn cached_measurement_skips_generation_but_fences_partial_facts() {
             assert!(cached.is_none());
         }
         assert!(facts.other.requires_native_audit().await.unwrap());
+        drop(measured);
+        drop(reader);
+        drop(report);
+        drop(other);
+        drop(repo);
+        crate::flush_repository_leases().await.unwrap();
     }
 }
 
@@ -1746,6 +1753,10 @@ async fn concurrent_local_intake_drains_stages_before_directory_publication() {
             .await
             .unwrap();
         assert_eq!(scrub.nar_sha256(), report.nar_sha256());
+        drop(scrub);
+        drop(report);
+        drop(repo);
+        crate::flush_repository_leases().await.unwrap();
     }
 }
 
@@ -1805,6 +1816,8 @@ async fn packed_outboard_roots_survive_reopen_and_collection() {
             remaining.is_empty(),
             "unreachable packed outboards remained: {remaining:?}"
         );
+        drop(repo);
+        crate::flush_repository_leases().await.unwrap();
     }
 }
 
@@ -1990,5 +2003,7 @@ async fn repeated_nar_intake_reports_maintenance_syncs() {
         drop(held);
         crate::flush_repository_leases().await.unwrap();
         repo.collect().await.unwrap();
+        drop(repo);
+        crate::flush_repository_leases().await.unwrap();
     }
 }
