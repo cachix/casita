@@ -23,6 +23,10 @@ class AllSuiteTests(unittest.TestCase):
         arguments = runner.suite_arguments("rooting-verification", pathlib.Path("/binaries"), "standard", 1)
         self.assertNotIn("--rooting-groups", arguments)
         entry, = [entry for entry in cli.entrypoints() if entry["id"] == "rooting-verification"]
+        boundaries = entry["boundaries"]
+        self.assertEqual(boundaries["roots"], [1, 4, 6, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513])
+        self.assertEqual(boundaries["spill_memory_objects"],
+                         [31, 32, 33, 64, 259, 260, 261, 511, 512, 1024, 1025, 1279, 1280, 1281])
         self.assertEqual(entry["default_arguments"], ["--probe", "rooting-verification"])
 
     def test_s3wal_checkpoint_probe_builds_and_receives_the_library_probe(self):
@@ -52,6 +56,8 @@ class AllSuiteTests(unittest.TestCase):
         traversal = entries["s3wal-checkpoint-traversal"]["boundaries"]
         self.assertEqual(traversal["buffer_capacity_bytes_from_exact"], [-1, 0])
         self.assertEqual(traversal["walk_widths"], [511, 512, 513, 8192])
+        self.assertEqual(traversal["interleaved_witness_keys"],
+                         [511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097])
         self.assertEqual(traversal["retained_objects"], [1023, 1024, 1025, 2047, 2048, 2049])
 
     def test_git_closure_import_builds_and_receives_its_integration_probe(self):

@@ -72,7 +72,9 @@ def rooting_case_valid(metrics, case):
         return False
     if "_nested_" in case:
         records = metrics.get(case + "_peak_records", 0)
-        if not 0 < records <= metrics.get(case + "_peak_links", 0):
+        links = metrics.get(case + "_peak_links", 0)
+        max_records, max_links = ROOTING_PEAK_LIMITS[case]
+        if not (0 < records <= max_records and records <= links <= max_links):
             return False
     elif case + "_nanos" not in metrics:
         return False
@@ -130,6 +132,60 @@ def rooting_cases(group):
         return [rooting_case(512, "independent", links, backend="sqlite") for links in (1, 64)]
     raise ValueError(group)
 
+# Exact logical reads and storage GETs for deterministic checkpoint layouts.
+ROOTING_READS = {
+    **{rooting_case(roots, children, 1): (reads, 0)
+       for roots, reads in ((1, 3), (255, 3), (256, 3), (257, 5), (511, 5), (512, 5), (513, 8))
+       for children in ("independent", "shared")},
+    **{rooting_case(roots, "independent", links): (reads, 0)
+       for (roots, links), reads in zip(ROOTING_WIDE, (3, 4, 10, 13, 10, 12), strict=True)},
+    **{rooting_case(roots, "independent", links, witness="witnessed"): (reads, 0)
+       for roots, links, reads in ((1, 1, 2), (512, 1, 3), (512, 64, 3))},
+    **{rooting_case(512, "independent", 1, spill=budget): (reads, 0)
+       for budget, reads in ((64, 7), (511, 6), (512, 5), (1024, 5), (1025, 5))},
+    **{rooting_case(4, "independent", 64, spill=budget): (3, 0) for budget in (259, 260, 261)},
+    **{rooting_case(4, "shared", 64, spill=budget): (4, 0) for budget in (31, 32, 33)},
+    **{rooting_case(1, "nested", width, corpus=4): (reads, 0)
+       for width, reads in ((255, 4), (256, 4), (257, 5), (4095, 33), (4096, 34), (4097, 39))},
+    **{rooting_case(1, "nested", 256, corpus=4, spill=budget): (reads, 0)
+       for budget, reads in ((1279, 5), (1280, 4), (1281, 4))},
+    **{rooting_case(roots, children, 64, corpus=roots * 64): (reads, 0)
+       for roots, independent, common in ((63, 10, 10), (65, 11, 11), (127, 18, 11), (129, 19, 12))
+       for children, reads in (("independent", independent), ("common63", common), ("shared", 3))},
+    **{rooting_case(64, children, 64, corpus=4096): (3 if children == "shared" else 10, 0)
+       for children in ("independent", "common1", "common32", "common63", "shared", "sliding")},
+    **{rooting_case(128, children, 64): (reads, 0)
+       for children, reads in (("independent", 18), ("common1", 18), ("common32", 14),
+                               ("common63", 11), ("shared", 3), ("sliding", 15))},
+    rooting_case(1, "nested", 128, corpus=128, spill=1024): (5, 0),
+    rooting_case(1, "nested", 128, corpus=128): (4, 0),
+    rooting_case(1, "nested_independent", 128, corpus=16384, spill=1024): (96, 0),
+    rooting_case(1, "nested_independent", 128, corpus=16384): (35, 0),
+    rooting_case(6, "nested", 2048, corpus=4): (98, 0),
+    rooting_case(256, "independent", 64): (34, 0),
+    rooting_case(256, "shared", 64): (3, 0),
+    rooting_case(512, "independent", 1, backend="s3wal_reopened"): (5, 1),
+    rooting_case(512, "independent", 64, backend="s3wal_reopened"): (68, 3),
+    rooting_case(512, "independent", 1, traversal=1023): (9, 0),
+    rooting_case(512, "independent", 1, traversal=1024): (5, 0),
+    rooting_case(512, "independent", 64): (68, 0),
+    rooting_case(512, "shared", 64): (5, 0),
+    rooting_case(512, "independent", 1, corpus=131072): (17, 0),
+    rooting_case(512, "independent", 1, corpus=131072, backend="s3wal_reopened"): (17, 8),
+}
+
+# Upper bounds on live nonempty link arrays and their combined link counts.
+# A wide directory retains its leading slice while reading the next one.
+ROOTING_PEAK_LIMITS = {
+    **{rooting_case(1, "nested", width, corpus=4): (width + 1, width * 5)
+       for width in (255, 256, 257, 4095, 4096)},
+    **{rooting_case(1, "nested", 256, corpus=4, spill=budget): (257, 1280)
+       for budget in (1279, 1280, 1281)},
+    rooting_case(1, "nested", 4097, corpus=4): (4099, 20489),
+    rooting_case(6, "nested", 2048, corpus=4): (12290, 53248),
+    **{case: (129, 16512) for case in rooting_cases("fanout")},
+}
+
 def rooting_groups(value):
     groups = tuple(value.split(","))
     if not groups or len(set(groups)) != len(groups) or any(group not in ROOTING_GROUPS for group in groups):
@@ -179,8 +235,12 @@ def checkpoint_order_counts(shards, count, order, phase):
     return 4 + leaf + splits, 4 + leaf, peaks[count]
 
 def check_checkpoint_reads(metrics, case, reads, gets):
-    if (not checkpoint_metrics_complete(metrics, case) or
-            metrics[case + "_shard_reads"] != reads or metrics[case + "_shard_gets"] != gets):
+    if not checkpoint_metrics_complete(metrics, case):
+        raise common.BenchmarkError(f"expected {reads} s3wal reads and {gets} GETs for {case}")
+    check_shard_counts(metrics, case, reads, gets)
+
+def check_shard_counts(metrics, case, reads, gets):
+    if metrics.get(case + "_shard_reads") != reads or metrics.get(case + "_shard_gets") != gets:
         raise common.BenchmarkError(f"expected {reads} s3wal reads and {gets} GETs for {case}")
 
 def check_memory_case(metrics, case, reads, gets, records, links):
@@ -232,8 +292,10 @@ def validate_checkpoint_publication(metrics, corpora):
                 shards = S3WAL_CORPUS_SHARDS[corpus]
                 check_checkpoint_reads(metrics, prefix + "_after", shards, shards if cold else 0)
                 check_checkpoint_reads(metrics, prefix + "_republish", shards, 0)
-                # Rooting also includes repository verification, whose batching can vary.
-                if metrics[prefix + "_rooting_shard_reads"] < 1 or metrics[prefix + "_rooting_shard_gets"]:
+                # Publication and republication already warmed the reopened handle.
+                if corpus == 512:
+                    check_checkpoint_reads(metrics, prefix + "_rooting", 5, 0)
+                elif metrics[prefix + "_rooting_shard_reads"] < 1 or metrics[prefix + "_rooting_shard_gets"]:
                     raise common.BenchmarkError(f"expected cached rooting reads for {prefix}")
         if 8080 in corpora and 8081 in corpora:
             if (metrics[f"s3wal_c8080_{temperature}_checkpoint_commits"] != 1 or
@@ -269,6 +331,10 @@ def validate_checkpoint_traversal(metrics):
     for count in S3WAL_CHECKPOINT_BATCHES:
         for links in (1, 64):
             check_checkpoint_reads(metrics, f"witness_{count}_links_{links}", (count + 511) // 512, 0)
+    # Each complete 1,024-key window has one 512-key batch per shard.
+    for count, reads in ((511, 2), (512, 2), (513, 3), (1023, 2), (1024, 2),
+                         (1025, 4), (4095, 8), (4096, 8), (4097, 9)):
+        check_checkpoint_reads(metrics, f"witness_interleaved_{count}", reads, 0)
     # At 2,048 retained objects a single dense scan replaces sparse 1,024-key pages.
     for count in (1023, 1024, 1025, 2047, 2048, 2049):
         check_checkpoint_reads(metrics, f"retain_{count}", 2 if 1024 < count < 2048 else 1, 0)
@@ -340,6 +406,8 @@ def main(argv=None):
                     for case in rooting_cases(group):
                         if not rooting_case_valid(metrics, case):
                             raise common.BenchmarkError(f"missing or invalid rooting case: {case}")
+                        if not case.startswith("rooting_sqlite_"):
+                            check_shard_counts(metrics, case, *ROOTING_READS[case])
             samples.append({"status": "ok", "implementation": "casita", "operation": args.probe,
                 "repetition": repetition, **timing, "metrics": metrics, "stdout": output})
     common.write_atomic(args.output, json.dumps({"schema_version": 1,

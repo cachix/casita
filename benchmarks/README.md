@@ -210,7 +210,9 @@ of a missing leaf, adds that leaf to the overlay, then times a complete walk.
 The same command times snapshot witness lookups for 511, 512 and 513 parents
 sharing one or 64 leaves. Every third parent has a stored witness. The probe
 checks every result in order and separately checks duplicate keys, a missing
-key, an overlay record and a witness added in the overlay.
+key, an overlay record and a witness added in the overlay. A second layout
+alternates keys between two shards around 512, 1,024 and 4,096 keys to
+check how many shard reads each sorted window requires.
 
 Collection retains evenly spaced records from 4,096 around the 1,024-key
 page size and the half-live threshold. A full read checks the retained
@@ -318,7 +320,8 @@ blob witnesses. fsck must report exactly the unlinked blobs. s3wal cases
 report logical shard accesses, storage GETs and bytes, and reject shard
 writes or checkpoints during the timed publication. Peak RSS covers the
 whole process, so select groups to compare memory. The smoke profile skips
-`links` and `large`. Run it with `benchmark all --suites rooting-verification`.
+`links`, `large` and `fanout`. Run every group with
+`benchmark all --profile standard --suites rooting-verification`.
 
 ## Concurrent publication
 
