@@ -238,8 +238,9 @@ each in key order and in round-robin shard order. Three parent shards fit
 1,024 and 1,025 parents to cross one and two 512-key windows. Each
 operation starts with a fresh 8 MiB cache that can hold one parent shard.
 The runner checks exact reads, GETs and peak decoded records. An ordered
-batch split inside a shard can read it again from cache. Interleaved
-windows revisit the first shard after eviction, requiring another GET.
+batch split inside a shard can read it again from cache. An interleaved
+window starts at the high end when that shard is resident. The 1,024 and
+1,025 parent cases each need seven parent GETs.
 A walk also reads the shared leaf shard.
 
 The synthetic `compare_*` cases exercise insertion lookups for existing
@@ -288,7 +289,7 @@ The S3 probe starts a temporary RustFS server from `PATH`. It fetches one
 record per shard at widths 1, 2, 3, 4, 5 and 8. At eight shards it repeats
 the same request with no cache, half capacity, one byte below the working
 set and exact capacity. Each shard is fetched once on a cold pass. A repeat
-must issue eight, eight, eight or zero GETs respectively.
+must issue eight, four, one or zero GETs respectively.
 
 The uniform shards hold 512 records each. Three additional passes disable
 the cache and fetch eight shards holding 512, 64, 256, 128, 32, 384, 192

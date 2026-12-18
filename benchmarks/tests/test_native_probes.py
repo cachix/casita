@@ -26,7 +26,7 @@ print("test result: ok. 1 passed; 0 failed;")
 class NativeProbeTests(unittest.TestCase):
     def test_checkpoint_s3_requires_all_passes_and_exact_reads(self):
         metrics = {"s3_validated": 1, "s3_working_bytes": 8192}
-        for size, repeat in (("off", 8), ("half", 8), ("short", 8), ("full", 0)):
+        for size, repeat in (("off", 8), ("half", 4), ("short", 1), ("full", 0)):
             for width in ((1, 2, 3, 4, 5, 8) if size == "off" else (8,)):
                 for phase in ("cold", "repeat"):
                     case = f"s3_{size}_{width}_{phase}"
@@ -43,7 +43,7 @@ class NativeProbeTests(unittest.TestCase):
             del broken[field]
             with self.subTest(missing=field), self.assertRaises(suite.common.BenchmarkError):
                 suite.validate_checkpoint_s3(broken)
-        for field, value in (("s3_half_8_repeat_shard_gets", 4), ("s3_short_8_repeat_shard_gets", 1),
+        for field, value in (("s3_half_8_repeat_shard_gets", 8), ("s3_short_8_repeat_shard_gets", 8),
                              ("s3_full_8_repeat_shard_gets", 8), ("s3_short_8_cold_shard_gets", 2),
                              ("s3_off_5_cold_shard_reads", 2), ("s3_uneven_shard_reads", 9),
                              ("s3_slow_first_shard_gets", 7), ("s3_slow_last_shard_reads", 0)):
@@ -290,7 +290,7 @@ class NativeProbeTests(unittest.TestCase):
             ordered = {511: (4, 4, 4, 384), 512: (4, 4, 4, 384), 513: (4, 5, 4, 385),
                        1024: (4, 4, 4, 512), 1025: (6, 6, 4, 512)}
             interleaved = {511: (4, 4, 4, 384), 512: (4, 4, 4, 384), 513: (5, 5, 5, 384),
-                           1024: (8, 8, 8, 384), 1025: (9, 9, 9, 384)}
+                           1024: (8, 8, 7, 384), 1025: (9, 9, 7, 384)}
             for order, wide in (("ordered", ordered), ("interleaved", interleaved)):
                 cases = {"3_shards": (3, 3, 3, 48), "4_shards": (4, 4, 4, 36)}
                 cases.update({f"4_shards_{count}_parents": values for count, values in wide.items()})
@@ -305,6 +305,8 @@ class NativeProbeTests(unittest.TestCase):
                                dict(walk_ordered_4_shards_1025_parents_peak_links=65536),
                                dict(compare_ordered_4_shards_513_parents_shard_gets=5),
                                dict(walk_interleaved_4_shards_1024_parents_shard_reads=10),
+                               dict(compare_interleaved_4_shards_1024_parents_shard_gets=8),
+                               dict(compare_interleaved_4_shards_1025_parents_shard_gets=9),
                                dict(walk_interleaved_4_shards_512_parents_peak_records=512,
                                     walk_interleaved_4_shards_512_parents_peak_links=32768),
                                dict(walk_64_links_16_mib_peak_records=512, walk_64_links_16_mib_peak_links=32768),
