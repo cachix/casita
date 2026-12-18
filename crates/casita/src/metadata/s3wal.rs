@@ -2941,15 +2941,19 @@ fn s3wal_error(error: s3wal::Error) -> MetadataError {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/rustfs/server.rs"]
+mod rustfs_server;
+
+#[cfg(test)]
 mod tests {
     include!("s3wal/coordination_tests.rs");
     use super::*;
     use futures::TryStreamExt;
-    use std::io::{Cursor, Read, Seek, SeekFrom, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::process::{Child, Command, Stdio};
+    use rustfs_server::Rustfs;
+    use std::io::Cursor;
+    use std::net::{TcpListener, UdpSocket};
     use std::sync::OnceLock;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     async fn verified_blob(bytes: &[u8]) -> crate::VerifiedObject {
         use crate::format::{FormatLimits, FormatRegistry};
@@ -3029,120 +3033,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn rustfs_port_stays_reserved_during_tcp_handoff() {
+        let reservation = rustfs_server::reserve_port();
+        let address = reservation.local_addr().unwrap();
+
+        // TCP is available to the child, but another fixture cannot take
+        // the matching reservation while the child starts.
+        let _listener = TcpListener::bind(address).unwrap();
+        assert!(matches!(
+            UdpSocket::bind(address).unwrap_err().kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+        ));
+        drop(reservation);
+        UdpSocket::bind(address).unwrap();
+    }
+
     fn rustfs_test_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
-    struct Rustfs {
-        _data: tempfile::TempDir,
-        log: tempfile::NamedTempFile,
-        child: Child,
-        address: SocketAddr,
-    }
-
-    impl Rustfs {
-        fn log_tail(log: &tempfile::NamedTempFile) -> String {
-            let read = || -> std::io::Result<Vec<u8>> {
-                let mut file = log.reopen()?;
-                let length = file.metadata()?.len();
-                file.seek(SeekFrom::Start(length.saturating_sub(64 * 1024)))?;
-                let mut bytes = Vec::new();
-                file.take(64 * 1024).read_to_end(&mut bytes)?;
-                Ok(bytes)
-            };
-            match read() {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(error) => format!("could not read RustFS log: {error}"),
-            }
-        }
-
-        fn ready(address: SocketAddr) -> bool {
-            let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(100))
-            else {
-                return false;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            if stream
-                .write_all(
-                    b"GET /minio/health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                )
-                .is_err()
-            {
-                return false;
-            }
-            let mut response = [0_u8; 32];
-            stream
-                .read(&mut response)
-                .is_ok_and(|read| response[..read].starts_with(b"HTTP/1.1 200"))
-        }
-
-        fn start() -> Self {
-            let data = tempfile::tempdir().unwrap();
-            let log = tempfile::NamedTempFile::new().unwrap();
-            let address = TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            let console_address = TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            let mut child = Command::new("rustfs")
-                .arg("server")
-                .arg(data.path())
-                .arg("--address")
-                .arg(address.to_string())
-                .arg("--console-address")
-                .arg(console_address.to_string())
-                .env("RUSTFS_ACCESS_KEY", "minio")
-                .env("RUSTFS_SECRET_KEY", "minio123")
-                .env("RUSTFS_OBS_LOG_STDOUT_ENABLED", "true")
-                .env("RUSTFS_OBS_LOGGER_LEVEL", "info")
-                .env_remove("RUSTFS_OBS_LOG_DIRECTORY")
-                .stdout(Stdio::from(log.as_file().try_clone().unwrap()))
-                .stderr(Stdio::from(log.as_file().try_clone().unwrap()))
-                .spawn()
-                .expect("rustfs from devenv.nix must start");
-            // A cold start on Windows runners can take well over ten seconds;
-            // readiness returns as soon as the server answers.
-            let deadline = Instant::now() + Duration::from_secs(60);
-            while Instant::now() < deadline {
-                if Self::ready(address) {
-                    return Self {
-                        _data: data,
-                        log,
-                        child,
-                        address,
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "rustfs did not become ready on {address} within sixty seconds\n{}",
-                Self::log_tail(&log)
-            );
-        }
-
-        fn endpoint(&self) -> String {
-            format!("http://{}", self.address)
-        }
-    }
-
-    impl Drop for Rustfs {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            if std::thread::panicking() {
-                eprintln!(
-                    "RustFS server log (last 64 KiB):\n{}",
-                    Self::log_tail(&self.log)
-                );
-            }
-        }
     }
 
     async fn rustfs_storage(rustfs: &Rustfs) -> Arc<dyn object_store::ObjectStore> {

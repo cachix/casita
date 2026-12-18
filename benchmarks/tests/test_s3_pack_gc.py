@@ -1,4 +1,6 @@
+import errno
 import pathlib
+import socket
 import tempfile
 import unittest
 from unittest import mock
@@ -19,21 +21,87 @@ class S3PackGcTests(unittest.TestCase):
                 mock.patch.object(s3_pack_gc.time, 'monotonic', side_effect=[0,0,11]), \
                 mock.patch.object(s3_pack_gc.time, 'sleep'), \
                 mock.patch.object(s3_pack_gc.urllib.request, 'urlopen', side_effect=[URLError('warming'),ready]):
-            server = s3_pack_gc.Rustfs(pathlib.Path(temporary)/'rustfs', 12345, 12346)
+            server = s3_pack_gc.Rustfs(pathlib.Path(temporary) / 'rustfs')
+            self.addCleanup(server.close)
             self.assertIs(server.process, process)
             process.terminate.assert_not_called()
+
+    def test_rustfs_holds_both_reservations_until_reaped(self):
+        process = mock.Mock()
+        process.poll.return_value = None
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(s3_pack_gc.shutil, "which", return_value="/fake/rustfs"),
+            mock.patch.object(s3_pack_gc.subprocess, "Popen", return_value=process) as launch,
+            mock.patch.object(s3_pack_gc.Rustfs, "_wait_until_ready"),
+        ):
+            server = s3_pack_gc.Rustfs(pathlib.Path(temporary) / "rustfs")
+            self.addCleanup(server.close)
+            command = launch.call_args.args[0]
+            console = int(command[command.index("--console-address") + 1].split(":")[1])
+            self.assertNotEqual(server.port, console)
+
+            def check_reserved(timeout):
+                for port in (server.port, console):
+                    with self.assertRaisesRegex(s3_pack_gc.bench.BenchmarkError, "cannot reserve"):
+                        with s3_pack_gc._reserve_port(port):
+                            self.fail("reservation released before exit")
+
+            process.wait.side_effect = check_reserved
+            server.close()
+            process.wait.assert_called_once()
+            for port in (server.port, console):
+                with s3_pack_gc._reserve_port(port) as reserved:
+                    self.assertEqual(reserved, port)
+
+    def test_rustfs_rejects_an_occupied_fixed_tcp_port(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            with self.assertRaisesRegex(s3_pack_gc.bench.BenchmarkError, str(port)):
+                with s3_pack_gc._reserve_port(port):
+                    self.fail("occupied port accepted")
+
+    def test_rustfs_retries_only_unavailable_tcp_candidates(self):
+        bind = socket.socket.bind
+        for code, count in ((errno.EADDRINUSE, 64), (errno.EACCES, 64), (errno.EMFILE, 1)):
+            calls = 0
+
+            def reject_tcp(sock, address):
+                nonlocal calls
+                if sock.type == socket.SOCK_STREAM:
+                    calls += 1
+                    raise OSError(code, "probe failed")
+                bind(sock, address)
+
+            with self.subTest(code=code), mock.patch.object(socket.socket, "bind", reject_tcp):
+                expected = OSError if count == 1 else s3_pack_gc.bench.BenchmarkError
+                with self.assertRaisesRegex(expected, "probe failed"):
+                    with s3_pack_gc._reserve_port(None):
+                        self.fail("unavailable port accepted")
+                self.assertEqual(calls, count)
 
     def test_rustfs_startup_failure_preserves_diagnostics(self):
         process = mock.Mock()
         process.poll.return_value = 1
-        def launch(*args, **kwargs):
-            kwargs['stdout'].write(b'failed to initialize storage')
+
+        def launch(command, **kwargs):
+            kwargs["stdout"].write(b"failed to initialize storage")
             return process
-        with tempfile.TemporaryDirectory() as temporary, \
-                mock.patch.object(s3_pack_gc.shutil, 'which', return_value='/fake/rustfs'), \
-                mock.patch.object(s3_pack_gc.subprocess, 'Popen', side_effect=launch):
-            with self.assertRaisesRegex(s3_pack_gc.bench.BenchmarkError, 'failed to initialize storage'):
-                s3_pack_gc.Rustfs(pathlib.Path(temporary)/'rustfs', 12345, 12346)
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(s3_pack_gc.shutil, "which", return_value="/fake/rustfs"),
+            mock.patch.object(s3_pack_gc.subprocess, "Popen", side_effect=launch) as spawn,
+        ):
+            with self.assertRaisesRegex(s3_pack_gc.bench.BenchmarkError, "failed to initialize storage"):
+                s3_pack_gc.Rustfs(pathlib.Path(temporary) / "rustfs")
+            command = spawn.call_args.args[0]
+            for option in ("--address", "--console-address"):
+                port = int(command[command.index(option) + 1].split(":")[1])
+                with s3_pack_gc._reserve_port(port) as reserved:
+                    self.assertEqual(reserved, port)
 
     @staticmethod
     def metrics_text(*, chunk_ranges: int = 0) -> str:
