@@ -22,6 +22,11 @@ use crate::Digest;
 use crate::metadata::MetadataError;
 use crate::object::{ObjectKey, ObjectRecord, RootName, RootRecord};
 
+#[cfg(test)]
+pub(super) mod decoded_records;
+#[cfg(test)]
+use decoded_records::DecodedRecordTracker;
+
 const MAP_MAGIC_V1: &[u8; 8] = b"casism01";
 const SHARD_MAGIC_V1: &[u8; 8] = b"casis001";
 const ROOT_SHARD_MAGIC_V1: &[u8; 8] = b"casir001";
@@ -933,6 +938,20 @@ impl StateShardMap {
         self.roots.get(at).filter(|shard| shard.first <= *name)
     }
 
+    /// Each object shard encodes its entries in blocks of
+    /// [`OBJECT_BLOCK_ENTRIES`], the last possibly partial.
+    #[cfg(test)]
+    pub(super) fn object_blocks(&self) -> usize {
+        self.objects
+            .iter()
+            .map(|shard| {
+                usize::try_from(shard.entries)
+                    .expect("a decoded shard's entries fit in memory")
+                    .div_ceil(OBJECT_BLOCK_ENTRIES)
+            })
+            .sum()
+    }
+
     fn validate(&self) -> io::Result<()> {
         if self.objects.len() > MAX_SHARD_REFS {
             return Err(io::Error::other("too many logical object shard references"));
@@ -1442,6 +1461,8 @@ fn lookup_object_block(bytes: &[u8], key: &ObjectKey) -> io::Result<Option<Store
 }
 
 fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<StoredObject>> {
+    #[cfg(test)]
+    DecodedRecordTracker::start_block();
     let mut input = Input::new(bytes);
     let magic = input.take(8)?;
     if magic != BLOCK_MAGIC_V1 && magic != BLOCK_MAGIC_V2 {
@@ -1451,6 +1472,8 @@ fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<StoredObject>> {
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let record = ObjectRecord::decode(input.bytes()?).map_err(io::Error::other)?;
+        #[cfg(test)]
+        DecodedRecordTracker::track(&record);
         if entries
             .last()
             .is_some_and(|previous: &ObjectRecord| previous.key() >= record.key())

@@ -20,6 +20,8 @@ use futures::stream::BoxStream;
 use super::closure::ClosureWitness;
 #[cfg(test)]
 use super::s3wal_shard::MAX_STATE_MAP_BYTES;
+#[cfg(test)]
+use super::s3wal_shard::decoded_records::DecodedRecordTracker;
 use super::s3wal_shard::{
     DEFAULT_OBJECT_SHARD_TARGET_BYTES, DEFAULT_ROOT_SHARD_TARGET_BYTES, DEFAULT_SHARD_CACHE_BYTES,
     ObjectShardStorage, StateShardMap, StoredObject, decode_state_shard_map, encode_object_shard,
@@ -251,6 +253,16 @@ struct CheckpointPause {
     resume: tokio::sync::Notify,
 }
 
+/// How a checkpoint's object records are laid out in shards and blocks.
+#[cfg(test)]
+pub(crate) struct CheckpointObjectLayout {
+    pub(crate) base_objects: u64,
+    pub(crate) overlay_objects: usize,
+    pub(crate) tail_deltas: usize,
+    pub(crate) shards: usize,
+    pub(crate) blocks: usize,
+}
+
 impl S3WalMetadataStore {
     /// Open an S3 state log using [object_store]'s AWS environment settings.
     /// Use [Self::open] for a custom endpoint or credential provider.
@@ -382,6 +394,26 @@ impl S3WalMetadataStore {
             state,
             shards: self.object_shards.clone(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) const TAIL_DELTA_LIMIT: usize = MAX_TAIL_DELTAS;
+
+    /// The object shards and blocks of the checkpoint cached by this handle.
+    #[cfg(test)]
+    pub(crate) fn checkpoint_object_layout(&self) -> CheckpointObjectLayout {
+        let checkpoint = self.checkpoint.lock().unwrap();
+        let checkpoint = checkpoint
+            .as_ref()
+            .expect("a successfully opened s3wal store has a checkpoint");
+        let objects = &checkpoint.state.base_objects;
+        CheckpointObjectLayout {
+            base_objects: objects.object_count,
+            overlay_objects: checkpoint.state.objects.len(),
+            tail_deltas: checkpoint.tail_deltas.len(),
+            shards: objects.objects.len(),
+            blocks: objects.object_blocks(),
+        }
     }
 
     async fn reader(&self) -> Result<S3WalReader, MetadataError> {

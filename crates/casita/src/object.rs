@@ -498,6 +498,11 @@ impl ObjectRecord {
         &self.links
     }
 
+    #[cfg(all(test, feature = "s3"))]
+    pub(crate) fn weak_links(&self) -> std::sync::Weak<[ObjectKey]> {
+        Arc::downgrade(&self.links)
+    }
+
     /// Encode the frozen v0.2 object-record wire form.
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut encoded = Vec::new();
