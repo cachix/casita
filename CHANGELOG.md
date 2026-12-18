@@ -172,6 +172,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   retries once from storage.
 - s3wal sorts wide lookups in windows of 4,096 keys, reads at most
   512 keys per batch and returns results and errors in request order.
+- When every named root carries a new closure proof, s3wal checks the
+  records once in root order while recording witnesses. Replay reuses
+  the presence checks made while restoring those witnesses.
 - Incremental closure checks read each record and its stored witness
   together. The experimental `MetadataSnapshot::witnessed_object_batch`
   returns both in a `WitnessedClosureRecord`. Its default combines

@@ -1991,7 +1991,7 @@ async fn apply_delta(
                 })?;
         }
     }
-    let roots = apply_root_changes(shards, state, delta.roots.iter().cloned()).await?;
+    let mut roots = apply_root_changes(shards, state, delta.roots.iter().cloned()).await?;
 
     // Existing witnesses are visible to the walk through the state lookup.
     let mut newly_validated = BTreeSet::new();
@@ -2010,6 +2010,10 @@ async fn apply_delta(
             }
         }
     }
+    // The checked witness lookup already established presence and structure.
+    roots
+        .newly_named
+        .retain(|key| !newly_validated.contains(key));
     validate_root_closures_sharded(shards, state, &roots.newly_named, &newly_validated)
         .await
         .map_err(|error| {
@@ -2054,10 +2058,14 @@ async fn apply_mutation(
         let roots = apply_root_changes(shards, &mut state, mutation.roots.into_values()).await?;
         result.roots_changed = roots.changed;
 
-        let newly_validated = mutation.validated_closures.into_iter().collect();
-        validate_root_closures_sharded(shards, &state, &roots.newly_named, &newly_validated)
-            .await?;
-        record_closure_witnesses(shards, &mut state, newly_validated, delta).await?;
+        record_closure_witnesses(
+            shards,
+            &mut state,
+            roots.newly_named,
+            mutation.validated_closures.into_iter().collect(),
+            delta,
+        )
+        .await?;
     }
     if let Some(payload_catalog) = mutation.payload_catalog {
         if payload_catalog.is_empty() {
@@ -2299,11 +2307,21 @@ async fn lookup_checked_closure_witnesses(
 async fn record_closure_witnesses(
     shards: &ObjectShardStorage,
     state: &mut StateData,
-    newly_validated: BTreeSet<ObjectKey>,
+    mut named: Vec<ObjectKey>,
+    mut newly_validated: BTreeSet<ObjectKey>,
     mut delta: Option<&mut StateDelta>,
 ) -> Result<(), MetadataError> {
-    let mut witnesses = newly_validated.into_iter();
-    while witnesses.len() != 0 {
+    // When every root carries a new proof, checking the selected records
+    // also settles the walk. Check distinct roots in FIFO order before any
+    // other witnesses so the same missing or corrupt root wins.
+    if named.iter().all(|key| newly_validated.contains(key)) {
+        named.retain(|key| newly_validated.remove(key));
+    } else {
+        validate_root_closures_sharded(shards, state, &named, &newly_validated).await?;
+        named.clear();
+    }
+    let mut witnesses = named.into_iter().chain(newly_validated).peekable();
+    while witnesses.peek().is_some() {
         let keys = witnesses
             .by_ref()
             .take(OBJECT_LOOKUP_BATCH)
@@ -2325,6 +2343,9 @@ async fn record_closure_witnesses(
                 state.validated.insert(key);
             }
         }
+    }
+    if let Some(delta) = delta {
+        delta.validated.sort_unstable();
     }
     Ok(())
 }

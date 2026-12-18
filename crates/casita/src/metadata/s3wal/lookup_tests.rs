@@ -1170,3 +1170,31 @@ async fn witnessed_batches_agree_with_records_and_witnesses() {
         ]
     );
 }
+
+#[tokio::test]
+async fn witnessed_roots_keep_name_order_before_other_witnesses() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = malformed_checkpoint(&directory).await;
+    for order in [[4, 3], [3, 4]] {
+        let mut mutation = MetadataMutation::new();
+        mutation.mark_validated_closures([2, 3, 4].map(logical_key));
+        for (name, index) in ["a", "b"].into_iter().zip(order) {
+            mutation.set_root(RootName::try_from(name).unwrap(), logical_key(index));
+        }
+        let result = apply_mutation(
+            &snapshot.shards,
+            snapshot.state.as_ref().clone(),
+            mutation,
+            None,
+            None,
+        )
+        .await;
+        if order[0] == 4 {
+            assert!(
+                matches!(result, Err(MetadataError::MissingObject { missing, from: None }) if missing == logical_key(4))
+            );
+        } else {
+            assert!(matches!(result, Err(MetadataError::Corruption(_))));
+        }
+    }
+}
