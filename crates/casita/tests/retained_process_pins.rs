@@ -5,6 +5,10 @@ use casita::experimental::{FilePinStore, PinScope, PinStore};
 use casita::{Repository, RootName};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+#[cfg(target_os = "linux")]
+#[path = "support/wal.rs"]
+mod wal;
+
 fn root() -> RootName {
     "current".parse().unwrap()
 }
@@ -227,6 +231,8 @@ fn process_crashes_release_retained_protection_but_preserve_durable_writes() {
         }
         child.0.kill().unwrap();
         assert!(!child.0.wait().unwrap().success());
+        #[cfg(target_os = "linux")]
+        wal::wait_for_reader_exit(directory.path());
         let durable = std::fs::read_to_string(directory.path().join("ready"))
             .unwrap()
             .parse()
