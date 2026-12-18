@@ -158,6 +158,45 @@ fn report_reads(shards: &ObjectShardStorage, prefix: &str, nanos: u128) {
     );
 }
 
+/// Alternate keys between two shards across batch and sorting boundaries.
+async fn interleaved_witnesses(shards: &ObjectShardStorage) {
+    let mut state = StateData::empty().unwrap();
+    for range in [0..2049, 2049..4098] {
+        let entries = range
+            .map(|index| {
+                let entry = StoredObject::unvalidated(record(index));
+                if index % 5 == 0 {
+                    entry.witnessed()
+                } else {
+                    entry
+                }
+            })
+            .collect::<Vec<_>>();
+        let shard = encode_object_shard(&entries).unwrap();
+        shards.put(&shard).await.unwrap();
+        append_object_shard_reference(Arc::make_mut(&mut state.base_objects), shard.reference);
+    }
+    let snapshot = S3WalSnapshot {
+        state: Arc::new(state),
+        shards: shards.clone(),
+    };
+    for count in [511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097] {
+        let indexes = (0..2049)
+            .flat_map(|index| [index, index + 2049])
+            .take(count);
+        let keys = indexes
+            .clone()
+            .map(|index| record(index).key().clone())
+            .collect::<Vec<_>>();
+        shards.reset_stats();
+        let started = Instant::now();
+        let found = snapshot.validated_closures(&keys).await.unwrap();
+        let nanos = started.elapsed().as_nanos();
+        assert!(found.into_iter().eq(indexes.map(|index| index % 5 == 0)));
+        report_reads(shards, &format!("witness_interleaved_{count}"), nanos);
+    }
+}
+
 /// A wide root over parents that all link to the same leaves. Leave the
 /// last leaf out of the checkpoint to exercise missing-link diagnostics,
 /// then supply it in the overlay for the timed walk.
@@ -264,6 +303,7 @@ async fn benchmark_checkpoint_traversal() {
         walk_checkpoint(&shards, width, 1).await;
     }
     walk_checkpoint(&shards, 513, 64).await;
+    interleaved_witnesses(&shards).await;
     for links in [1, 64] {
         witness_checkpoint(&shards, links).await;
     }

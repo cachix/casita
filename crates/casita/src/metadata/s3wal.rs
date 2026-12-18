@@ -58,6 +58,7 @@ const MAX_TAIL_DELTAS: usize = 8;
 // Bound temporary lookup work, not the caller's result vector. This matches
 // block capacity, but a batch can span many blocks and shards.
 const OBJECT_LOOKUP_BATCH: usize = super::s3wal_shard::OBJECT_BLOCK_ENTRIES;
+const OBJECT_LOOKUP_WINDOW: usize = 8 * OBJECT_LOOKUP_BATCH;
 const MAX_DELTA_RECORD_BYTES: usize = 1024 * 1024;
 
 type S3WalWriter = s3wal::S3LogWriter;
@@ -1406,23 +1407,14 @@ impl MetadataSnapshot for S3WalSnapshot {
         &self,
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
-        let mut records = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(OBJECT_LOOKUP_BATCH) {
-            let keys = chunk.iter().collect::<Vec<_>>();
-            records.extend(
-                lookup_state_objects::<ObjectRecord>(&self.shards, &self.state, &keys)
-                    .await
-                    .into_entries()?,
-            );
-        }
-        Ok(records)
+        lookup_state_objects_in_key_order(&self.shards, &self.state, keys).await
     }
 
     async fn validated_closures(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, MetadataError> {
         let mut validated = vec![false; keys.len()];
         for (chunk, results) in keys
-            .chunks(OBJECT_LOOKUP_BATCH)
-            .zip(validated.chunks_mut(OBJECT_LOOKUP_BATCH))
+            .chunks(OBJECT_LOOKUP_WINDOW)
+            .zip(validated.chunks_mut(OBJECT_LOOKUP_WINDOW))
         {
             let mut pending = Vec::new();
             for (slot, key) in chunk.iter().enumerate() {
@@ -1432,10 +1424,21 @@ impl MetadataSnapshot for S3WalSnapshot {
                     pending.push(PendingLookup { slot, key });
                 }
             }
-            let found =
+            let found = if pending.len() <= OBJECT_LOOKUP_BATCH {
                 lookup_pending::<ClosureWitness>(&self.shards, &self.state.base_objects, &pending)
                     .await
-                    .into_entries()?;
+            } else {
+                let keys = pending.iter().map(|lookup| lookup.key).collect::<Vec<_>>();
+                lookup_scattered(
+                    &self.shards,
+                    &self.state,
+                    &keys,
+                    MissingKeyPolicy::Continue,
+                    |_, stored: ClosureWitness| stored,
+                )
+                .await
+            }
+            .into_entries()?;
             for (lookup, stored) in pending.iter().zip(found) {
                 results[lookup.slot] = stored.is_some_and(ClosureWitness::is_recorded);
             }
@@ -1510,16 +1513,7 @@ impl MetadataSnapshot for S3WalSnapshot {
         &self,
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
-        let mut found = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(OBJECT_LOOKUP_BATCH) {
-            let keys = chunk.iter().collect::<Vec<_>>();
-            found.extend(
-                lookup_state_objects::<WitnessedClosureRecord>(&self.shards, &self.state, &keys)
-                    .await
-                    .into_entries()?,
-            );
-        }
-        Ok(found)
+        lookup_state_objects_in_key_order(&self.shards, &self.state, keys).await
     }
 }
 
@@ -2562,7 +2556,7 @@ async fn lookup_required<P: StateProjection>(
 }
 
 /// Group an oversized window by shard, then process each group in input
-/// order. Only the compact projection survives across groups. A failure
+/// order. Only projected results survive across groups. A failure
 /// shortens the remaining work to the original input prefix.
 async fn lookup_scattered<P: StateProjection, T: Clone>(
     shards: &ObjectShardStorage,
@@ -2715,6 +2709,42 @@ async fn lookup_state_objects<P: StateProjection>(
         }
     }
     found
+}
+
+/// Return one result per key in input order, looking keys up in bounded
+/// batches of consecutive keys.
+///
+/// Every batch reads and verifies each block its keys fall in. Keys in caller
+/// order scatter across a shard, so each batch of a wide request would verify
+/// nearly every block again; in key order, a batch covers only the blocks of
+/// its own key range.
+async fn lookup_state_objects_in_key_order<P: StateProjection>(
+    shards: &ObjectShardStorage,
+    state: &StateData,
+    keys: &[ObjectKey],
+) -> Result<Vec<Option<P>>, MetadataError> {
+    if keys.len() <= OBJECT_LOOKUP_BATCH {
+        let keys = keys.iter().collect::<Vec<_>>();
+        return lookup_state_objects(shards, state, &keys)
+            .await
+            .into_entries();
+    }
+    // Bound sorting scratch independently of the caller's result vector.
+    // Group reads by key, but still select failures in original input order.
+    let mut found = Vec::with_capacity(keys.len());
+    for window in keys.chunks(OBJECT_LOOKUP_WINDOW) {
+        let keys = window.iter().collect::<Vec<_>>();
+        let batch = lookup_scattered(
+            shards,
+            state,
+            &keys,
+            MissingKeyPolicy::Continue,
+            |_, stored: P| stored,
+        )
+        .await;
+        found.extend(batch.into_entries()?);
+    }
+    Ok(found)
 }
 
 async fn lookup_state_root(

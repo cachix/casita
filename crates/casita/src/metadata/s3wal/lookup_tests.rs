@@ -664,7 +664,10 @@ async fn closure_witnesses_for_checkpointed_objects_read_each_shard_once() {
         expected: state.revision,
         revision: fresh_revision(Some(state.revision)).unwrap(),
         objects: Vec::new(),
-        roots: Vec::new(),
+        roots: vec![RootChange::Set {
+            name: RootName::try_from("current").unwrap(),
+            target: key(1),
+        }],
         validated: validated.to_vec(),
         payload_catalog: None,
     };
@@ -676,6 +679,10 @@ async fn closure_witnesses_for_checkpointed_objects_read_each_shard_once() {
     state.validated.insert(key(4));
     let mut mutation = MetadataMutation::new();
     mutation.mark_validated_closures(validated.clone());
+    // Names are in reverse key order and two name the same object.
+    for (name, index) in [("a", 1), ("b", 1), ("c", 0)] {
+        mutation.set_root(RootName::try_from(name).unwrap(), key(index));
+    }
     let mut recorded = StateDelta {
         expected: state.revision,
         revision: fresh_revision(Some(state.revision)).unwrap(),
@@ -987,6 +994,91 @@ async fn root_closure_walks_read_each_frontier_of_checkpointed_objects_once() {
             }
             other => panic!("expected a missing object, got {other:?}"),
         }
+    }
+}
+
+#[tokio::test]
+async fn wide_batches_choose_the_first_error_in_input_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut snapshot = malformed_checkpoint(&directory).await;
+    let state = Arc::make_mut(&mut snapshot.state);
+    let unavailable = encode_object_shard(&[StoredObject::unvalidated(logical_record(7))]).unwrap();
+    append_object_shard_reference(
+        Arc::make_mut(&mut state.base_objects),
+        unavailable.reference,
+    );
+
+    let mut keys = vec![logical_key(7)];
+    keys.extend(vec![logical_key(3); OBJECT_LOOKUP_BATCH]);
+    assert!(matches!(
+        snapshot.object_batch(&keys).await,
+        Err(MetadataError::Backend(_))
+    ));
+    keys.reverse();
+    assert!(matches!(
+        snapshot.witnessed_object_batch(&keys).await,
+        Err(MetadataError::Corruption(_))
+    ));
+}
+
+#[tokio::test]
+async fn wide_batches_read_each_shard_once_per_key_range() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "ordered".into(), 1 << 20);
+    let mut references = Vec::new();
+    for range in [0..1_024, 1_024..2_048] {
+        let entries = range
+            .map(|index| StoredObject::unvalidated(logical_record(index)))
+            .collect::<Vec<_>>();
+        let encoded = encode_object_shard(&entries).unwrap();
+        shards.put(&encoded).await.unwrap();
+        references.push(encoded.reference);
+    }
+    let mut state = StateData::empty().unwrap();
+    state.base_objects = Arc::new(StateShardMap {
+        objects: references,
+        object_count: 2_048,
+        ..StateShardMap::default()
+    });
+    let snapshot = S3WalSnapshot {
+        state: Arc::new(state),
+        shards: shards.clone(),
+    };
+    // Alternating shards: in caller order, both lookup batches would read
+    // both shards.
+    let indexes = (0..512)
+        .flat_map(|index| [index, 1_024 + index])
+        .collect::<Vec<_>>();
+    let keys = indexes
+        .iter()
+        .map(|index| logical_record(*index).key().clone())
+        .collect::<Vec<_>>();
+    let accesses = || {
+        let stats = shards.stats();
+        stats.cache_hits + stats.get_requests
+    };
+    let before = accesses();
+    assert_eq!(
+        snapshot.validated_closures(&keys).await.unwrap(),
+        vec![false; keys.len()]
+    );
+    assert_eq!(accesses() - before, 2);
+    let before = accesses();
+    let witnessed = snapshot.witnessed_object_batch(&keys).await.unwrap();
+    assert_eq!(accesses() - before, 2);
+    let before = accesses();
+    let records = snapshot.object_batch(&keys).await.unwrap();
+    assert_eq!(accesses() - before, 2);
+    for ((index, witnessed), record) in indexes.iter().zip(witnessed).zip(records) {
+        let expected = logical_record(*index);
+        assert_eq!(record.as_ref(), Some(&expected));
+        assert_eq!(
+            witnessed,
+            Some(WitnessedClosureRecord::new(
+                expected,
+                ClosureWitness::Absent
+            ))
+        );
     }
 }
 

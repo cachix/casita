@@ -170,6 +170,8 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   shard body and that selected blocks match their declared key ranges.
   If cached bytes fail verification, s3wal evicts the damaged entry and
   retries once from storage.
+- s3wal sorts wide lookups in windows of 4,096 keys, reads at most
+  512 keys per batch and returns results and errors in request order.
 - Incremental closure checks read each record and its stored witness
   together. The experimental `MetadataSnapshot::witnessed_object_batch`
   returns both in a `WitnessedClosureRecord`. Its default combines

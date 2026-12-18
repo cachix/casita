@@ -1943,7 +1943,7 @@
       "id": "s3wal-checkpoint-traversal",
       "suite_id": "state-and-publication",
       "title": "s3wal checkpoint closure traversal, witness lookups and collection at batch and retention boundaries",
-      "boundaries": {"buffer_capacity_bytes_from_exact": [-1, 0], "walk_widths": [511, 512, 513, 8192], "witness_keys": [511, 512, 513], "links_per_parent": [1, 64], "retained_objects": [1023, 1024, 1025, 2047, 2048, 2049]},
+      "boundaries": {"buffer_capacity_bytes_from_exact": [-1, 0], "walk_widths": [511, 512, 513, 8192], "interleaved_witness_keys": [511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097], "witness_keys": [511, 512, 513], "links_per_parent": [1, 64], "retained_objects": [1023, 1024, 1025, 2047, 2048, 2049]},
       "kind": "module",
       "target": "benchmarks.suites.native_probes",
       "default_arguments": [
