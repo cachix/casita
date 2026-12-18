@@ -618,11 +618,16 @@ async fn compare_existing(
     state: &StateData,
     records: &[ObjectRecord],
 ) -> Result<(), MetadataError> {
-    for record in records {
-        let stored = lookup_state_object(shards, state, record.key())
-            .await?
-            .unwrap();
-        assert_eq!(&stored.record, record);
+    for batch in records.chunks(OBJECT_LOOKUP_BATCH) {
+        let found = lookup_insertions(shards, state, batch.iter())
+            .await
+            .into_entries()?;
+        assert_eq!(found.len(), batch.len());
+        assert!(
+            found
+                .iter()
+                .all(|entry| matches!(entry, Some(RecordMatch::Equal)))
+        );
     }
     Ok(())
 }

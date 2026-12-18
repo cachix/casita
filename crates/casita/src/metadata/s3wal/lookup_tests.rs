@@ -1,6 +1,113 @@
 // Included in s3wal::tests to share the checkpoint fixtures.
 
 #[tokio::test]
+async fn closure_failures_follow_fifo_order_even_when_shards_are_read_out_of_order() {
+    use crate::RetryDisposition;
+    use crate::repository::RepositoryError;
+
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "fifo".into(), 0);
+    let mut state = StateData::empty().unwrap();
+    let key = logical_key;
+    let unavailable = encode_object_shard(&[StoredObject::unvalidated(logical_record(1))]).unwrap();
+    append_object_shard_reference(
+        Arc::make_mut(&mut state.base_objects),
+        unavailable.reference,
+    );
+    let gap =
+        encode_object_shard(&[3, 5].map(|index| StoredObject::unvalidated(logical_record(index))))
+            .unwrap();
+    shards.put(&gap).await.unwrap();
+    append_object_shard_reference(Arc::make_mut(&mut state.base_objects), gap.reference);
+
+    for (first, gets) in [(0, 0), (4, 2)] {
+        shards.reset_stats();
+        let error = validate_root_closures_sharded(
+            &shards,
+            &state,
+            &[key(first), key(1)],
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, MetadataError::MissingObject { missing, from: None } if missing == &key(first))
+        );
+        assert_eq!(
+            RepositoryError::Metadata(error).retry_disposition(),
+            RetryDisposition::Never
+        );
+        assert_eq!(shards.stats().get_requests, gets);
+    }
+    shards.reset_stats();
+    let error =
+        validate_root_closures_sharded(&shards, &state, &[key(1), key(0)], &BTreeSet::new())
+            .await
+            .unwrap_err();
+    assert!(matches!(error, MetadataError::Backend(_)));
+    assert_eq!(
+        RepositoryError::Metadata(error).retry_disposition(),
+        RetryDisposition::Unknown
+    );
+    assert_eq!(shards.stats().get_requests, 1);
+
+    // Even after a hit, a known miss ends the request before shard 1.
+    shards.reset_stats();
+    let error = validate_root_closures_sharded(
+        &shards,
+        &state,
+        &[key(5), key(0), key(1)],
+        &BTreeSet::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, MetadataError::MissingObject { missing, .. } if missing == key(0)));
+    assert_eq!(shards.stats().get_requests, 1);
+
+    // A failed fetch already affects the first key. Do not retry it
+    // and risk reporting a later miss if the outage was transient.
+    shards.reset_stats();
+    let result = validate_root_closures_sharded(
+        &shards,
+        &state,
+        &[key(1), key(4), key(5)],
+        &BTreeSet::new(),
+    )
+    .await;
+    assert!(matches!(result, Err(MetadataError::Backend(_))));
+    assert_eq!(shards.stats().get_requests, 1);
+
+    // Two parents claim the gap. The later unavailable child must not
+    // obscure the first parent, even when a byte boundary splits the batch.
+    for (index, child) in [(6, 4), (7, 4), (8, 1)] {
+        let parent = ObjectRecord::new(
+            key(index),
+            logical_record(index).payload(),
+            4,
+            vec![key(child)],
+        )
+        .unwrap();
+        let shard = encode_object_shard(&[StoredObject::unvalidated(parent)]).unwrap();
+        shards.put(&shard).await.unwrap();
+        append_object_shard_reference(Arc::make_mut(&mut state.base_objects), shard.reference);
+    }
+    for budget in [1, u64::MAX] {
+        let named = [key(7), key(6), key(8)];
+        let validated = BTreeSet::new();
+        let result = LOOKUP_BUDGET_BYTES
+            .scope(
+                budget,
+                validate_root_closures_sharded(&shards, &state, &named, &validated),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(MetadataError::MissingObject { missing, from: Some(parent) })
+            if missing == key(4) && parent == key(7))
+        );
+    }
+}
+
+#[tokio::test]
 async fn decoded_groups_release_shared_links_before_the_next_shard() {
     let storage = Arc::new(object_store::memory::InMemory::new());
     let shards = ObjectShardStorage::new(storage, "shared-links".into(), 0);
@@ -151,6 +258,36 @@ async fn recording_a_witness_checks_the_selected_record_without_naming_a_root() 
 }
 
 #[tokio::test]
+async fn missing_witness_precedes_a_later_malformed_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = malformed_checkpoint(&directory).await;
+    let keys = [1, 2, 3].map(logical_key);
+    let mut mutation = MetadataMutation::new();
+    mutation.mark_validated_closures(keys.clone());
+    let result = apply_mutation(
+        &snapshot.shards,
+        snapshot.state.as_ref().clone(),
+        mutation,
+        None,
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(MetadataError::MissingObject { missing: key, from: None }) if key == keys[1])
+    );
+
+    let mut state = snapshot.state.as_ref().clone();
+    let mut delta = StateDelta::for_mutation(state.revision, &MetadataMutation::new());
+    delta.revision = fresh_revision(Some(state.revision)).unwrap();
+    delta.validated = keys.to_vec();
+    assert!(matches!(
+        apply_delta(&snapshot.shards, &mut state, &delta).await,
+        Err(MetadataError::Corruption(message))
+            if message == format!("s3wal delta validates missing object {}", keys[1])
+    ));
+}
+
+#[tokio::test]
 async fn replaying_a_witness_checks_the_selected_record_without_naming_a_root() {
     let directory = tempfile::tempdir().unwrap();
     let snapshot = malformed_checkpoint(&directory).await;
@@ -164,6 +301,186 @@ async fn replaying_a_witness_checks_the_selected_record_without_naming_a_root() 
     ));
     assert!(state.validated.is_empty());
     assert_eq!(state.revision, delta.expected);
+}
+
+#[tokio::test]
+async fn closure_reports_the_first_failure_within_one_block() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = malformed_checkpoint(&directory).await;
+    let walk = async |indices: [u32; 2]| {
+        validate_root_closures_sharded(
+            &snapshot.shards,
+            &snapshot.state,
+            &indices.map(logical_key),
+            &BTreeSet::new(),
+        )
+        .await
+    };
+    assert!(matches!(
+        walk([4, 3]).await,
+        Err(MetadataError::MissingObject { missing, from: None }) if missing == logical_key(4)
+    ));
+    assert!(matches!(
+        walk([3, 4]).await,
+        Err(MetadataError::Corruption(_))
+    ));
+}
+
+#[tokio::test]
+async fn cached_gap_precedes_a_failed_refresh_of_a_later_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = malformed_checkpoint(&directory).await;
+    directory.close().unwrap();
+    let result = validate_root_closures_sharded(
+        &snapshot.shards,
+        &snapshot.state,
+        &[1, 2, 3].map(logical_key),
+        &BTreeSet::new(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(MetadataError::MissingObject { missing, from: None }) if missing == logical_key(2)
+    ));
+    assert_eq!(snapshot.shards.stats().get_requests, 1);
+}
+
+#[tokio::test]
+async fn corrupt_fetch_precedes_a_gap_in_the_same_shard() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "corrupt".into(), DEFAULT_SHARD_CACHE_BYTES);
+    let entries = [1, 3].map(|index| StoredObject::unvalidated(logical_record(index)));
+    let encoded = encode_object_shard(&entries).unwrap();
+    shards
+        .put(&shards.damage_cached_birth(&encoded))
+        .await
+        .unwrap();
+    let mut state = StateData::empty().unwrap();
+    append_object_shard_reference(Arc::make_mut(&mut state.base_objects), encoded.reference);
+    let result = validate_root_closures_sharded(
+        &shards,
+        &state,
+        &[1, 2, 3].map(logical_key),
+        &BTreeSet::new(),
+    )
+    .await;
+    assert!(matches!(
+        result, Err(MetadataError::Corruption(message))
+            if message.ends_with("invalid logical object shard")
+    ));
+    assert_eq!(shards.stats().get_requests, 1);
+}
+
+#[tokio::test]
+async fn scattered_walk_stops_at_a_gap_but_checks_earlier_fifo_slots() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "gaps".into(), 0);
+    let mut state = StateData::empty().unwrap();
+    // The final shard is unavailable. Key 2 is inside the first range.
+    for indexes in [&[1, 3][..], &[5], &[7], &[9]] {
+        let entries = indexes
+            .iter()
+            .map(|&index| StoredObject::unvalidated(logical_record(index)))
+            .collect::<Vec<_>>();
+        let shard = encode_object_shard(&entries).unwrap();
+        if indexes[0] != 9 {
+            shards.put(&shard).await.unwrap();
+        }
+        append_object_shard_reference(Arc::make_mut(&mut state.base_objects), shard.reference);
+    }
+    LOOKUP_BUDGET_BYTES
+        .scope(1, async {
+            for (order, gets) in [([2, 7, 5], 1), ([7, 2, 5], 2)] {
+                shards.reset_stats();
+                let result = validate_root_closures_sharded(
+                    &shards,
+                    &state,
+                    &order.map(logical_key),
+                    &BTreeSet::new(),
+                )
+                .await;
+                assert!(
+                    matches!(result, Err(MetadataError::MissingObject { missing, from: None })
+                if missing == logical_key(2))
+                );
+                assert_eq!(shards.stats().get_requests, gets);
+            }
+            shards.reset_stats();
+            let result = validate_root_closures_sharded(
+                &shards,
+                &state,
+                &[9, 2, 5].map(logical_key),
+                &BTreeSet::new(),
+            )
+            .await;
+            assert!(matches!(result, Err(MetadataError::Backend(_))));
+            assert_eq!(shards.stats().get_requests, 2);
+
+            // An absent insertion candidate must not suppress comparisons.
+            shards.reset_stats();
+            let records = [2, 7, 5].map(logical_record);
+            let entries = lookup_insertions(&shards, &state, records.iter())
+                .await
+                .into_entries()
+                .unwrap();
+            assert!(matches!(
+                entries.as_slice(),
+                [None, Some(RecordMatch::Equal), Some(RecordMatch::Equal)]
+            ));
+            assert_eq!(shards.stats().get_requests, 3);
+
+            // Visit an unavailable shard first in key order, then observe
+            // an earlier FIFO gap. The error must not survive the shorter prefix.
+            let later = encode_object_shard(
+                &[11, 13].map(|index| StoredObject::unvalidated(logical_record(index))),
+            )
+            .unwrap();
+            shards.put(&later).await.unwrap();
+            append_object_shard_reference(Arc::make_mut(&mut state.base_objects), later.reference);
+            shards.reset_stats();
+            let keys = [12, 9].map(logical_key);
+            let batch = lookup_scattered(
+                &shards,
+                &state,
+                &keys.each_ref(),
+                MissingKeyPolicy::Stop,
+                |_, record: ObjectRecord| record,
+            )
+            .await;
+            assert!(matches!(batch.into_entries().unwrap().as_slice(), [None]));
+            assert_eq!(shards.stats().get_requests, 2);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn sparse_collection_reports_a_gap_before_a_later_shard_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = malformed_checkpoint(&directory).await;
+    let mut state = snapshot.state.as_ref().clone();
+    let unavailable = encode_object_shard(&[StoredObject::unvalidated(logical_record(7))]).unwrap();
+    append_object_shard_reference(
+        Arc::make_mut(&mut state.base_objects),
+        unavailable.reference,
+    );
+
+    // Key 2 is a gap inside the malformed block. Key 6 is outside both shards.
+    for missing in [2, 6] {
+        snapshot.shards.reset_stats();
+        let keys = [missing, missing + 1].map(logical_key);
+        let mutation = MetadataMutation::install_retained_objects(keys.into());
+        let retained = mutation.retained_objects().unwrap();
+        let result =
+            collect_sparse_retained_shards(&snapshot.shards, &state, retained.as_ref()).await;
+        assert!(matches!(
+            result,
+            Err(MetadataError::InvalidRetainedSet(message))
+                if message == format!("unknown retained key {}", logical_key(missing))
+        ));
+        if missing == 6 {
+            assert_eq!(snapshot.shards.stats().get_requests, 0);
+        }
+    }
 }
 
 #[tokio::test]
@@ -195,6 +512,7 @@ async fn batch_state_lookup_matches_point_lookup_with_overlay_and_births() {
     let keys = [3, 0, 2, 1, 1, 4].map(|index| logical_record(index).key().clone());
     let batch = lookup_state_objects::<StoredObject>(&shards, &state, &keys.each_ref())
         .await
+        .into_entries()
         .unwrap();
     for (key, found) in keys.iter().zip(&batch) {
         assert_eq!(
@@ -478,6 +796,49 @@ async fn mutation_and_replay_agree_on_root_changes_and_object_births() {
     }
     assert_eq!(state.birth_generations[first.record().key()], 1);
     assert_eq!(state.birth_generations[second.record().key()], 3);
+}
+
+#[tokio::test]
+async fn immutable_conflict_precedes_an_unavailable_shard() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "conflict".into(), 0);
+    let mut objects = [
+        verified_blob(b"first").await,
+        verified_blob(b"second").await,
+    ];
+    objects.sort_by(|a, b| a.record().key().cmp(b.record().key()));
+    let [unavailable, changed] = objects;
+    let mut state = StateData::empty().unwrap();
+    let record = changed.record();
+    let key = record.key().clone();
+    let conflict = ObjectRecord::new(
+        key.clone(),
+        record.payload(),
+        record.payload_size() + 1,
+        Vec::new(),
+    )
+    .unwrap();
+    let absent =
+        encode_object_shard(&[StoredObject::unvalidated(unavailable.record().clone())]).unwrap();
+    let present = encode_object_shard(&[StoredObject::unvalidated(conflict)]).unwrap();
+    shards.put(&present).await.unwrap();
+    let map = Arc::make_mut(&mut state.base_objects);
+    append_object_shard_reference(map, absent.reference);
+    append_object_shard_reference(map, present.reference);
+    let mut delta = StateDelta::for_mutation(state.revision, &MetadataMutation::new());
+    delta.revision = fresh_revision(Some(state.revision)).unwrap();
+    delta.objects = vec![record.clone(), unavailable.record().clone()];
+    let result = apply_delta(&shards, &mut state, &delta).await;
+    assert!(matches!(result, Err(MetadataError::Corruption(message))
+        if message == format!("s3wal delta changes immutable object {key}")));
+
+    let result = LOOKUP_BUDGET_BYTES
+        .scope(
+            1,
+            insert_mutation_objects(&shards, &mut state, vec![changed, unavailable], None),
+        )
+        .await;
+    assert!(matches!(result, Err(MetadataError::ImmutableConflict(found)) if found == key));
 }
 
 #[tokio::test]

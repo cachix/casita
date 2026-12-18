@@ -29,6 +29,16 @@ class AllSuiteTests(unittest.TestCase):
         entry, = [entry for entry in cli.entrypoints() if entry["id"] == "s3wal-publication-checkpoints"]
         self.assertEqual(entry["default_arguments"], ["--probe", "s3wal-publication-checkpoints"])
 
+    def test_s3wal_checkpoint_boundaries(self):
+        entries = {entry["id"]: entry for entry in cli.entrypoints()}
+        publication = entries["s3wal-publication-checkpoints"]["boundaries"]
+        self.assertEqual(publication["batch_sizes"], [511, 512, 513])
+        self.assertEqual(publication["checkpoint_corpora"], [512, 8080, 8081, 8192, 131072])
+        self.assertEqual(publication["handles"], ["warm", "reopened"])
+        traversal = entries["s3wal-checkpoint-traversal"]["boundaries"]
+        self.assertEqual(traversal["walk_widths"], [511, 512, 513, 8192])
+        self.assertEqual(traversal["retained_objects"], [1023, 1024, 1025, 2047, 2048, 2049])
+
     def test_git_closure_import_builds_and_receives_its_integration_probe(self):
         commands = runner.build_commands(["git-closure-import"], pathlib.Path("/build"))
         self.assertEqual(len(commands), 1)

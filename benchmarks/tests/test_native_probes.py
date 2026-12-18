@@ -30,29 +30,51 @@ class NativeProbeTests(unittest.TestCase):
                          "--repetitions", "1", "--output", str(output), "--probe-binary"]
             corpora = [512, 8080, 8081, 8192, 131072]
             fields = dict(checkpoint_shards=1, checkpoint_blocks=2, after_nanos=9,
-                          after_shard_puts=0, after_shard_reads=2, after_shard_gets=1, validated=1)
+                          after_shard_puts=0, after_shard_reads=1, validated=1)
             batch_fields = dict(fields, checkpoint_commits=8, before_nanos=7, before_shard_puts=0,
                                 before_shard_reads=0, before_shard_gets=0)
             corpus_fields = dict(fields, checkpoint_commits=0, republish_nanos=5,
-                                 republish_shard_puts=0, republish_shard_reads=4, republish_shard_gets=0,
+                                 republish_shard_puts=0, republish_shard_reads=1, republish_shard_gets=0,
                                  rooting_nanos=6, rooting_shard_puts=0, rooting_shard_reads=1, rooting_shard_gets=0)
             cases = {f"b{batch}": batch_fields for batch in (511, 512, 513)}
             cases.update({f"c{corpus}": corpus_fields for corpus in corpora})
+            cases["b513"] = dict(batch_fields, after_shard_reads=2)
+            cases["c131072"] = dict(corpus_fields, after_shard_reads=7, republish_shard_reads=7)
             cases["c8080"] = dict(corpus_fields, checkpoint_commits=1)
 
             def metrics_for(cases):
-                return " ".join(
-                    f"s3wal_{case}_{temperature}_{field} {value}"
-                    for case, metrics in cases.items()
-                    for temperature in ("warm", "reopened")
-                    for field, value in metrics.items()
-                )
+                result = {}
+                for case, fields in cases.items():
+                    for temperature in ("warm", "reopened"):
+                        prefix = f"s3wal_{case}_{temperature}_"
+                        result.update({prefix + field: value for field, value in fields.items()})
+                        gets = 7 if case == "c131072" else 1
+                        result[prefix + "after_shard_gets"] = gets if temperature == "reopened" else 0
+                return result
 
-            complete = metrics_for(cases)
+            def probe_output(metrics):
+                return " ".join(f"{field} {value}" for field, value in metrics.items())
+
+            metrics = metrics_for(cases)
+            for regression in (dict(s3wal_b511_warm_before_shard_reads=1),
+                               dict(s3wal_b513_reopened_after_shard_reads=3),
+                               dict(s3wal_b512_warm_after_shard_gets=1),
+                               dict(s3wal_c8081_reopened_after_shard_gets=0),
+                               dict(s3wal_c8192_warm_after_shard_reads=1024),
+                               dict(s3wal_c512_reopened_republish_shard_reads=2560),
+                               dict(s3wal_c131072_reopened_after_shard_gets=6),
+                               dict(s3wal_c131072_warm_republish_shard_gets=1),
+                               dict(s3wal_c512_warm_rooting_shard_reads=0),
+                               dict(s3wal_c512_reopened_rooting_shard_gets=1),
+                               dict(s3wal_c8080_warm_after_shard_puts=1)):
+                with self.subTest(regression), self.assertRaises(suite.common.BenchmarkError):
+                    suite.validate_checkpoint_publication(metrics | regression, corpora)
+
+            complete = probe_output(metrics)
             for missing in ("s3wal_b513_reopened_validated 1", "s3wal_b511_warm_before_nanos 7",
                             "s3wal_c512_reopened_checkpoint_blocks 2", "s3wal_c8080_warm_after_shard_puts 0",
                             "s3wal_c8081_warm_checkpoint_commits 0", "s3wal_c131072_reopened_after_nanos 9",
-                            "s3wal_c8192_warm_checkpoint_shards 1", "s3wal_b512_warm_after_shard_gets 1",
+                            "s3wal_c8192_warm_checkpoint_shards 1", "s3wal_b512_warm_after_shard_gets 0",
                             "s3wal_c512_reopened_rooting_shard_reads 1",
                             "s3wal_c8192_reopened_republish_nanos 5", "s3wal_c131072_warm_rooting_nanos 6"):
                 binary = fake_probe(root, complete.replace(missing, ""))
@@ -76,11 +98,12 @@ class NativeProbeTests(unittest.TestCase):
             self.assertEqual(metrics["s3wal_c8192_warm_rooting_nanos"], 6)
             self.assertEqual(report["configuration"]["checkpoint_corpora"], corpora)
 
-            selected = {case: fields for case, fields in cases.items() if case.startswith("b") or case == "c8192"}
-            binary = fake_probe(root, metrics_for(selected), corpora="8192")
-            custom = ["--checkpoint-corpora", "8192", *arguments, str(binary)]
+            selected = {case: fields for case, fields in cases.items() if case.startswith("b")}
+            selected["c9000"] = dict(corpus_fields, after_shard_reads=4)
+            binary = fake_probe(root, probe_output(metrics_for(selected)), corpora="9000")
+            custom = ["--checkpoint-corpora", "9000", *arguments, str(binary)]
             self.assertEqual(suite.main(custom), 0)
-            self.assertEqual(json.loads(output.read_text())["configuration"]["checkpoint_corpora"], [8192])
+            self.assertEqual(json.loads(output.read_text())["configuration"]["checkpoint_corpora"], [9000])
             for invalid in ("", "0", "511", "8192,8192", "8192,many"):
                 with self.subTest(invalid=invalid), mock.patch("sys.stderr", io.StringIO()):
                     with self.assertRaises(SystemExit):
@@ -92,13 +115,13 @@ class NativeProbeTests(unittest.TestCase):
             output = root / "report.json"
             arguments = ["--probe", "s3wal-checkpoint-memory", "--blobs", "4096",
                          "--repetitions", "1", "--output", str(output), "--probe-binary"]
-            cases = {f"{phase}_{links}_links_{budget}_mib": links
-                     for links in (1, 64) for budget in suite.S3WAL_MEMORY_BUDGETS for phase in ("walk", "retain")}
-            metrics = "memory_validated 1 largest_shard_bytes 9000000 parent_bytes 70000000 " + " ".join(
-                f"{case}_nanos 9 {case}_shard_reads 16 {case}_shard_gets 0 "
-                f"{case}_peak_records 1 {case}_peak_links {links}"
-                for case, links in cases.items()
-            )
+            metrics = "memory_validated 1 largest_shard_bytes 9000000 parent_bytes 70000000"
+            for budget, walk, retain in ((8, 64, 840), (16, 96, 900), (32, 224, 840), (64, 448, 840)):
+                for links in (1, 64):
+                    for phase, peak in (("walk", walk), ("retain", 960 if links == 1 else retain)):
+                        case = f"{phase}_{links}_links_{budget}_mib"
+                        metrics += (f" {case}_nanos 9 {case}_shard_reads 16 {case}_shard_gets 0"
+                                    f" {case}_peak_records {peak} {case}_peak_links {links * peak}")
             for links in (1, 64):
                 for count, reads in ((511, 1), (512, 1), (513, 2)):
                     for phase in ("record", "replay"):
@@ -106,27 +129,42 @@ class NativeProbeTests(unittest.TestCase):
                         metrics += (f" {case}_nanos 9 {case}_shard_reads {reads} {case}_shard_gets 0"
                                     f" {case}_peak_records 0 {case}_peak_links 0")
             metrics += " parents_3_shards_bytes 14000000 parents_4_shards_bytes 19000000"
-            for case, shards, count, order, phase in suite.checkpoint_order_cases():
-                reads = shards + (phase == "walk")
-                metrics += (f" {case}_nanos 9 {case}_shard_reads {reads} {case}_shard_gets {reads}"
-                            f" {case}_peak_records 512 {case}_peak_links 28736")
+            # Parent reads for walks and comparisons, parent GETs, peak parents.
+            ordered = {511: (4, 4, 4, 384), 512: (4, 4, 4, 384), 513: (4, 5, 4, 385),
+                       1024: (4, 4, 4, 512), 1025: (6, 6, 4, 512)}
+            interleaved = {511: (4, 4, 4, 384), 512: (4, 4, 4, 384), 513: (5, 5, 5, 384),
+                           1024: (8, 8, 8, 384), 1025: (9, 9, 9, 384)}
+            for order, wide in (("ordered", ordered), ("interleaved", interleaved)):
+                cases = {"3_shards": (3, 3, 3, 48), "4_shards": (4, 4, 4, 36)}
+                cases.update({f"4_shards_{count}_parents": values for count, values in wide.items()})
+                for suffix, (walk, compare, gets, peak) in cases.items():
+                    for phase, reads, cold in (("walk", walk + 1, gets + 1), ("compare", compare, gets)):
+                        case = f"{phase}_{order}_{suffix}"
+                        metrics += (f" {case}_nanos 9 {case}_shard_reads {reads} {case}_shard_gets {cold}"
+                                    f" {case}_peak_records {peak} {case}_peak_links {peak * 64}")
             tokens = iter(metrics.split())
             valid = {name: int(value) for name, value in zip(tokens, tokens)}
-            suite.validate_checkpoint_memory(valid | dict(replay_513_links_64_peak_records=512,
-                                                         replay_513_links_64_peak_links=32768,
-                                                         walk_interleaved_4_shards_shard_reads=49))
             for regression in (dict(compare_interleaved_4_shards_shard_gets=3),
                                dict(walk_ordered_4_shards_1025_parents_peak_links=65536),
-                               dict(replay_513_links_64_shard_reads=0)):
+                               dict(compare_ordered_4_shards_513_parents_shard_gets=5),
+                               dict(walk_interleaved_4_shards_1024_parents_shard_reads=10),
+                               dict(walk_interleaved_4_shards_512_parents_peak_records=512,
+                                    walk_interleaved_4_shards_512_parents_peak_links=32768),
+                               dict(walk_64_links_16_mib_peak_records=512, walk_64_links_16_mib_peak_links=32768),
+                               dict(retain_64_links_16_mib_peak_records=960, retain_64_links_16_mib_peak_links=61440),
+                               dict(retain_1_links_8_mib_shard_reads=17),
+                               dict(replay_513_links_64_peak_records=1, replay_513_links_64_peak_links=64),
+                               dict(replay_513_links_64_shard_reads=3)):
                 with self.subTest(regression), self.assertRaisesRegex(suite.common.BenchmarkError, "s3wal"):
                     suite.validate_checkpoint_memory(valid | regression)
             for missing in ("memory_validated 1", "largest_shard_bytes 9000000", "parent_bytes 70000000",
                             "parents_3_shards_bytes 14000000", "parents_4_shards_bytes 19000000",
-                            "compare_ordered_3_shards_peak_links 28736", "compare_interleaved_4_shards_shard_gets 4",
-                            "walk_ordered_4_shards_shard_reads 5", "walk_interleaved_3_shards_peak_records 512",
-                            "walk_1_links_16_mib_nanos 9", "retain_64_links_16_mib_peak_records 1",
+                            "compare_ordered_3_shards_peak_links 3072", "compare_interleaved_4_shards_shard_gets 4",
+                            "walk_ordered_4_shards_shard_reads 5", "walk_interleaved_3_shards_peak_records 48",
+                            "walk_1_links_8_mib_nanos 9", "retain_64_links_16_mib_peak_records 900",
+                            "walk_64_links_32_mib_peak_links 14336", "retain_1_links_64_mib_shard_reads 16",
                             "walk_ordered_4_shards_511_parents_nanos 9",
-                            "compare_interleaved_4_shards_1025_parents_shard_reads 4",
+                            "compare_interleaved_4_shards_1025_parents_shard_reads 9",
                             "record_511_links_1_peak_links 0", "replay_512_links_64_peak_records 0",
                             "record_513_links_64_shard_gets 0"):
                 binary = fake_probe(root, metrics.replace(missing, ""))
@@ -161,21 +199,29 @@ class NativeProbeTests(unittest.TestCase):
             output = root / "report.json"
             arguments = ["--probe", "s3wal-checkpoint-traversal", "--blobs", "4096",
                          "--repetitions", "1", "--output", str(output), "--probe-binary"]
-            cases = ["walk_511_links_1", "walk_512_links_1", "walk_513_links_1",
-                     "walk_8192_links_1", "walk_513_links_64", "retain_1023", "retain_1024",
-                     "retain_1025", "retain_2047", "retain_2048", "retain_2049"]
-            cases += [f"witness_{count}_links_{links}" for count in (511, 512, 513) for links in (1, 64)]
-            metrics = "traversal_validated 1 " + " ".join(
-                f"{case}_nanos 9 {case}_shard_reads 1 {case}_shard_gets 0" for case in cases
-            )
+            cases = {"walk_511_links_1": 2, "walk_512_links_1": 2, "walk_513_links_1": 3,
+                     "walk_8192_links_1": 17, "walk_513_links_64": 3, "retain_1023": 1,
+                     "retain_1024": 1, "retain_1025": 2, "retain_2047": 2, "retain_2048": 1,
+                     "retain_2049": 1}
+            for links in (1, 64):
+                cases.update({f"witness_{count}_links_{links}": reads
+                              for count, reads in ((511, 1), (512, 1), (513, 2))})
+            metrics = {"traversal_validated": 1}
+            for case, reads in cases.items():
+                metrics.update({case + "_nanos": 9, case + "_shard_reads": reads, case + "_shard_gets": 0})
+            for case, reads in cases.items():
+                for field, value in (("_shard_reads", reads + 1), ("_shard_gets", 1)):
+                    with self.subTest(case=case, field=field), self.assertRaisesRegex(suite.common.BenchmarkError, case):
+                        suite.validate_checkpoint_traversal(metrics | {case + field: value})
+            complete = " ".join(f"{field} {value}" for field, value in metrics.items())
             for missing in ("traversal_validated 1", "walk_513_links_64_nanos 9",
                             "witness_511_links_1_nanos 9", "witness_512_links_64_shard_gets 0",
-                            "witness_513_links_64_shard_reads 1", "retain_2047_shard_reads 1"):
-                binary = fake_probe(root, metrics.replace(missing, ""))
-                with self.assertRaisesRegex(suite.common.BenchmarkError, "incomplete s3wal traversal"):
+                            "witness_513_links_64_shard_reads 2", "retain_2047_shard_reads 2"):
+                binary = fake_probe(root, complete.replace(missing, ""))
+                with self.assertRaisesRegex(suite.common.BenchmarkError, "s3wal"):
                     suite.main(arguments + [str(binary)])
                 self.assertFalse(output.exists())
-            self.assertEqual(suite.main(arguments + [str(fake_probe(root, metrics))]), 0)
+            self.assertEqual(suite.main(arguments + [str(fake_probe(root, complete))]), 0)
 
     def test_raw_blob_closures_requires_every_batch_to_be_full(self):
         with tempfile.TemporaryDirectory() as directory:

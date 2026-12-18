@@ -178,6 +178,9 @@ closures and records their witnesses. Each case reports the checkpoint's
 shards and blocks and each publication's shard, fragment and manifest work.
 The probe rejects checkpoints during timed publications, verifies records and
 closure witnesses and requires fsck to report only the unrooted objects.
+For the batch cases and default corpora the runner checks exact logical
+reads and physical GETs for publication and republication. Rooting must
+read cached shards without issuing further GETs.
 The in-memory object store isolates checkpoint work from network latency.
 Run `benchmark all --suites s3wal-publication-checkpoints` to include the suite.
 Use `--bin-dir` with `benchmark all` or `--probe-binary` with `benchmark run`
@@ -209,28 +212,34 @@ key, an overlay record and a witness added in the overlay.
 
 Collection retains evenly spaced records from 4,096 around the 1,024-key
 page size and the half-live threshold. A full read checks the retained
-records, witnesses and birth generations. The probe reports elapsed
-nanoseconds per case and peak RSS for the whole process.
+records, witnesses and birth generations. The runner checks the exact
+number of logical reads and requires zero GETs for every warm walk,
+witness query and retention case. The probe reports elapsed nanoseconds
+per case and peak RSS for the whole process.
 
 ## s3wal checkpoint memory
 
 `benchmark run s3wal-checkpoint-memory --output /tmp/s3wal-memory.json`
-measures checkpoint lookup work. The unbounded baseline uses the same
-`16_mib` metric suffix as the later bounded implementation for comparison.
-Its 15 parent shards together exceed 64 MiB. The first exceeds 8 MiB.
+compares lookup budgets of 8, 16, 32 and 64 MiB on the same checkpoint.
+Its 15 parent shards together exceed 64 MiB. The first exceeds 8 MiB so
+the smallest budget must still make progress on an oversized shard.
 Among 8,192 parents, one in eight links to one leaf and the rest share 64
 leaves with 128-byte identifiers. Each selection walks 512 parents and
 separately retains 960 parents plus their leaves. The probe reads back all
 retained records and checks their links and birth generations.
 
-The probe also walks and compares 48 existing parents with 64 links
+At 16 MiB the probe also walks and compares 48 existing parents with 64 links
 each in key order and in round-robin shard order. Three parent shards fit
 16 MiB and four exceed it. Four-shard cases also cover 511, 512, 513,
-1,024 and 1,025 parents to cross one and two 512-key windows. Each operation starts with a fresh 8 MiB
-cache that can hold one parent shard. Repeated GETs reveal the cost of
-revisiting evicted shards. A walk also reads the shared leaf shard. The
-`compare_*` cases are synthetic insertion lookup stress tests. They check
-existing records in caller order. Republishing them would add no objects
+1,024 and 1,025 parents to cross one and two 512-key windows. Each
+operation starts with a fresh 8 MiB cache that can hold one parent shard.
+The runner checks exact reads, GETs and peak decoded records. An ordered
+batch split inside a shard can read it again from cache. Interleaved
+windows revisit the first shard after eviction, requiring another GET.
+A walk also reads the shared leaf shard.
+
+The synthetic `compare_*` cases exercise insertion lookups for existing
+records in caller order. Republishing those records would add no objects
 to a persisted delta, whose objects must be new and sorted by key.
 
 On a separate single-shard checkpoint the probe records and replays
@@ -240,13 +249,14 @@ the exact witness keys in the mutation, delta and replayed state.
 Each operation reports elapsed nanoseconds, peak simultaneously live
 decoded records with nonempty links (`peak_records`) and their total links
 (`peak_links`). These counts include records awaiting collection output.
-Witness-only operations report decoded link arrays too. Peak RSS covers
+Witness-only operations must decode zero link arrays. Peak RSS covers
 the entire process, including fixture creation and verification.
 
 Across checkpoint suites, `shard_reads` counts logical accesses including
 cache hits and `shard_gets` counts physical storage GET requests.
-Run all three with
-`benchmark all --suites s3wal-publication-checkpoints,s3wal-checkpoint-traversal,s3wal-checkpoint-memory`.
+Run all four with
+`benchmark all --suites s3wal-publication-checkpoints,s3wal-checkpoint-traversal,s3wal-checkpoint-memory,s3wal-checkpoint-replay`.
+
 ## Concurrent publication
 
 `benchmark run concurrent-publication --depth 64 --files 16 --output /tmp/concurrent-publication.json`

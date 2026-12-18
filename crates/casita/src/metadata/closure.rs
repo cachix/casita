@@ -131,6 +131,27 @@ impl<'a> ClosureWalk<'a> {
         self.queue.iter().map(|visit| &visit.key)
     }
 
+    /// For groups decoded out of order, keep only each unseen child's
+    /// earliest parent until the whole queue prefix can be visited in order.
+    #[cfg(feature = "s3")]
+    pub(super) fn stage_children(
+        &self,
+        parents: &mut std::collections::BTreeMap<ObjectKey, usize>,
+        slot: usize,
+        visit: ClosureVisit<'_>,
+    ) {
+        if visit.witness.is_recorded() || self.newly_validated.contains(&self.queue[slot].key) {
+            return;
+        }
+        for link in visit.links {
+            if let Some(first) = parents.get_mut(link) {
+                *first = (*first).min(slot);
+            } else if !self.seen.contains(link) {
+                parents.insert(link.clone(), slot);
+            }
+        }
+    }
+
     /// Consume the front key with its lookup result, or `None` if missing.
     pub(crate) fn visit(&mut self, found: Option<ClosureVisit<'_>>) -> Result<(), MetadataError> {
         let PendingClosureVisit { from, key } =

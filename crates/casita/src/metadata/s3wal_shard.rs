@@ -467,19 +467,20 @@ impl ObjectShardStorage {
         .await
     }
 
-    /// Return one result per key, in input order, reading each routed shard
-    /// once and decoding each selected block once.
+    /// Read each routed shard once. A failed shard only invalidates results
+    /// from its first affected input slot onward, regardless of read order.
     pub(super) async fn lookup_batch<P: Projection>(
         &self,
         map: &StateShardMap,
         keys: &[&ObjectKey],
-    ) -> Result<Vec<Option<P>>, MetadataError> {
-        // Closure verification often requests just one record.
+    ) -> LookupBatch<P> {
         if let [key] = keys {
-            return Ok(vec![self.lookup::<P>(map, key).await?]);
+            return match self.lookup::<P>(map, key).await {
+                Ok(entry) => LookupBatch::complete(vec![entry]),
+                Err(error) => LookupBatch::failed(error),
+            };
         }
-        let mut found = vec![None; keys.len()];
-        // Keyed by each shard's first key, so shards are read in key order.
+        let mut batch = LookupBatch::complete(vec![None; keys.len()]);
         let mut requests = BTreeMap::<&ObjectKey, ShardRequest<'_>>::new();
         for (slot, key) in keys.iter().enumerate() {
             if let Some(reference) = map.object_shard(key) {
@@ -494,17 +495,40 @@ impl ObjectShardStorage {
             }
         }
         for ShardRequest { reference, slots } in requests.into_values() {
+            let slots = &slots[..slots.partition_point(|&slot| slot < batch.entries.len())];
+            if slots.is_empty() {
+                continue;
+            }
             let requested = slots.iter().map(|slot| keys[*slot]).collect::<Vec<_>>();
-            let decode = |shard: &VerifiedObjectShard| {
-                lookup_verified_object_shard_batch::<P>(shard, reference, &requested)
+            // Keep the checked prefix if a refresh fails before decoding.
+            // A fresh decode supersedes the cached result in its entirety.
+            let mut prefix = Vec::new();
+            let stored = self
+                .read_checked(reference, |shard| {
+                    prefix = Vec::new();
+                    let decoded =
+                        lookup_verified_object_shard_batch::<P>(shard, reference, &requested);
+                    match decoded.error {
+                        Some(error) => {
+                            prefix = decoded.entries;
+                            Err(error)
+                        }
+                        None => Ok(decoded.entries),
+                    }
+                })
+                .await;
+            let entries = match stored {
+                Ok(entries) => entries,
+                Err(error) => {
+                    batch.fail_at(slots[prefix.len()], error);
+                    prefix
+                }
             };
-            let stored = self.read_checked(reference, decode).await?;
-            debug_assert_eq!(stored.len(), slots.len());
-            for (slot, stored) in slots.into_iter().zip(stored) {
-                found[slot] = stored;
+            for (&slot, entry) in slots.iter().zip(entries) {
+                batch.entries[slot] = entry;
             }
         }
-        Ok(found)
+        batch
     }
 
     pub(super) async fn read(
@@ -521,7 +545,7 @@ impl ObjectShardStorage {
     async fn read_checked<T>(
         &self,
         reference: &ObjectShardRef,
-        decode: impl Fn(&VerifiedObjectShard) -> io::Result<T>,
+        mut decode: impl FnMut(&VerifiedObjectShard) -> io::Result<T>,
     ) -> Result<T, MetadataError> {
         if let Some(bytes) = self.cached(reference)? {
             if let Ok(entries) = VerifiedObjectShard::cached(bytes.clone(), reference)
@@ -1546,6 +1570,52 @@ fn lookup_verified_object_shard<P: Projection>(
     Ok(None)
 }
 
+/// The complete input-ordered results, or a verified prefix followed by the
+/// original read error. A miss in the prefix is distinct from a failed read.
+pub(super) struct LookupBatch<P, E = MetadataError> {
+    pub(super) entries: Vec<Option<P>>,
+    pub(super) error: Option<E>,
+}
+
+impl<P, E> LookupBatch<P, E> {
+    pub(super) fn complete(entries: Vec<Option<P>>) -> Self {
+        Self {
+            entries,
+            error: None,
+        }
+    }
+
+    pub(super) fn fail_at(&mut self, slot: usize, error: E) {
+        self.entries.truncate(slot);
+        self.error = Some(error);
+    }
+
+    fn failed(error: E) -> Self {
+        Self {
+            entries: Vec::new(),
+            error: Some(error),
+        }
+    }
+
+    pub(super) fn into_entries(self) -> Result<Vec<Option<P>>, E> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.entries),
+        }
+    }
+
+    pub(super) fn into_results(self) -> impl Iterator<Item = Result<Option<P>, E>> {
+        self.entries.into_iter().map(Ok).chain(self.error.map(Err))
+    }
+
+    /// Keep the terminal miss so the caller can report its parent. A
+    /// previously encountered error belonged to a later input slot.
+    pub(super) fn missing_at(&mut self, slot: usize) {
+        self.entries.truncate(slot + 1);
+        self.error = None;
+    }
+}
+
 /// The requests one routed object shard answers in a batch lookup.
 struct ShardRequest<'a> {
     reference: &'a ObjectShardRef,
@@ -1565,9 +1635,12 @@ fn lookup_verified_object_shard_batch<P: Projection>(
     shard: &VerifiedObjectShard,
     reference: &ObjectShardRef,
     keys: &[&ObjectKey],
-) -> io::Result<Vec<Option<P>>> {
-    let mut found = vec![None; keys.len()];
-    let blocks = decode_block_directory(shard, reference)?;
+) -> LookupBatch<P, io::Error> {
+    let blocks = match decode_block_directory(shard, reference) {
+        Ok(blocks) => blocks,
+        Err(error) => return LookupBatch::failed(error),
+    };
+    let mut found = LookupBatch::complete(vec![None; keys.len()]);
     // One bucket per directory entry. Only touched blocks allocate slots.
     let mut slots_by_block = vec![Vec::new(); blocks.len()];
     for (slot, key) in keys.iter().enumerate() {
@@ -1579,10 +1652,19 @@ fn lookup_verified_object_shard_batch<P: Projection>(
         }
     }
     for (block_index, slots) in slots_by_block.into_iter().enumerate() {
-        if slots.is_empty() {
+        let Some(&first) = slots.first() else {
+            continue;
+        };
+        if first >= found.entries.len() {
             continue;
         }
-        let block = blocks[block_index].view(shard)?;
+        let block = match blocks[block_index].view(shard) {
+            Ok(block) => block,
+            Err(error) => {
+                found.fail_at(first, error);
+                continue;
+            }
+        };
         let mut hits = slots
             .into_iter()
             .filter_map(|slot| {
@@ -1595,14 +1677,26 @@ fn lookup_verified_object_shard_batch<P: Projection>(
         // shares its decoding.
         hits.sort_unstable_by_key(|hit| hit.record);
         for same_record in hits.chunk_by(|left, right| left.record == right.record) {
-            let stored = P::from_block(&block, same_record[0].record)?;
-            for hit in &same_record[1..] {
-                found[hit.slot] = Some(stored.clone());
+            // Blocks and records are decoded in key order. An earlier input
+            // slot can still supersede a failure from a previous record.
+            let end = found.entries.len();
+            let mut hits = same_record.iter().filter(|hit| hit.slot < end);
+            let Some(first) = hits.next() else { continue };
+            match P::from_block(&block, first.record) {
+                Ok(stored) => {
+                    for hit in hits {
+                        found.entries[hit.slot] = Some(stored.clone());
+                    }
+                    found.entries[first.slot] = Some(stored);
+                }
+                Err(error) => {
+                    let earliest = hits.fold(first.slot, |slot, hit| slot.min(hit.slot));
+                    found.fail_at(earliest, error);
+                }
             }
-            found[same_record[0].slot] = Some(stored);
         }
     }
-    Ok(found)
+    found
 }
 
 #[cfg(test)]
@@ -2377,6 +2471,7 @@ mod tests {
             shards
                 .lookup_batch::<StoredObject>(&map, &[])
                 .await
+                .into_entries()
                 .unwrap()
                 .is_empty()
         );
@@ -2399,6 +2494,7 @@ mod tests {
             shards
                 .lookup_batch::<StoredObject>(&map, &keys)
                 .await
+                .into_entries()
                 .unwrap(),
             expected
         );
@@ -2408,6 +2504,7 @@ mod tests {
             shards
                 .lookup_batch::<ClosureWitness>(&map, &keys)
                 .await
+                .into_entries()
                 .unwrap(),
             expected
                 .iter()
@@ -2418,6 +2515,7 @@ mod tests {
             shards
                 .lookup_batch::<ObjectRecord>(&map, &keys)
                 .await
+                .into_entries()
                 .unwrap(),
             expected
                 .iter()
@@ -2428,6 +2526,7 @@ mod tests {
             shards
                 .lookup_batch::<WitnessedClosureRecord>(&map, &keys)
                 .await
+                .into_entries()
                 .unwrap(),
             expected
                 .into_iter()
@@ -2453,17 +2552,16 @@ mod tests {
                 .born_at(5),
         ])
         .unwrap();
-        let (key, absent, first) = (
-            linked.key().clone(),
-            record(4).key().clone(),
-            record(1).key().clone(),
-        );
+        let key = linked.key().clone();
+        let absent = record(4).key().clone();
+        let first = record(1).key().clone();
         let keys = [&key, &absent, &key, &first, &key];
         let found = lookup_verified_object_shard_batch::<StoredObject>(
             &verified(&encoded),
             &encoded.reference,
             &keys,
         )
+        .into_entries()
         .unwrap();
         assert_eq!(found[1], None);
         assert_eq!(
@@ -2485,6 +2583,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_malformed_record_preserves_sharing_in_the_verified_prefix() {
+        let bad = record(1).with_repeated_link(record(9).key().clone());
+        let base = record(2);
+        let good = ObjectRecord::new(
+            base.key().clone(),
+            base.payload(),
+            7,
+            vec![record(9).key().clone()],
+        )
+        .unwrap();
+        let shard = encode_object_shard(&[bad, good].map(StoredObject::unvalidated)).unwrap();
+        let reference = &shard.reference;
+        let batch = lookup_verified_object_shard_batch::<ObjectRecord>(
+            &verified(&shard),
+            reference,
+            &[
+                &reference.last,
+                &reference.last,
+                &reference.first,
+                &reference.last,
+            ],
+        );
+        assert!(batch.error.is_some());
+        let [Some(first), Some(second)] = batch.entries.as_slice() else {
+            panic!("expected the two records before the malformed key");
+        };
+        assert_eq!(first.links().as_ptr(), second.links().as_ptr());
+    }
+
     fn verified(encoded: &EncodedObjectShard) -> VerifiedObjectShard {
         VerifiedObjectShard::verify(Arc::new(encoded.bytes.to_vec()), &encoded.reference).unwrap()
     }
@@ -2504,6 +2632,7 @@ mod tests {
                 &encoded.reference,
                 &[&key, &key]
             )
+            .into_entries()
             .unwrap(),
             vec![Some(StoredObject::unvalidated(record(1)).witnessed().born_at(17)); 2],
         );
@@ -2554,6 +2683,7 @@ mod tests {
                 reference,
                 &[key, &reference.last],
             )
+            .into_entries()
             .is_err()
         );
         assert!(decode_verified_object_shard(&shard, reference).is_err());
@@ -2634,6 +2764,7 @@ mod tests {
             let keys = [entries[0].record.key(), entries[599].record.key()];
             assert_eq!(
                 lookup_verified_object_shard_batch::<ClosureWitness>(&shard, &reference, &keys)
+                    .into_entries()
                     .unwrap_err()
                     .to_string(),
                 message
@@ -2667,6 +2798,7 @@ mod tests {
                 &encoded.reference,
                 &[key, entries[512].record.key(), key],
             )
+            .into_entries()
             .unwrap(),
             [None, Some(ClosureWitness::Absent), None]
         );
@@ -2695,6 +2827,7 @@ mod tests {
                     &reference,
                     &[key, key]
                 )
+                .into_entries()
                 .unwrap_err()
                 .to_string(),
                 message
@@ -3070,6 +3203,7 @@ mod tests {
                 let found = shards
                     .lookup_batch::<ClosureWitness>(&map, &keys)
                     .await
+                    .into_entries()
                     .unwrap();
                 assert_eq!(found, [Some(entries[3].witness), Some(selected.witness)]);
             }
@@ -3086,6 +3220,7 @@ mod tests {
                 let found = shards
                     .lookup_batch::<StoredObject>(&map, &[selected.record.key()])
                     .await
+                    .into_entries()
                     .unwrap();
                 assert_eq!(found, [Some(selected.clone())]);
             }
@@ -3132,12 +3267,13 @@ mod tests {
             shards
                 .lookup_batch::<StoredObject>(&map, &[first.record.key()])
                 .await
+                .into_entries()
                 .unwrap(),
             [Some(first.clone())]
         );
         assert_eq!(shards.stats().get_requests, 0);
         assert!(matches!(
-            shards.lookup_batch::<StoredObject>(&map, &[&reference.last]).await,
+            shards.lookup_batch::<StoredObject>(&map, &[&reference.last]).await.into_entries(),
             Err(MetadataError::Corruption(message)) if message.contains("block checksum mismatch")
         ));
         assert_eq!(shards.stats().get_requests, 1);

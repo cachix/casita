@@ -19,15 +19,15 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use futures::stream::BoxStream;
 
-use super::closure::{ClosureWitness, WitnessedClosureRecord};
+use super::closure::{ClosureVisit, ClosureWalk, ClosureWitness, WitnessedClosureRecord};
 #[cfg(test)]
 use super::s3wal_shard::MAX_STATE_MAP_BYTES;
 #[cfg(test)]
 use super::s3wal_shard::decoded_records::{DecodedRecordTracker, LOOKUP_BUDGET_BYTES};
 use super::s3wal_shard::{
     CheckedClosureWitness, DEFAULT_OBJECT_SHARD_TARGET_BYTES, DEFAULT_ROOT_SHARD_TARGET_BYTES,
-    DEFAULT_SHARD_CACHE_BYTES, ObjectShardRef, ObjectShardStorage, Projection, StateShardMap,
-    StoredObject, decode_state_shard_map, encode_object_shard, encode_root_shard,
+    DEFAULT_SHARD_CACHE_BYTES, LookupBatch, ObjectShardRef, ObjectShardStorage, Projection,
+    StateShardMap, StoredObject, decode_state_shard_map, encode_object_shard, encode_root_shard,
     encode_state_shard_map,
 };
 use super::{
@@ -1237,6 +1237,22 @@ impl StateDelta {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RecordMatch {
+    Equal,
+    Conflict,
+}
+
+impl RecordMatch {
+    fn compare(existing: &ObjectRecord, proposed: &ObjectRecord) -> Self {
+        if existing == proposed {
+            Self::Equal
+        } else {
+            Self::Conflict
+        }
+    }
+}
+
 enum ObjectInsertion<'a> {
     Inserted(&'a ObjectRecord),
     Unchanged,
@@ -1264,13 +1280,13 @@ impl StateData {
     fn insert_object(
         &mut self,
         record: Cow<'_, ObjectRecord>,
-        prefetched: Option<&ObjectRecord>,
+        prefetched: Option<RecordMatch>,
         generation: u64,
     ) -> Result<ObjectInsertion<'_>, ObjectKey> {
         let previous = match prefetched {
             Some(previous) => previous,
             None => match self.objects.entry(record.key().clone()) {
-                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Occupied(entry) => RecordMatch::compare(entry.get(), &record),
                 Entry::Vacant(entry) => {
                     self.birth_generations
                         .insert(entry.key().clone(), generation);
@@ -1278,10 +1294,9 @@ impl StateData {
                 }
             },
         };
-        if previous == record.as_ref() {
-            Ok(ObjectInsertion::Unchanged)
-        } else {
-            Err(record.key().clone())
+        match previous {
+            RecordMatch::Equal => Ok(ObjectInsertion::Unchanged),
+            RecordMatch::Conflict => Err(record.key().clone()),
         }
     }
 
@@ -1382,7 +1397,9 @@ impl MetadataSnapshot for S3WalSnapshot {
         for chunk in keys.chunks(OBJECT_LOOKUP_BATCH) {
             let keys = chunk.iter().collect::<Vec<_>>();
             records.extend(
-                lookup_state_objects::<ObjectRecord>(&self.shards, &self.state, &keys).await?,
+                lookup_state_objects::<ObjectRecord>(&self.shards, &self.state, &keys)
+                    .await
+                    .into_entries()?,
             );
         }
         Ok(records)
@@ -1404,7 +1421,8 @@ impl MetadataSnapshot for S3WalSnapshot {
             }
             let found =
                 lookup_pending::<ClosureWitness>(&self.shards, &self.state.base_objects, &pending)
-                    .await?;
+                    .await
+                    .into_entries()?;
             for (lookup, stored) in pending.iter().zip(found) {
                 results[lookup.slot] = stored.is_some_and(ClosureWitness::is_recorded);
             }
@@ -1940,15 +1958,11 @@ async fn apply_delta(
         ));
     }
     let generation = next_generation(state.generation)?;
-    let mut records = delta.objects.iter();
-    while records.len() != 0 {
-        let keys = ObjectLookupBudget::STANDARD
-            .group(state, records.clone().map(ObjectRecord::key))
-            .collect::<Vec<_>>();
-        let found = lookup_state_objects::<ObjectRecord>(shards, state, &keys).await?;
-        for (record, prefetched) in records.by_ref().take(keys.len()).zip(found) {
+    for records in delta.objects.chunks(OBJECT_LOOKUP_BATCH) {
+        let found = lookup_insertions(shards, state, records.iter()).await;
+        for (record, prefetched) in records.iter().zip(found.into_results()) {
             state
-                .insert_object(Cow::Borrowed(record), prefetched.as_ref(), generation)
+                .insert_object(Cow::Borrowed(record), prefetched?, generation)
                 .map_err(|key| {
                     MetadataError::Corruption(format!("s3wal delta changes immutable object {key}"))
                 })?;
@@ -1959,9 +1973,11 @@ async fn apply_delta(
     // Existing witnesses are visible to the walk through the state lookup.
     let mut newly_validated = BTreeSet::new();
     for keys in delta.validated.chunks(OBJECT_LOOKUP_BATCH) {
-        let witnesses = lookup_checked_closure_witnesses(shards, state, keys).await?;
+        let witnesses = lookup_checked_closure_witnesses(shards, state, keys)
+            .await
+            .into_results();
         for (key, witness) in keys.iter().zip(witnesses) {
-            let Some(CheckedClosureWitness { witness }) = witness else {
+            let Some(CheckedClosureWitness { witness }) = witness? else {
                 return Err(MetadataError::Corruption(format!(
                     "s3wal delta validates missing object {key}"
                 )));
@@ -2188,9 +2204,11 @@ async fn collect_sparse_retained_shards(
                 .group(state, remaining.iter())
                 .collect::<Vec<_>>();
             remaining = &remaining[keys.len()..];
-            let found = lookup_state_objects::<StoredObject>(shards, state, &keys).await?;
+            let found = lookup_required::<StoredObject>(shards, state, &keys)
+                .await
+                .into_results();
             for (key, stored) in keys.into_iter().zip(found) {
-                let stored = stored.ok_or_else(|| {
+                let stored = stored?.ok_or_else(|| {
                     MetadataError::InvalidRetainedSet(format!("unknown retained key {key}"))
                 })?;
                 validate_retained_links(retained, &stored.record).await?;
@@ -2215,21 +2233,20 @@ async fn insert_mutation_objects(
     let mut inserted = 0;
     let mut objects = objects.into_iter();
     while objects.len() != 0 {
-        let keys = ObjectLookupBudget::STANDARD
-            .group(
-                state,
-                objects
-                    .as_slice()
-                    .iter()
-                    .map(|object| object.record().key()),
-            )
-            .collect::<Vec<_>>();
-        let count = keys.len();
-        let found = lookup_state_objects::<ObjectRecord>(shards, state, &keys).await?;
-        for (verified, prefetched) in objects.by_ref().take(count).zip(found) {
+        let records = objects
+            .as_slice()
+            .iter()
+            .take(OBJECT_LOOKUP_BATCH)
+            .map(crate::VerifiedObject::record);
+        let found = lookup_insertions(shards, state, records).await;
+        for (verified, prefetched) in objects
+            .by_ref()
+            .take(OBJECT_LOOKUP_BATCH)
+            .zip(found.into_results())
+        {
             let record = Cow::Owned(verified.into_record());
             if let ObjectInsertion::Inserted(record) = state
-                .insert_object(record, prefetched.as_ref(), state.generation)
+                .insert_object(record, prefetched?, state.generation)
                 .map_err(MetadataError::ImmutableConflict)?
             {
                 if let Some(delta) = delta.as_deref_mut() {
@@ -2251,9 +2268,9 @@ async fn lookup_checked_closure_witnesses(
     shards: &ObjectShardStorage,
     state: &StateData,
     keys: &[ObjectKey],
-) -> Result<Vec<Option<CheckedClosureWitness>>, MetadataError> {
+) -> LookupBatch<CheckedClosureWitness> {
     let refs = keys.iter().collect::<Vec<_>>();
-    lookup_state_objects::<CheckedClosureWitness>(shards, state, &refs).await
+    lookup_required::<CheckedClosureWitness>(shards, state, &refs).await
 }
 
 async fn record_closure_witnesses(
@@ -2268,9 +2285,11 @@ async fn record_closure_witnesses(
             .by_ref()
             .take(OBJECT_LOOKUP_BATCH)
             .collect::<Vec<_>>();
-        let found = lookup_checked_closure_witnesses(shards, state, &keys).await?;
+        let found = lookup_checked_closure_witnesses(shards, state, &keys)
+            .await
+            .into_results();
         for (key, witness) in keys.into_iter().zip(found) {
-            let Some(CheckedClosureWitness { witness }) = witness else {
+            let Some(CheckedClosureWitness { witness }) = witness? else {
                 return Err(MetadataError::MissingObject {
                     missing: key,
                     from: None,
@@ -2435,6 +2454,13 @@ impl ObjectLookupBudget {
     }
 }
 
+/// Whether the caller requires every key in a scattered lookup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingKeyPolicy {
+    Continue,
+    Stop,
+}
+
 /// A key absent from the in-memory state, to be resolved from the
 /// checkpoint's object shards into slot `slot` of a batch result.
 struct PendingLookup<'a> {
@@ -2443,18 +2469,117 @@ struct PendingLookup<'a> {
     key: &'a ObjectKey,
 }
 
+/// Reduce each record to a comparison before releasing its group. Apply
+/// insertions in input order so duplicates see earlier inserts in the overlay.
+async fn lookup_insertions<'a>(
+    shards: &ObjectShardStorage,
+    state: &StateData,
+    records: impl Iterator<Item = &'a ObjectRecord> + Clone,
+) -> LookupBatch<RecordMatch> {
+    let keys = records.clone().map(ObjectRecord::key).collect::<Vec<_>>();
+    if ObjectLookupBudget::STANDARD
+        .group(state, keys.iter().copied())
+        .count()
+        == keys.len()
+    {
+        let batch = lookup_state_objects::<ObjectRecord>(shards, state, &keys).await;
+        return LookupBatch {
+            entries: batch
+                .entries
+                .into_iter()
+                .zip(records)
+                .map(|(entry, record)| {
+                    entry.map(|existing| RecordMatch::compare(&existing, record))
+                })
+                .collect(),
+            error: batch.error,
+        };
+    }
+    let records = records.collect::<Vec<_>>();
+    lookup_scattered(
+        shards,
+        state,
+        &keys,
+        MissingKeyPolicy::Continue,
+        |slot, existing: ObjectRecord| RecordMatch::compare(&existing, records[slot]),
+    )
+    .await
+}
+
 /// Look up `pending` in the checkpoint's object shards, returning one result
 /// per lookup, in order.
 async fn lookup_pending<P: Projection>(
     shards: &ObjectShardStorage,
     map: &StateShardMap,
     pending: &[PendingLookup<'_>],
-) -> Result<Vec<Option<P>>, MetadataError> {
-    if pending.is_empty() {
-        return Ok(Vec::new());
-    }
+) -> LookupBatch<P> {
     let keys = pending.iter().map(|lookup| lookup.key).collect::<Vec<_>>();
     shards.lookup_batch(map, &keys).await
+}
+
+/// Callers reject the first missing key. Stop routing at the first known
+/// miss, even if earlier keys still need to be checked against a shard.
+async fn lookup_required<P: StateProjection>(
+    shards: &ObjectShardStorage,
+    state: &StateData,
+    keys: &[&ObjectKey],
+) -> LookupBatch<P> {
+    let count = required_prefix(state, keys);
+    let mut batch = lookup_state_objects::<P>(shards, state, &keys[..count]).await;
+    if count < keys.len() && batch.error.is_none() {
+        batch.entries.push(None);
+    }
+    batch
+}
+
+/// Group an oversized window by shard, then process each group in input
+/// order. Only the compact projection survives across groups. A failure
+/// shortens the remaining work to the original input prefix.
+async fn lookup_scattered<P: StateProjection, T: Clone>(
+    shards: &ObjectShardStorage,
+    state: &StateData,
+    keys: &[&ObjectKey],
+    missing: MissingKeyPolicy,
+    mut project: impl FnMut(usize, P) -> T,
+) -> LookupBatch<T> {
+    let mut slots = (0..keys.len()).collect::<Vec<_>>();
+    if !keys.is_sorted() {
+        slots.sort_unstable_by_key(|&slot| keys[slot]);
+    }
+    let mut remaining = slots.as_mut_slice();
+    let mut result = LookupBatch::complete(vec![None; keys.len()]);
+    while !remaining.is_empty() {
+        let count = ObjectLookupBudget::STANDARD
+            .group(state, remaining.iter().map(|&slot| keys[slot]))
+            .count();
+        let (group, rest) = remaining.split_at_mut(count);
+        remaining = rest;
+        group.sort_unstable();
+        let group = &group[..group.partition_point(|&slot| slot < result.entries.len())];
+        if group.is_empty() {
+            continue;
+        }
+        let requested = group.iter().map(|&slot| keys[slot]).collect::<Vec<_>>();
+        let found = lookup_state_objects::<P>(shards, state, &requested).await;
+        for (&slot, entry) in group.iter().zip(found.into_results()) {
+            match entry {
+                Ok(Some(entry)) => {
+                    result.entries[slot] = Some(project(slot, entry));
+                    continue;
+                }
+                Ok(None) if missing == MissingKeyPolicy::Continue => continue,
+                Ok(None) => result.missing_at(slot),
+                Err(error) => result.fail_at(slot, error),
+            }
+            // Slots within this group are ordered. Other groups can
+            // still contain earlier FIFO inputs.
+            if slot == 0 {
+                return result;
+            }
+            break;
+        }
+    }
+    result
 }
 
 /// Select the same fields from overlay records as from checkpoint blocks.
@@ -2522,34 +2647,46 @@ async fn lookup_state_objects<P: StateProjection>(
     shards: &ObjectShardStorage,
     state: &StateData,
     keys: &[&ObjectKey],
-) -> Result<Vec<Option<P>>, MetadataError> {
+) -> LookupBatch<P> {
     if state.objects.is_empty() {
-        let mut found = shards.lookup_batch::<P>(&state.base_objects, keys).await?;
+        let mut found = shards.lookup_batch::<P>(&state.base_objects, keys).await;
         if !state.validated.is_empty() {
-            for (key, entry) in keys.iter().zip(&mut found) {
+            for (key, entry) in keys.iter().zip(&mut found.entries) {
                 if let Some(stored) = entry {
                     stored.merge_overlay(state, key);
                 }
             }
         }
-        return Ok(found);
+        return found;
     }
-    let mut found = vec![None; keys.len()];
+    let mut found = LookupBatch::complete(vec![None; keys.len()]);
     let mut pending = Vec::new();
     for (slot, key) in keys.iter().copied().enumerate() {
         match state.objects.get(key) {
-            Some(record) => found[slot] = Some(P::from_overlay(state, record)?),
+            Some(record) => match P::from_overlay(state, record) {
+                Ok(entry) => found.entries[slot] = Some(entry),
+                Err(error) => {
+                    found.fail_at(slot, error);
+                    break;
+                }
+            },
             None => pending.push(PendingLookup { slot, key }),
         }
     }
-    let stored = lookup_pending::<P>(shards, &state.base_objects, &pending).await?;
-    for (lookup, mut entry) in pending.iter().zip(stored) {
-        if let Some(stored) = &mut entry {
-            stored.merge_overlay(state, lookup.key);
+    let stored = lookup_pending::<P>(shards, &state.base_objects, &pending).await;
+    for (lookup, entry) in pending.iter().zip(stored.into_results()) {
+        match entry {
+            Ok(Some(mut stored)) => {
+                stored.merge_overlay(state, lookup.key);
+                found.entries[lookup.slot] = Some(stored);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                found.fail_at(lookup.slot, error);
+            }
         }
-        found[lookup.slot] = entry;
     }
-    Ok(found)
+    found
 }
 
 async fn lookup_state_root(
@@ -2563,22 +2700,64 @@ async fn lookup_state_root(
     shards.lookup_root(state.base_objects.as_ref(), name).await
 }
 
+fn required_prefix(state: &StateData, keys: &[&ObjectKey]) -> usize {
+    keys.iter()
+        .position(|key| {
+            state.base_objects.object_shard(key).is_none() && !state.objects.contains_key(*key)
+        })
+        .unwrap_or(keys.len())
+}
+
 async fn validate_root_closures_sharded(
     shards: &ObjectShardStorage,
     state: &StateData,
     named: &[ObjectKey],
     newly_validated: &BTreeSet<ObjectKey>,
 ) -> Result<(), MetadataError> {
-    let mut walk = super::closure::ClosureWalk::new(named, newly_validated);
+    let mut walk = ClosureWalk::new(named, newly_validated);
     loop {
-        let keys = ObjectLookupBudget::STANDARD
-            .group(state, walk.queued())
-            .collect::<Vec<_>>();
+        let keys = walk.queued().take(OBJECT_LOOKUP_BATCH).collect::<Vec<_>>();
         if keys.is_empty() {
             break;
         }
-        for found in lookup_state_objects::<WitnessedClosureRecord>(shards, state, &keys).await? {
-            walk.visit(found.as_ref().map(WitnessedClosureRecord::visit))?;
+        let count = ObjectLookupBudget::STANDARD
+            .group(state, keys.iter().copied())
+            .count();
+        if count == keys.len() || keys.is_sorted() {
+            for found in lookup_required::<WitnessedClosureRecord>(shards, state, &keys[..count])
+                .await
+                .into_results()
+            {
+                walk.visit(found?.as_ref().map(WitnessedClosureRecord::visit))?;
+            }
+            continue;
+        }
+
+        // A child shared by many shards needs only its earliest FIFO parent.
+        // BTreeMap iteration restores the canonical link order of each parent.
+        let mut parents = BTreeMap::new();
+        let known = required_prefix(state, &keys);
+        let missing = known < keys.len();
+        let found = lookup_scattered(
+            shards,
+            state,
+            &keys[..known],
+            MissingKeyPolicy::Stop,
+            |slot, stored: WitnessedClosureRecord| {
+                walk.stage_children(&mut parents, slot, stored.visit());
+                stored.witness
+            },
+        )
+        .await;
+        let mut children = vec![Vec::new(); known];
+        for (link, parent) in parents {
+            children[parent].push(link);
+        }
+        for (links, entry) in children.iter().zip(found.into_results()) {
+            walk.visit(entry?.map(|witness| ClosureVisit { links, witness }))?;
+        }
+        if missing {
+            walk.visit(None)?;
         }
     }
     Ok(())
