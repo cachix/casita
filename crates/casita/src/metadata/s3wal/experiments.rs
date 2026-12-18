@@ -111,7 +111,7 @@ async fn checkpoint_window_amplification() {
 }
 
 /// Retain evenly spaced records on both sides of the half-live threshold.
-async fn collect_checkpoint(shards: &ObjectShardStorage) {
+async fn collect_checkpoint(shards: &ObjectShardStorage, counts: &[usize]) {
     const TOTAL: usize = 4096;
     let entries = (0..TOTAL as u32)
         .map(|n| {
@@ -124,7 +124,7 @@ async fn collect_checkpoint(shards: &ObjectShardStorage) {
     let mut state = StateData::empty().unwrap();
     state.generation = TOTAL as u64;
     append_object_shard_reference(Arc::make_mut(&mut state.base_objects), shard.reference);
-    for count in [1023, 1024, 1025, 2047, 2048, 2049] {
+    for &count in counts {
         let expected = (0..count)
             .map(|n| &entries[n * TOTAL / count])
             .collect::<Vec<_>>();
@@ -156,6 +156,91 @@ fn report_reads(shards: &ObjectShardStorage, prefix: &str, nanos: u128) {
         stats.cache_hits + stats.get_requests,
         stats.get_requests
     );
+}
+
+/// Each pass requests one key per shard. Check the complete records and
+/// distinguish a cold fetch from rereading a working set that almost fits.
+pub(super) async fn cold_reads(storage: Arc<dyn object_store::ObjectStore>) {
+    let writer = ObjectShardStorage::new(storage.clone(), "cold".into(), 0);
+    let mut state = StateData::empty().unwrap();
+    let children = (8192..8256)
+        .map(|n| record(n).key().clone())
+        .collect::<Vec<_>>();
+    let mut expected = Vec::new();
+    for shard in 0..8 {
+        let entries = (0..512)
+            .map(|row| linked_parent(shard * 512 + row, &children))
+            .collect::<Vec<_>>();
+        expected.push(entries[0].record.clone());
+        append_checkpoint_entries(&writer, &mut state, &entries).await;
+    }
+    let map = &state.base_objects;
+    let bytes = map
+        .objects
+        .iter()
+        .map(|shard| shard.encoded_bytes as usize)
+        .sum::<usize>();
+    for (size, capacity) in [
+        ("off", 0),
+        ("half", bytes / 2),
+        ("short", bytes - 1),
+        ("full", bytes),
+    ] {
+        for width in [1, 2, 3, 4, 5, 8] {
+            if size != "off" && width != 8 {
+                continue;
+            }
+            let shards = ObjectShardStorage::new(storage.clone(), "cold".into(), capacity);
+            let keys = expected[..width]
+                .iter()
+                .map(ObjectRecord::key)
+                .collect::<Vec<_>>();
+            for pass in ["cold", "repeat"] {
+                measure_shard_reads(
+                    &shards,
+                    map,
+                    &keys,
+                    &expected[..width],
+                    &format!("s3_{size}_{width}_{pass}"),
+                )
+                .await;
+                if pass == "cold" || capacity == 0 {
+                    assert_eq!(shards.stats().get_requests, width as u64);
+                } else if capacity == bytes {
+                    assert_eq!(shards.stats().get_requests, 0);
+                }
+            }
+        }
+    }
+    // Uneven shard sizes and a slow first or last response expose waits
+    // between successive groups. Disable caching to isolate the transfers.
+    let mut uneven = StateData::empty().unwrap();
+    let mut expected = Vec::new();
+    for (shard, rows) in [512, 64, 256, 128, 32, 384, 192, 96]
+        .into_iter()
+        .enumerate()
+    {
+        let entries = (0..rows)
+            .map(|row| linked_parent(9000 + shard as u32 * 512 + row, &children))
+            .collect::<Vec<_>>();
+        expected.push(entries[0].record.clone());
+        append_checkpoint_entries(&writer, &mut uneven, &entries).await;
+    }
+    let map = &uneven.base_objects;
+    let keys = expected.iter().map(ObjectRecord::key).collect::<Vec<_>>();
+    for (case, delayed) in [
+        ("s3_uneven", None),
+        ("s3_slow_first", map.objects.first()),
+        ("s3_slow_last", map.objects.last()),
+    ] {
+        let mut reader = writer.clone();
+        if let Some(shard) = delayed {
+            reader.delay_fetch(shard.digest, std::time::Duration::from_millis(12));
+        }
+        measure_shard_reads(&reader, map, &keys, &expected, case).await;
+        assert_eq!(reader.stats().get_requests, 8);
+    }
+    println!("s3_validated 1 s3_working_bytes {bytes}");
 }
 
 /// Alternate keys between two shards across batch and sorting boundaries.
@@ -195,6 +280,50 @@ async fn interleaved_witnesses(shards: &ObjectShardStorage) {
         assert!(found.into_iter().eq(indexes.map(|index| index % 5 == 0)));
         report_reads(shards, &format!("witness_interleaved_{count}"), nanos);
     }
+}
+
+// Separate processes keep the peak RSS of one retention strategy out of the other.
+async fn isolated_collection(count: usize) {
+    let storage: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "collection".into(), DEFAULT_SHARD_CACHE_BYTES);
+    collect_checkpoint(&shards, &[count]).await;
+    println!("collection_validated 1");
+}
+
+async fn measure_shard_reads(
+    shards: &ObjectShardStorage,
+    map: &StateShardMap,
+    keys: &[&ObjectKey],
+    expected: &[ObjectRecord],
+    case: &str,
+) {
+    shards.reset_stats();
+    let started = Instant::now();
+    let found = shards
+        .lookup_batch::<ObjectRecord>(map, keys)
+        .await
+        .into_entries()
+        .unwrap();
+    report_reads(shards, case, started.elapsed().as_nanos());
+    assert!(
+        found
+            .into_iter()
+            .map(Option::unwrap)
+            .eq(expected.iter().cloned())
+    );
+}
+
+#[tokio::test]
+#[ignore = "run through benchmark run s3wal-collection-dense"]
+async fn benchmark_dense_collection() {
+    isolated_collection(2048).await;
+}
+
+#[tokio::test]
+#[ignore = "run through benchmark run s3wal-collection-sparse"]
+async fn benchmark_sparse_collection() {
+    isolated_collection(2047).await;
 }
 
 /// A wide root over parents that all link to the same leaves. Leave the
@@ -307,7 +436,7 @@ async fn benchmark_checkpoint_traversal() {
     for links in [1, 64] {
         witness_checkpoint(&shards, links).await;
     }
-    collect_checkpoint(&shards).await;
+    collect_checkpoint(&shards, &[1023, 1024, 1025, 2047, 2048, 2049]).await;
     crate::flush_repository_leases().await.unwrap();
     println!("traversal_validated 1");
 }
@@ -569,6 +698,29 @@ async fn witness_changes(shards: &ObjectShardStorage, links: u32) {
     let mut state = StateData::empty().unwrap();
     append_checkpoint_entries(shards, &mut state, &entries).await;
     drop(entries);
+    // Hold routing, verification and result cardinality fixed. Only the
+    // checked projection parses the selected records' link lists.
+    let keys = (0..512).map(key).collect::<Vec<_>>();
+    let refs = keys.iter().collect::<Vec<_>>();
+    for pass in 0..2 {
+        let prefix = format!("projection_{links}_{pass}");
+        let bits = measure_checkpoint(shards, &format!("{prefix}_bits"), 16, async {
+            shards
+                .lookup_batch::<ClosureWitness>(&state.base_objects, &refs)
+                .await
+                .into_entries()
+        })
+        .await;
+        let checked = measure_checkpoint(shards, &format!("{prefix}_checked"), 16, async {
+            shards
+                .lookup_batch::<CheckedClosureWitness>(&state.base_objects, &refs)
+                .await
+                .into_entries()
+        })
+        .await;
+        assert_eq!(bits, vec![Some(ClosureWitness::Absent); 512]);
+        assert!(checked.into_iter().map(|v| v.map(|c| c.witness)).eq(bits));
+    }
     for count in [511, 512, 513] {
         let expected = (0..count).map(key).collect::<BTreeSet<_>>();
         let mut mutation = MetadataMutation::new();

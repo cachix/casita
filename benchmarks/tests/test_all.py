@@ -35,7 +35,8 @@ class AllSuiteTests(unittest.TestCase):
                                          pathlib.Path("/build"))
         self.assertEqual(len(commands), 1)
         self.assertIn("--lib", commands[0])
-        for suite in ("s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal"):
+        for suite in ("s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal", "s3wal-checkpoint-s3",
+                      "s3wal-collection-sparse", "s3wal-collection-dense", "s3wal-publication-isolated"):
             args = runner.suite_arguments(suite, pathlib.Path("/binaries"), "smoke", 1)
             self.assertIn("/binaries/casita-lib-test", args)
         arguments = runner.suite_arguments("s3wal-publication-checkpoints", pathlib.Path("/binaries"), "smoke", 1)
@@ -49,6 +50,11 @@ class AllSuiteTests(unittest.TestCase):
 
     def test_s3wal_checkpoint_boundaries(self):
         entries = {entry["id"]: entry for entry in cli.entrypoints()}
+        s3 = entries["s3wal-checkpoint-s3"]["boundaries"]
+        self.assertEqual(s3["cold_widths"], [1, 2, 3, 4, 5, 8])
+        self.assertEqual(s3["uneven_rows_per_shard"], [512, 64, 256, 128, 32, 384, 192, 96])
+        self.assertEqual(s3["delayed_shard"], ["none", "first", "last"])
+        self.assertEqual(s3["fetch_delay_ms"], [0, 12])
         publication = entries["s3wal-publication-checkpoints"]["boundaries"]
         self.assertEqual(publication["batch_sizes"], [511, 512, 513])
         self.assertEqual(publication["checkpoint_corpora"], [512, 8080, 8081, 8192, 131072])

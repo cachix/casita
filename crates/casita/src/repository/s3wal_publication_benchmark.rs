@@ -131,12 +131,18 @@ async fn publish(
         staged.push(session.stage_blob(&body(index)).await.unwrap());
     }
     repository.metadata().reset_read_stats();
+    let before = repository.publication_profile();
     let started = Instant::now();
     let result = session
         .publish_filesystem_constructed(staged, Vec::new())
         .await
         .unwrap();
     let nanos = started.elapsed().as_nanos();
+    let after = repository.publication_profile();
+    for (index, name) in super::mutation::PUBLICATION_PHASES.iter().enumerate() {
+        let elapsed = after.nanos[index] - before.nanos[index];
+        println!("{prefix}_phase_{name}_nanos {elapsed}");
+    }
     assert_eq!(result.objects_inserted, inserted);
     report(repository, prefix, nanos)
 }
@@ -274,33 +280,36 @@ async fn checkpoint_reuses_an_already_compacted_corpus() {
     crate::flush_repository_leases().await.unwrap();
 }
 
+async fn publish_after_checkpoint(batch: usize, handle: Handle) {
+    let temperature = handle.label();
+    let prefix = format!("s3wal_b{batch}_{temperature}");
+    let storage: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let mut repository = Repository::new(MemoryBlobStore::new(), open(&storage, "first").await);
+    publish(&repository, 0..batch, batch, &format!("{prefix}_before")).await;
+    checkpoint(&repository, batch, &prefix).await;
+    if let Handle::Reopened = handle {
+        repository = reopen(repository, &storage).await;
+    }
+    publish(
+        &repository,
+        batch..2 * batch,
+        batch,
+        &format!("{prefix}_after"),
+    )
+    .await;
+    let keys = (0..2 * batch).map(blob_key).collect::<Vec<_>>();
+    validate(&repository, &keys, 2 * batch, 0, &prefix).await;
+    drop(repository);
+    crate::flush_repository_leases().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run through benchmark run s3wal-publication-checkpoints"]
 async fn benchmark_s3wal_publication_checkpoints() {
     for batch in [511, 512, 513] {
         for handle in [Handle::Warm, Handle::Reopened] {
-            let temperature = handle.label();
-            let prefix = format!("s3wal_b{batch}_{temperature}");
-            let storage: Arc<dyn object_store::ObjectStore> =
-                Arc::new(object_store::memory::InMemory::new());
-            let mut repository =
-                Repository::new(MemoryBlobStore::new(), open(&storage, "first").await);
-            publish(&repository, 0..batch, batch, &format!("{prefix}_before")).await;
-            checkpoint(&repository, batch, &prefix).await;
-            if let Handle::Reopened = handle {
-                repository = reopen(repository, &storage).await;
-            }
-            publish(
-                &repository,
-                batch..2 * batch,
-                batch,
-                &format!("{prefix}_after"),
-            )
-            .await;
-            let keys = (0..2 * batch).map(blob_key).collect::<Vec<_>>();
-            validate(&repository, &keys, 2 * batch, 0, &prefix).await;
-            drop(repository);
-            crate::flush_repository_leases().await.unwrap();
+            publish_after_checkpoint(batch, handle).await;
         }
     }
 
@@ -381,4 +390,10 @@ async fn benchmark_s3wal_publication_checkpoints() {
             crate::flush_repository_leases().await.unwrap();
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run through benchmark run s3wal-publication-isolated"]
+async fn benchmark_s3wal_publication_isolated() {
+    publish_after_checkpoint(512, Handle::Warm).await;
 }

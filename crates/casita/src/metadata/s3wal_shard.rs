@@ -163,6 +163,8 @@ pub(super) struct ObjectShardStorage {
     write_pin: Option<Arc<tokio::sync::OnceCell<super::DataPinLease>>>,
     #[cfg(test)]
     deletion_pause: Arc<Mutex<Option<Arc<MetadataDeletionPause>>>>,
+    #[cfg(test)]
+    fetch_delay: Option<FetchDelay>,
 }
 
 #[cfg(test)]
@@ -170,6 +172,13 @@ pub(super) struct ObjectShardStorage {
 pub(super) struct MetadataDeletionPause {
     pub(super) reached: tokio::sync::Notify,
     pub(super) resume: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct FetchDelay {
+    digest: Digest,
+    delay: std::time::Duration,
 }
 
 struct ShardCache {
@@ -238,7 +247,14 @@ impl ObjectShardStorage {
             write_pin: None,
             #[cfg(test)]
             deletion_pause: Arc::default(),
+            #[cfg(test)]
+            fetch_delay: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn delay_fetch(&mut self, digest: Digest, delay: std::time::Duration) {
+        self.fetch_delay = Some(FetchDelay { digest, delay });
     }
 
     pub(super) fn for_write_operation(&self) -> Self {
@@ -733,6 +749,12 @@ impl ObjectShardStorage {
     ) -> Result<VerifiedObjectShard, MetadataError> {
         let path = self.path(reference.digest);
         self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        if let Some(FetchDelay { digest, delay }) = self.fetch_delay
+            && digest == reference.digest
+        {
+            tokio::time::sleep(delay).await;
+        }
         let bytes = self.shard_bytes(&path, reference.encoded_bytes).await?;
         self.metrics
             .get_bytes

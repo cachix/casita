@@ -260,6 +260,46 @@ Across checkpoint suites, `shard_reads` counts logical accesses including
 cache hits and `shard_gets` counts physical storage GET requests.
 Run all four with
 `benchmark all --suites s3wal-publication-checkpoints,s3wal-checkpoint-traversal,s3wal-checkpoint-memory,s3wal-checkpoint-replay`.
+### Isolating checkpoint costs
+
+Run each case in fresh processes with a release library test executable.
+Use the same CPU affinity, tmpfs and allocator settings for both builds.
+
+```sh
+benchmark all --suites s3wal-collection-sparse,s3wal-collection-dense,s3wal-publication-isolated
+benchmark run s3wal-checkpoint-memory --output /tmp/memory.json
+benchmark run s3wal-checkpoint-s3 --output /tmp/cold.json
+```
+
+The two collection processes retain 2,047 and 2,048 of 4,096 records.
+The publication process checkpoints 512 blobs and adds 512 more on a warm
+handle. It breaks out coordination, snapshot, validation, payload preparation,
+state commit and payload completion times. Peak RSS includes setup and
+validation, but excludes other cases.
+Repeat with `MALLOC_ARENA_MAX=1` and `TOKIO_WORKER_THREADS=1` separately
+to check sensitivity to allocation and scheduling.
+
+In the memory probe, compare `projection_{links}_{pass}_bits` with
+`projection_{links}_{pass}_checked` on the same 512 keys. Both verify the
+cached bytes. Only the second parses the canonical link lists. Both must
+return identical witnesses and allocate no decoded link arrays.
+
+The S3 probe starts a temporary RustFS server from `PATH`. It fetches one
+record per shard at widths 1, 2, 3, 4, 5 and 8. At eight shards it repeats
+the same request with no cache, half capacity, one byte below the working
+set and exact capacity. Each shard is fetched once on a cold pass. A repeat
+must issue eight, eight, eight or zero GETs respectively.
+
+The uniform shards hold 512 records each. Three additional passes disable
+the cache and fetch eight shards holding 512, 64, 256, 128, 32, 384, 192
+and 96 records in that order. Compare `s3_uneven` with `s3_slow_first` and
+`s3_slow_last`. The latter two delay the first or last shard by 12 ms in
+the client before its GET. Each pass must return the expected records in
+order with eight logical reads and eight GETs. Concurrent readers can
+overlap up to four transfers within 16 MiB of declared shard sizes per
+lookup. Loopback timings include the client and server. Whole-command
+peak RSS may reflect RustFS as well as the client.
+
 ## Rooting verification
 
 `benchmark run rooting-verification --output /tmp/rooting.json` times one

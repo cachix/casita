@@ -24,6 +24,61 @@ print("test result: ok. 1 passed; 0 failed;")
 
 
 class NativeProbeTests(unittest.TestCase):
+    def test_checkpoint_s3_requires_all_passes_and_exact_reads(self):
+        metrics = {"s3_validated": 1, "s3_working_bytes": 8192}
+        for size, repeat in (("off", 8), ("half", 8), ("short", 8), ("full", 0)):
+            for width in ((1, 2, 3, 4, 5, 8) if size == "off" else (8,)):
+                for phase in ("cold", "repeat"):
+                    case = f"s3_{size}_{width}_{phase}"
+                    metrics[case + "_nanos"] = 100
+                    metrics[case + "_shard_reads"] = width
+                    metrics[case + "_shard_gets"] = width if phase == "cold" or size == "off" else repeat
+        for case in ("s3_uneven", "s3_slow_first", "s3_slow_last"):
+            metrics[case + "_nanos"] = 100
+            metrics[case + "_shard_reads"] = 8
+            metrics[case + "_shard_gets"] = 8
+        suite.validate_checkpoint_s3(metrics)
+        for field in metrics:
+            broken = metrics.copy()
+            del broken[field]
+            with self.subTest(missing=field), self.assertRaises(suite.common.BenchmarkError):
+                suite.validate_checkpoint_s3(broken)
+        for field, value in (("s3_half_8_repeat_shard_gets", 4), ("s3_short_8_repeat_shard_gets", 1),
+                             ("s3_full_8_repeat_shard_gets", 8), ("s3_short_8_cold_shard_gets", 2),
+                             ("s3_off_5_cold_shard_reads", 2), ("s3_uneven_shard_reads", 9),
+                             ("s3_slow_first_shard_gets", 7), ("s3_slow_last_shard_reads", 0)):
+            with self.subTest(field=field), self.assertRaises(suite.common.BenchmarkError):
+                suite.validate_checkpoint_s3(metrics | {field: value})
+
+    def test_isolated_probes_require_exact_reads(self):
+        for kind, count, reads in (("sparse", 2047, 2), ("dense", 2048, 1)):
+            probe = "s3wal-collection-" + kind
+            prefix = f"retain_{count}_"
+            metrics = {"collection_validated": 1, prefix + "nanos": 1,
+                       prefix + "shard_reads": reads, prefix + "shard_gets": 0}
+            suite.validate_isolated(metrics, probe)
+            for field, value in (("shard_reads", 0), ("shard_reads", 3), ("shard_gets", 1)):
+                with self.assertRaises(suite.common.BenchmarkError):
+                    suite.validate_isolated(metrics | {prefix + field: value}, probe)
+
+        probe = "s3wal-publication-isolated"
+        prefix = "s3wal_b512_warm_"
+        metrics = dict(validated=1, checkpoint_shards=1, checkpoint_blocks=1, checkpoint_commits=0)
+        for part, reads in (("before", 0), ("after", 1)):
+            metrics.update({part + "_" + key: value for key, value in
+                            dict(nanos=1, shard_reads=reads, shard_gets=0, shard_puts=0).items()})
+            for phase in ("coordination_wait", "snapshot", "validation", "payload_prepare", "state_commit", "payload_finish"):
+                metrics[f"{part}_phase_{phase}_nanos"] = 1
+        metrics = {prefix + key: value for key, value in metrics.items()}
+        suite.validate_isolated(metrics, probe)
+        for field, value in (("before_shard_reads", 1), ("after_shard_reads", 0), ("after_shard_reads", 2),
+                             ("after_shard_gets", 1), ("before_shard_puts", 1)):
+            with self.assertRaises(suite.common.BenchmarkError):
+                suite.validate_isolated(metrics | {prefix + field: value}, probe)
+        del metrics[prefix + "before_phase_snapshot_nanos"]
+        with self.assertRaises(suite.common.BenchmarkError):
+            suite.validate_isolated(metrics, probe)
+
     def test_rooting_requires_every_selected_case(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -220,6 +275,11 @@ class NativeProbeTests(unittest.TestCase):
                         metrics += (f" {case}_nanos 9 {case}_shard_reads 16 {case}_shard_gets 0"
                                     f" {case}_peak_records {peak} {case}_peak_links {links * peak}")
             for links in (1, 64):
+                for iteration in range(2):
+                    for projection in ("bits", "checked"):
+                        case = f"projection_{links}_{iteration}_{projection}"
+                        metrics += (f" {case}_nanos 9 {case}_shard_reads 1 {case}_shard_gets 0"
+                                    f" {case}_peak_records 0 {case}_peak_links 0")
                 for count, reads in ((511, 1), (512, 1), (513, 2)):
                     for phase in ("record", "replay"):
                         case = f"{phase}_{count}_links_{links}"
@@ -254,7 +314,7 @@ class NativeProbeTests(unittest.TestCase):
                                dict(replay_513_links_64_shard_reads=3)):
                 with self.subTest(regression), self.assertRaisesRegex(suite.common.BenchmarkError, "s3wal"):
                     suite.validate_checkpoint_memory(valid | regression)
-            for missing in ("memory_validated 1", "largest_shard_bytes 9000000", "parent_bytes 70000000",
+            for missing in ("projection_64_1_checked_nanos 9", "memory_validated 1", "largest_shard_bytes 9000000", "parent_bytes 70000000",
                             "parents_3_shards_bytes 14000000", "parents_4_shards_bytes 19000000",
                             "compare_ordered_3_shards_peak_links 3072", "compare_interleaved_4_shards_shard_gets 4",
                             "walk_ordered_4_shards_shard_reads 5", "walk_interleaved_3_shards_peak_records 48",

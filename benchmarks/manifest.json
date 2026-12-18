@@ -1940,6 +1940,66 @@
       ]
     },
     {
+      "id": "s3wal-checkpoint-s3",
+      "suite_id": "state-and-publication",
+      "title": "Cold S3 shard reads, uneven transfers and cache capacity on RustFS",
+      "boundaries": {"cold_widths": [1, 2, 3, 4, 5, 8], "cache": ["off", "half", "short", "full"], "uniform_rows_per_shard": [512], "uneven_rows_per_shard": [512, 64, 256, 128, 32, 384, 192, 96], "delayed_shard": ["none", "first", "last"], "fetch_delay_ms": [0, 12]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-checkpoint-s3"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-collection-dense",
+      "suite_id": "state-and-publication",
+      "title": "Dense s3wal retention in an isolated process",
+      "boundaries": {"retained_objects": [2048]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-collection-dense"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-collection-sparse",
+      "suite_id": "state-and-publication",
+      "title": "Sparse s3wal retention in an isolated process",
+      "boundaries": {"retained_objects": [2047]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-collection-sparse"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-publication-isolated",
+      "suite_id": "state-and-publication",
+      "title": "Warm s3wal publication in an isolated process",
+      "boundaries": {"batch_sizes": [512], "handles": ["warm"]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-publication-isolated"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
       "id": "s3wal-checkpoint-traversal",
       "suite_id": "state-and-publication",
       "title": "s3wal checkpoint closure traversal, witness lookups and collection at batch and retention boundaries",
