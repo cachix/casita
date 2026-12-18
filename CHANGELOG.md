@@ -180,6 +180,7 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   one batch when it fits in memory. Otherwise they mark keys in traversal
   order to preserve spill budgets and error ordering. They read direct
   links in groups of up to 4,096 keys.
+  Siblings with identical links share target records.
   Format checks reuse the first slice and look up any links beyond it.
   Failed batches retry in link order so a later read error cannot mask
   an earlier missing link.

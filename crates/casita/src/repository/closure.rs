@@ -327,6 +327,9 @@ async fn walk_closures<PS: BlobStore>(
     let mut reachable = SpillSet::new(area.clone(), "closure");
     let mut queue = TraversalQueue::new(area.clone());
     let mut carried = CarriedRecords::new(area.memory_objects());
+    // Probe the carry set during target resolution only after seeing
+    // shared links in the queue. Independent siblings avoid a second hash.
+    let mut sharing = false;
     for root in roots {
         queue.push((None, root.clone())).await?;
     }
@@ -532,9 +535,16 @@ async fn walk_closures<PS: BlobStore>(
                             && formats.get(record.key().namespace()).is_some()
                     })
                 };
-                targets =
-                    TargetGroup::read(snapshot, overlay, audit, &records, position, reads_targets)
-                        .await?;
+                targets = TargetGroup::read(
+                    snapshot,
+                    overlay,
+                    audit,
+                    &records,
+                    position,
+                    reads_targets,
+                    sharing.then_some(&carried),
+                )
+                .await?;
                 #[cfg(test)]
                 if let Some(peaks) = peaks.as_deref_mut() {
                     peaks.target_slots = peaks.target_slots.max(targets.slots());
@@ -574,6 +584,7 @@ async fn walk_closures<PS: BlobStore>(
                 // A held record already has an earlier position in the
                 // queue. Keep that parent for deterministic diagnostics.
                 if carried.records.contains_key(target) {
+                    sharing = true;
                     continue;
                 }
                 queue
@@ -648,6 +659,36 @@ impl CarriedRecords {
         let held = self.records.remove(key)?;
         self.keys -= 1 + held.record().links().len();
         Some(held)
+    }
+
+    /// Carried targets have already been resolved against this walk's
+    /// snapshot, overlay and audit mode. Fill gaps in canonical order.
+    async fn resolve_targets(
+        &self,
+        snapshot: &dyn MetadataSnapshot,
+        overlay: &BTreeMap<ObjectKey, ObjectRecord>,
+        keys: &[ObjectKey],
+        audit: ClosureAudit,
+    ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+        let mut unread = Vec::new();
+        let mut held = Vec::with_capacity(keys.len());
+        for key in keys {
+            let record = self.records.get(key);
+            if record.is_none() {
+                unread.push(key.clone());
+            }
+            held.push(record);
+        }
+        let mut read = resolve_frontier(snapshot, overlay, &unread, audit)
+            .await?
+            .into_iter();
+        Ok(held
+            .into_iter()
+            .map(|record| match record {
+                Some(record) => Some(record.clone()),
+                None => read.next().expect("one result per unread target"),
+            })
+            .collect())
     }
 }
 

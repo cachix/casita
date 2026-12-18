@@ -67,6 +67,7 @@ impl TargetGroup {
         frontier: &[Option<ObjectRecord>],
         first: usize,
         reads_targets: impl Fn(usize) -> bool,
+        carried: Option<&CarriedRecords>,
     ) -> Result<Self, MetadataError> {
         let links = |position: usize| {
             frontier[position]
@@ -78,20 +79,36 @@ impl TargetGroup {
         }
         let mut keys = Vec::new();
         let mut covered = Vec::new();
+        // Siblings often share the same canonical links. Reuse their slice
+        // without cloning the records or expanding a key per incoming edge.
+        let mut shared = HashMap::<&[ObjectKey], Range<usize>>::new();
         for position in first..frontier.len() {
             if position != first && !reads_targets(position) {
                 covered.push(None);
                 continue;
             }
             let targets = links(position);
-            if keys.len() + targets.len() > CLOSURE_TARGETS {
-                break;
-            }
-            let start = keys.len();
-            keys.extend_from_slice(targets);
-            covered.push(Some(start..keys.len()));
+            let span = match shared.entry(targets) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    if keys.len() + targets.len() > CLOSURE_TARGETS {
+                        break;
+                    }
+                    let start = keys.len();
+                    keys.extend_from_slice(targets);
+                    entry.insert(start..keys.len()).clone()
+                }
+            };
+            covered.push(Some(span));
         }
-        let result = resolve_frontier(snapshot, overlay, &keys, audit).await;
+        let result = match carried {
+            Some(carried) if shared.len() > 1 => {
+                carried
+                    .resolve_targets(snapshot, overlay, &keys, audit)
+                    .await
+            }
+            _ => resolve_frontier(snapshot, overlay, &keys, audit).await,
+        };
         let found = match result {
             Ok(found) => found,
             // Speculative reads for later siblings cannot decide this
