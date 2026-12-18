@@ -33,6 +33,11 @@ class NativeProbeTests(unittest.TestCase):
                     metrics[case + "_nanos"] = 100
                     metrics[case + "_shard_reads"] = width
                     metrics[case + "_shard_gets"] = width if phase == "cold" or size == "off" else repeat
+        for callers in (1, 2, 4, 5):
+            case = f"s3_shared_{callers}"
+            metrics[case + "_nanos"] = 100
+            metrics[case + "_shard_reads"] = callers
+            metrics[case + "_shard_gets"] = 1
         for case in ("s3_uneven", "s3_slow_first", "s3_slow_last"):
             metrics[case + "_nanos"] = 100
             metrics[case + "_shard_reads"] = 8
@@ -43,7 +48,8 @@ class NativeProbeTests(unittest.TestCase):
             del broken[field]
             with self.subTest(missing=field), self.assertRaises(suite.common.BenchmarkError):
                 suite.validate_checkpoint_s3(broken)
-        for field, value in (("s3_half_8_repeat_shard_gets", 8), ("s3_short_8_repeat_shard_gets", 8),
+        for field, value in (("s3_shared_5_shard_gets", 5), ("s3_shared_2_shard_reads", 1),
+                             ("s3_half_8_repeat_shard_gets", 8), ("s3_short_8_repeat_shard_gets", 8),
                              ("s3_full_8_repeat_shard_gets", 8), ("s3_short_8_cold_shard_gets", 2),
                              ("s3_off_5_cold_shard_reads", 2), ("s3_uneven_shard_reads", 9),
                              ("s3_slow_first_shard_gets", 7), ("s3_slow_last_shard_reads", 0)):

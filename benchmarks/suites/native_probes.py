@@ -340,6 +340,8 @@ def validate_checkpoint_s3(metrics):
     for size, gets in (("half", 4), ("short", 1), ("full", 0)):
         check_checkpoint_reads(metrics, f"s3_{size}_8_cold", 8, 8)
         check_checkpoint_reads(metrics, f"s3_{size}_8_repeat", 8, gets)
+    for callers in (1, 2, 4, 5):
+        check_checkpoint_reads(metrics, f"s3_shared_{callers}", callers, 1)
     for case in ("s3_uneven", "s3_slow_first", "s3_slow_last"):
         check_checkpoint_reads(metrics, case, 8, 8)
 

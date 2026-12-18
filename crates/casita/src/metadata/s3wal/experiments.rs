@@ -153,7 +153,7 @@ fn report_reads(shards: &ObjectShardStorage, prefix: &str, nanos: u128) {
     let stats = shards.stats();
     println!(
         "{prefix}_nanos {nanos} {prefix}_shard_reads {} {prefix}_shard_gets {}",
-        stats.cache_hits + stats.get_requests,
+        stats.cache_hits + stats.coalesced_reads + stats.get_requests,
         stats.get_requests
     );
 }
@@ -211,6 +211,27 @@ pub(super) async fn cold_reads(storage: Arc<dyn object_store::ObjectStore>) {
                 }
             }
         }
+    }
+    // Poll all callers together while the first GET is pending. No cache
+    // entry can serve a later caller or mask a duplicate transfer.
+    let mut shared = writer.clone();
+    shared.delay_fetch(map.objects[0].digest, std::time::Duration::from_millis(12));
+    let keys = [expected[0].key()];
+    for callers in [1, 2, 4, 5] {
+        shared.reset_stats();
+        let started = Instant::now();
+        let reads = (0..callers).map(|_| shared.lookup_batch::<ObjectRecord>(map, &keys));
+        let results = futures::future::join_all(reads).await;
+        report_reads(
+            &shared,
+            &format!("s3_shared_{callers}"),
+            started.elapsed().as_nanos(),
+        );
+        for result in results {
+            assert_eq!(result.into_entries().unwrap(), [Some(expected[0].clone())]);
+        }
+        assert_eq!(shared.stats().get_requests, 1);
+        assert_eq!(shared.stats().coalesced_reads, callers - 1);
     }
     // Uneven shard sizes and a slow first or last response expose waits
     // between successive groups. Disable caching to isolate the transfers.

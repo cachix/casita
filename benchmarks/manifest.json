@@ -1943,7 +1943,7 @@
       "id": "s3wal-checkpoint-s3",
       "suite_id": "state-and-publication",
       "title": "Cold S3 shard reads, uneven transfers and cache capacity on RustFS",
-      "boundaries": {"cold_widths": [1, 2, 3, 4, 5, 8], "cache": ["off", "half", "short", "full"], "uniform_rows_per_shard": [512], "uneven_rows_per_shard": [512, 64, 256, 128, 32, 384, 192, 96], "delayed_shard": ["none", "first", "last"], "fetch_delay_ms": [0, 12]},
+      "boundaries": {"cold_widths": [1, 2, 3, 4, 5, 8], "shared_callers": [1, 2, 4, 5], "cache": ["off", "half", "short", "full"], "uniform_rows_per_shard": [512], "uneven_rows_per_shard": [512, 64, 256, 128, 32, 384, 192, 96], "delayed_shard": ["none", "first", "last"], "fetch_delay_ms": [0, 12]},
       "kind": "module",
       "target": "benchmarks.suites.native_probes",
       "default_arguments": [

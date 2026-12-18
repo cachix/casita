@@ -154,7 +154,9 @@ fn report(repository: &ProbeRepository, prefix: &str, nanos: u128) {
         "{prefix}_nanos {nanos} {prefix}_shard_reads {} {prefix}_shard_gets {} {prefix}_shard_get_bytes {} \
          {prefix}_shard_cache_hits {} {prefix}_shard_puts {} {prefix}_fragment_gets {} \
          {prefix}_fragment_puts {} {prefix}_manifest_gets {} {prefix}_tail_deltas {}",
-        stats.logical_shard_cache_hits + stats.logical_shard_get_requests,
+        stats.logical_shard_cache_hits
+            + stats.logical_shard_coalesced_reads
+            + stats.logical_shard_get_requests,
         stats.logical_shard_get_requests,
         stats.logical_shard_get_bytes,
         stats.logical_shard_cache_hits,

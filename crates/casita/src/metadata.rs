@@ -318,7 +318,7 @@ pub struct CommitResult {
         reason = "only `experimental` names it, but `TryFrom<i64> for ClosureWitness` reaches it"
     )
 )]
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MetadataError {
     /// Active database readers or writers prevent maintenance from completing.

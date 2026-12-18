@@ -530,7 +530,9 @@ async fn run_s3wal(case: &Case, handle: &Handle, name: &str) {
     println!(
         "{name}_shard_reads {} {name}_shard_gets {} \
          {name}_shard_get_bytes {} {name}_shard_puts {}",
-        stats.logical_shard_cache_hits + stats.logical_shard_get_requests,
+        stats.logical_shard_cache_hits
+            + stats.logical_shard_coalesced_reads
+            + stats.logical_shard_get_requests,
         stats.logical_shard_get_requests,
         stats.logical_shard_get_bytes,
         stats.logical_shard_put_requests,

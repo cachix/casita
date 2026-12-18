@@ -128,6 +128,8 @@ pub struct S3WalReadStats {
     pub logical_shard_put_requests: u64,
     /// Logical-state shard reads served from the bounded local cache.
     pub logical_shard_cache_hits: u64,
+    /// Object shard reads satisfied by a concurrent download.
+    pub logical_shard_coalesced_reads: u64,
     /// Strong GET attempts for the checkpoint/GC publication barrier.
     pub logical_shard_barrier_get_requests: u64,
     /// Conditional PUT attempts for the checkpoint/GC publication barrier.
@@ -193,6 +195,7 @@ impl S3WalReadMetrics {
             logical_shard_get_bytes: 0,
             logical_shard_put_requests: 0,
             logical_shard_cache_hits: 0,
+            logical_shard_coalesced_reads: 0,
             logical_shard_barrier_get_requests: 0,
             logical_shard_barrier_put_requests: 0,
             logical_shard_inventory_list_requests: 0,
@@ -292,6 +295,12 @@ impl S3WalMetadataStore {
     /// The store must support conditional create and ETag updates, with
     /// read-after-write consistency. Use a fresh prefix for a new repository.
     ///
+    /// Object stores may receive concurrent requests. Each checkpoint lookup
+    /// overlaps up to four object shard reads within 16 MiB of declared sizes,
+    /// allowing a larger shard to run alone. Concurrent callers have separate
+    /// budgets. Wrap the shared store in [`object_store::limit::LimitStore`]
+    /// to enforce a store-wide request limit.
+    ///
     /// `writer` is diagnostic metadata written by s3wal, normally a stable
     /// runner name or instance ID.  It is not an ownership lease: multiple
     /// runners may open this store, and a racing commit becomes a normal
@@ -364,6 +373,7 @@ impl S3WalMetadataStore {
         stats.logical_shard_get_bytes = shards.get_bytes;
         stats.logical_shard_put_requests = shards.put_requests;
         stats.logical_shard_cache_hits = shards.cache_hits;
+        stats.logical_shard_coalesced_reads = shards.coalesced_reads;
         stats.logical_shard_barrier_get_requests = shards.barrier_get_requests;
         stats.logical_shard_barrier_put_requests = shards.barrier_put_requests;
         stats.logical_shard_inventory_list_requests = shards.inventory_list_requests;

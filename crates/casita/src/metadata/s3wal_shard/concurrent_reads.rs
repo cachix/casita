@@ -306,6 +306,83 @@ async fn first_slot_failure_cancels_outstanding_reads() {
 }
 
 #[tokio::test]
+async fn limited_store_releases_permits_and_waiters_take_over_cancelled_reads() {
+    use object_store::{limit::LimitStore, memory::InMemory};
+
+    for limit in [1, 2] {
+        let shards = [0, 1, 2, 3].map(shard);
+        let mut fixture = Fixture::new(&shards);
+        let store = Arc::new(LimitStore::new(InMemory::new(), limit));
+        fixture.reader = ObjectShardStorage::new(store.clone(), "repo/state".into(), 0);
+        for shard in &shards {
+            fixture.store(shard).await;
+        }
+        // Each open response holds a permit until its body is read or dropped.
+        let path = shard_location(&fixture.reader.path(shards[0].reference.digest)).unwrap();
+        let mut held = Vec::new();
+        for _ in 0..limit {
+            held.push(store.get(&path).await.unwrap());
+        }
+        let mut leader = Box::pin(fixture.lookup(&[0, 1, 2, 3]));
+        let mut follower = Box::pin(fixture.lookup(&[3, 2, 1, 0]));
+        assert!(futures::poll!(&mut leader).is_pending());
+        assert!(futures::poll!(&mut follower).is_pending());
+        assert_eq!(fixture.reader.stats().get_requests, 4);
+        drop(leader);
+        assert!(futures::poll!(&mut follower).is_pending());
+        assert_eq!(fixture.reader.stats().get_requests, 8);
+        drop(held);
+        let results = tokio::time::timeout(std::time::Duration::from_secs(5), follower)
+            .await
+            .unwrap()
+            .into_entries()
+            .unwrap();
+        assert_eq!(results, [3, 2, 1, 0].map(|key| Some(record(key))));
+        assert!(fixture.reader.pending.lock().unwrap().is_empty());
+        let mut permits = Vec::new();
+        for _ in 0..limit {
+            let mut read = Box::pin(store.get(&path));
+            let std::task::Poll::Ready(response) = futures::poll!(&mut read) else {
+                panic!("leaked store permit");
+            };
+            permits.push(response.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn overlapping_reads_share_only_active_transfers_and_scatter_errors_in_input_order() {
+    let shards = [0, 1, 2].map(shard);
+    let fixture = Fixture::new(&shards);
+    for shard in [&shards[0], &shards[2]] {
+        fixture.store(shard).await;
+    }
+    let mut first = Box::pin(fixture.lookup(&[0, 1, 2]));
+    let mut second = Box::pin(fixture.lookup(&[2, 0, 1]));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    assert_eq!(fixture.reader.stats().get_requests, 3);
+    for index in [2, 1] {
+        assert!(fixture.finish(index, first.as_mut()).await.is_none());
+    }
+    let left = fixture.finish(0, first.as_mut()).await.unwrap();
+    let right = second.await;
+    assert_eq!(left.entries, [Some(record(0))]);
+    assert_eq!(right.entries, [Some(record(2)), Some(record(0))]);
+    assert!(matches!(left.error, Some(MetadataError::Backend(_))));
+    assert!(matches!(right.error, Some(MetadataError::Backend(_))));
+    assert_eq!(fixture.reader.stats().coalesced_reads, 3);
+    assert!(fixture.reader.pending.lock().unwrap().is_empty());
+
+    fixture.store(&shards[1]).await;
+    let mut retry = Box::pin(fixture.lookup(&[1]));
+    assert!(futures::poll!(&mut retry).is_pending());
+    let batch = fixture.finish(1, retry.as_mut()).await.unwrap();
+    assert_eq!(batch.into_entries().unwrap(), [Some(record(1))]);
+    assert_eq!(fixture.reader.stats().get_requests, 4);
+}
+
+#[tokio::test]
 async fn replenishment_keeps_charging_the_blocked_shard() {
     let shards = [0, 1, 2].map(shard);
     let small = shards[1].reference.encoded_bytes;
