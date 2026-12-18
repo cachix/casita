@@ -203,6 +203,68 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
     .await
 }
 
+/// What one traversal of several closures can decide about them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JointWalk {
+    /// Every closure is complete.
+    Complete,
+    /// The union exceeded the limit. A smaller group might fit.
+    OverLimit,
+    /// Only separate walks can attribute the failure.
+    Undecided,
+}
+
+/// Verify several closures incrementally in one traversal, which reads each
+/// object once however many of the closures reach it.
+///
+/// Separate walks that share their proofs, in `roots` order, read the same
+/// objects between them: a later walk stops wherever an earlier one went. So
+/// one traversal proves them all complete exactly when every separate walk
+/// would. It cannot attribute a failure to the walk that would report it
+/// first, and its object count is that of the union, so an oversized union
+/// can be retried in smaller groups. The traversal's partial
+/// proofs then go with it: `proven` must be discarded, and nothing is left
+/// in `newly_verified`.
+pub(super) async fn verify_closures_together<PS: BlobStore>(
+    verifier: ClosureVerifier<'_, PS>,
+    snapshot: &dyn MetadataSnapshot,
+    overlay: &BTreeMap<ObjectKey, ObjectRecord>,
+    roots: &[ObjectKey],
+    mut newly_verified: Option<&mut Vec<ObjectKey>>,
+) -> JointWalk {
+    let collected = newly_verified.as_deref().map_or(0, Vec::len);
+    let outcome = walk_closures(
+        verifier,
+        snapshot,
+        overlay,
+        roots,
+        None,
+        ClosureAudit::Incremental,
+        newly_verified.as_deref_mut(),
+    )
+    .await;
+    match outcome {
+        Ok(ClosureStatus::Complete { .. }) => JointWalk::Complete,
+        outcome => {
+            let decision = match outcome {
+                Err(RepositoryError::LimitExceeded(_)) => JointWalk::OverLimit,
+                Ok(status) => {
+                    tracing::debug!(?status, "joint closure walk is undecided");
+                    JointWalk::Undecided
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "joint closure walk is undecided");
+                    JointWalk::Undecided
+                }
+            };
+            if let Some(newly_verified) = newly_verified {
+                newly_verified.truncate(collected);
+            }
+            decision
+        }
+    }
+}
+
 /// Both indexed lookup and ordered iteration require one slot per key.
 pub(super) async fn checked_object_batch(
     snapshot: &dyn MetadataSnapshot,

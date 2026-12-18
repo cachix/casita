@@ -170,24 +170,26 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   shard body and that selected blocks match their declared key ranges.
   If cached bytes fail verification, s3wal evicts the damaged entry and
   retries once from storage.
-- Incremental closure checks read each object's record and stored closure
-  witness in one lookup. The experimental
-  `MetadataSnapshot::witnessed_object_batch` returns both as a
-  `WitnessedClosureRecord`. Its default combines `object_batch` and
-  `validated_closures`; the memory, SQLite and s3wal backends answer it
-  directly.
+- Incremental closure checks read each record and its stored witness
+  together. The experimental `MetadataSnapshot::witnessed_object_batch`
+  returns both in a `WitnessedClosureRecord`. Its default combines
+  `object_batch` and `validated_closures`. The memory, SQLite and s3wal
+  backends answer it directly.
 - Closure walks skip previously visited keys and mark each frontier in
   one batch when it fits in memory. Otherwise they mark keys in traversal
   order to preserve spill budgets and error ordering. They read direct
   links in groups of up to 4,096 keys.
-  Siblings with identical links share target records.
-  Format checks reuse the first slice and look up any links beyond it.
-  Failed batches retry in link order so a later read error cannot mask
-  an earlier missing link.
+  Siblings with identical links share target records. Format checks reuse
+  the first slice and look up any links beyond it. Failed batches retry
+  in link order so a later read error cannot mask an earlier missing link.
 - Walks keep queued records and witnesses for the next frontier, charging
   each key and link against `SpillLimits::max_memory_objects`. A held
   child keeps its first parent and queue position. Beyond the budget a
   walk can read targets again.
+- Publication verifies consecutive roots with the same witness policy
+  together. If the union exceeds `max_traversal_objects`, it retries
+  smaller groups. Individual walks decide which root failed and enforce
+  its traversal limit.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;

@@ -52,8 +52,9 @@ pub(crate) mod root_policy;
 pub(crate) use closure::ClosureAudit;
 pub use closure::ClosureStatus;
 use closure::{
-    BlobPayloadReader, CLOSURE_FRONTIER, ClosureVerifier, RepositoryDirectLinkView, TargetRecords,
-    overlay_records, verify_closure_against, verify_closure_with,
+    BlobPayloadReader, CLOSURE_FRONTIER, ClosureVerifier, JointWalk, RepositoryDirectLinkView,
+    TargetRecords, overlay_records, verify_closure_against, verify_closure_with,
+    verify_closures_together,
 };
 use collection::METADATA_RECLAIM_INTERVAL;
 pub use collection::{

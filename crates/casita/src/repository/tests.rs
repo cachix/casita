@@ -2437,6 +2437,59 @@ async fn publication_revalidates_and_retries_a_revision_race() {
 }
 
 #[tokio::test]
+async fn jointly_verified_names_survive_a_revision_race() {
+    let stale_once = Arc::new(AtomicBool::new(false));
+    let state = StaleOnceMetadataStore {
+        inner: MemoryMetadataStore::new().unwrap(),
+        stale_once: stale_once.clone(),
+    };
+    let repository = Repository::new(MemoryBlobStore::new(), state);
+    let mutation = repository.mutation_session().await.unwrap();
+    let mut staged = Vec::new();
+    let mut directories = Vec::new();
+    for index in 0..3u8 {
+        let body = [b'r', index];
+        staged.push(mutation.stage_blob(&body).await.unwrap());
+        let directory = crate::Directory::try_from_iter([(
+            PathComponent::try_from("file").unwrap(),
+            Node::File {
+                digest: crate::BlobId::new(crate::Digest::hash(&body)),
+                size: body.len() as u64,
+                executable: false,
+            },
+        )])
+        .unwrap();
+        let directory = mutation.stage_directory(&directory).await.unwrap();
+        directories.push(directory.record().key().clone());
+        staged.push(directory);
+    }
+    mutation.publish_unrooted(staged).await.unwrap();
+
+    // The names are verified together once; the commit races another writer
+    // and retries against the newer revision with the same proofs.
+    stale_once.store(true, Ordering::SeqCst);
+    let changes = directories
+        .iter()
+        .enumerate()
+        .map(|(index, target)| RootChange::Set {
+            name: RootName::try_from(format!("raced/{index}").as_str()).unwrap(),
+            target: target.clone(),
+        })
+        .collect();
+    mutation.publish(Vec::new(), changes).await.unwrap();
+    assert!(!stale_once.load(Ordering::SeqCst), "the commit raced");
+    let snapshot = repository.metadata().snapshot().await.unwrap();
+    assert_eq!(
+        snapshot.validated_closures(&directories).await.unwrap(),
+        [true; 3]
+    );
+    for (index, target) in directories.iter().enumerate() {
+        let name = RootName::try_from(format!("raced/{index}").as_str()).unwrap();
+        assert_eq!(snapshot.root(&name).await.unwrap().as_ref(), Some(target));
+    }
+}
+
+#[tokio::test]
 async fn conditional_publication_creates_and_repoints_a_matching_root() {
     let repository = repository();
     let mutation = repository.mutation_session().await.unwrap();

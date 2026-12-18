@@ -270,6 +270,39 @@ async fn assert_grouped_target_reads(children: Children) {
     );
 }
 
+async fn assert_roots_verified_together(children: Children) {
+    const ROOTS: usize = CLOSURE_FRONTIER + 44;
+    let repository = memory_repository();
+    let mut roots = one_file_directories(&repository, ROOTS, children).await;
+    let mut expected = roots.clone();
+    expected.sort();
+    // A repeated target is reached once.
+    roots.push(roots[7].clone());
+    // Frontiers: 256 directories; the last 44, the repeated one and 211
+    // file links; the remaining 89 file links. Only the directories are read
+    // as frontier keys, files arrive with their parents' targets, and the
+    // repeated directory is already reached. Target reads, with witnesses:
+    // one per directory frontier.
+    let (joint, lookups, verified) = walk_together(&repository, &roots).await;
+    assert_eq!(joint, JointWalk::Complete);
+    assert_eq!(verified, expected);
+    assert_eq!(
+        lookups,
+        Lookups {
+            witnessed: 2 + 2,
+            ..Lookups::default()
+        }
+    );
+    // Traversal state that spills proves the same objects.
+    let spilling = repository.clone().with_spill_limits(SpillLimits {
+        max_memory_objects: 16,
+        ..SpillLimits::default()
+    });
+    let (joint, _, verified) = walk_together(&spilling, &roots).await;
+    assert_eq!(joint, JointWalk::Complete);
+    assert_eq!(verified, expected);
+}
+
 fn blob_id(bytes: &[u8]) -> BlobId {
     BlobId::new(Digest::hash(bytes))
 }
@@ -303,6 +336,63 @@ fn files(bodies: &[&[u8]]) -> Directory {
 
 fn memory_repository() -> MemoryRepository {
     Repository::new(MemoryBlobStore::new(), MemoryMetadataStore::new().unwrap())
+}
+
+/// A committed directory linking one directory of one file, and the key of
+/// that file.
+async fn nested(repository: &MemoryRepository, body: &[u8]) -> (ObjectKey, ObjectKey) {
+    let session = repository.mutation_session().await.unwrap();
+    let inner = Directory::try_from_iter([(component("f"), file(body))]).unwrap();
+    let outer = Directory::try_from_iter([(
+        component("inner"),
+        Node::Directory {
+            digest: inner.digest(),
+            size: inner.size(),
+        },
+    )])
+    .unwrap();
+    let staged = vec![
+        session.stage_directory(&inner).await.unwrap(),
+        session.stage_directory(&outer).await.unwrap(),
+    ];
+    let keys: Vec<_> = staged
+        .iter()
+        .map(|object| object.record().key().clone())
+        .collect();
+    session.publish_unrooted(staged).await.unwrap();
+    (keys[1].clone(), keys[0].clone())
+}
+
+/// Publish `count` unrooted one-file directories over published blobs and
+/// return their keys, in order.
+async fn one_file_directories(
+    repository: &MemoryRepository,
+    count: usize,
+    children: Children,
+) -> Vec<ObjectKey> {
+    let bodies: Vec<_> = (0..count)
+        .map(|index| match children {
+            Children::Independent => format!("file {index}").into_bytes(),
+            Children::Shared => b"shared".to_vec(),
+        })
+        .collect();
+    let mut distinct = bodies.clone();
+    distinct.sort();
+    distinct.dedup();
+    publish_blobs(repository, &distinct).await;
+    let session = repository.mutation_session().await.unwrap();
+    let mut staged = Vec::new();
+    for (index, body) in bodies.iter().enumerate() {
+        let directory =
+            Directory::try_from_iter([(component(&format!("f{index:03}")), file(body))]).unwrap();
+        staged.push(session.stage_directory(&directory).await.unwrap());
+    }
+    let keys = staged
+        .iter()
+        .map(|object| object.record().key().clone())
+        .collect();
+    session.publish_unrooted(staged).await.unwrap();
+    keys
 }
 
 /// Publish blobs in batches the repository accepts.
@@ -376,6 +466,27 @@ async fn walk_counting(
     (status, snapshot.lookups())
 }
 
+/// Verify `roots` in one traversal, counting the lookups it issues and
+/// returning the objects it proved, sorted.
+async fn walk_together(
+    repository: &MemoryRepository,
+    roots: &[ObjectKey],
+) -> (JointWalk, Lookups, Vec<ObjectKey>) {
+    let snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    let mut proven = SpillSet::new(repository.spill_area(), "test-proofs");
+    let mut verified = Vec::new();
+    let joint = verify_closures_together(
+        repository.closure_verifier().with_proofs(&mut proven),
+        &snapshot,
+        &BTreeMap::new(),
+        roots,
+        Some(&mut verified),
+    )
+    .await;
+    verified.sort();
+    (joint, snapshot.lookups(), verified)
+}
+
 /// Publish a directory with one more file than one target read holds.
 async fn wide_directory(files: WideFiles) -> (MemoryRepository, ObjectKey, ObjectKey) {
     let repository = memory_repository();
@@ -409,6 +520,36 @@ async fn witnessed<PS, SS: MetadataStore>(
 ) -> Vec<bool> {
     let snapshot = repository.metadata().snapshot().await.unwrap();
     snapshot.validated_closures(keys).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_repeated_carried_child_needs_no_lookup_at_the_spill_boundary() {
+    let repository = memory_repository();
+    let mut roots = one_file_directories(&repository, CLOSURE_FRONTIER, Children::Shared).await;
+    let parents = roots.clone();
+    let child = ObjectKey::blob(blob_id(b"shared"));
+    // After the parents, the queue holds the explicit child root, an
+    // already reached parent and the same child queued by its first parent.
+    roots.extend([child.clone(), roots[0].clone()]);
+    let repository = repository.with_spill_limits(SpillLimits {
+        max_memory_objects: CLOSURE_FRONTIER + 3,
+        ..SpillLimits::default()
+    });
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    snapshot.watched = Some(child);
+    snapshot.contact_limit = Some(1);
+    let mut verified = Vec::new();
+    let outcome = verify_closures_together(
+        repository.closure_verifier(),
+        &snapshot,
+        &BTreeMap::new(),
+        &roots,
+        Some(&mut verified),
+    )
+    .await;
+    assert_eq!(outcome, JointWalk::Complete);
+    assert_eq!(*snapshot.contacts.lock().unwrap(), 1);
+    assert_eq!(verified, parents);
 }
 
 #[tokio::test]
@@ -450,6 +591,58 @@ async fn carried_targets_keep_their_stored_witnesses() {
     // An audit carries records without witnesses and reads beneath.
     let (status, _) = walk_counting(&repository, &parent_key, ClosureAudit::Exhaustive).await;
     assert_eq!(status, ClosureStatus::Complete { objects: 3 });
+}
+
+#[tokio::test]
+async fn custom_registries_verify_constructed_closures_together() {
+    let formats = FormatRegistry::new([
+        Arc::new(crate::format::BlobFormat::default()) as Arc<dyn crate::format::ObjectFormat>,
+        Arc::new(crate::format::DirectoryFormat::default()),
+    ])
+    .unwrap();
+    let repository = Repository::with_formats(
+        MemoryBlobStore::new(),
+        MemoryMetadataStore::new().unwrap(),
+        formats,
+        FormatLimits::default(),
+    );
+    let session = repository.mutation_session().await.unwrap();
+    let mut staged = Vec::new();
+    let mut entries = Vec::new();
+    for index in 0..3 {
+        let body = format!("constructed {index}").into_bytes();
+        staged.push(session.stage_blob(&body).await.unwrap());
+        let directory = Directory::try_from_iter([(component("f"), file(&body))]).unwrap();
+        staged.push(session.stage_directory(&directory).await.unwrap());
+        entries.push((
+            component(&format!("d{index}")),
+            Node::Directory {
+                digest: directory.digest(),
+                size: directory.size(),
+            },
+        ));
+    }
+    let top = session
+        .stage_directory(&Directory::try_from_iter(entries).unwrap())
+        .await
+        .unwrap();
+    staged.push(top);
+    let keys: Vec<_> = staged
+        .iter()
+        .map(|object| object.record().key().clone())
+        .collect();
+    let top_key = keys.last().unwrap().clone();
+    session
+        .publish_filesystem_constructed(staged, vec![set("top", &top_key)])
+        .await
+        .unwrap();
+    // A replacement registry audits every constructed closure, blobs
+    // included, and witnesses all of it.
+    assert_eq!(witnessed(&repository, &keys).await, vec![true; keys.len()]);
+    assert_eq!(
+        repository.verify_closure(&top_key).await.unwrap(),
+        ClosureStatus::Complete { objects: 7 }
+    );
 }
 
 #[cfg(feature = "s3")]
@@ -570,6 +763,124 @@ async fn incomplete_snapshot_batches_report_corruption() {
         closure::checked_object_batch(&snapshot, &[key]).await,
         Err(MetadataError::Corruption(_))
     ));
+}
+
+#[tokio::test]
+async fn independent_roots_are_verified_in_one_traversal() {
+    assert_roots_verified_together(Children::Independent).await;
+}
+
+#[tokio::test]
+async fn joint_failures_report_the_first_failing_walk() {
+    let repository = memory_repository();
+    let [fine] = <[ObjectKey; 1]>::try_from(
+        one_file_directories(&repository, 1, Children::Independent).await,
+    )
+    .unwrap();
+    // One walk fails two levels down, the other at its own first link, which
+    // one traversal of both would reach first.
+    let (deep, deep_inner) = nested(&repository, b"absent deep").await;
+    let session = repository.mutation_session().await.unwrap();
+    let shallow = Directory::try_from_iter([(component("f"), file(b"absent shallow"))]).unwrap();
+    let shallow = session.stage_directory(&shallow).await.unwrap();
+    let shallow_key = shallow.record().key().clone();
+    session.publish_unrooted(vec![shallow]).await.unwrap();
+
+    let deep_missing = ClosureStatus::Missing {
+        from: Some(deep_inner),
+        missing: ObjectKey::blob(blob_id(b"absent deep")),
+    };
+    let shallow_missing = ClosureStatus::Missing {
+        from: Some(shallow_key.clone()),
+        missing: ObjectKey::blob(blob_id(b"absent shallow")),
+    };
+    for (order, (root, status)) in [
+        (["fine", "deep", "shallow"], (&deep, &deep_missing)),
+        (
+            ["fine", "shallow", "deep"],
+            (&shallow_key, &shallow_missing),
+        ),
+    ] {
+        let targets = BTreeMap::from([("fine", &fine), ("deep", &deep), ("shallow", &shallow_key)]);
+        let changes = order.iter().map(|name| set(name, targets[name])).collect();
+        match session.publish(Vec::new(), changes).await.unwrap_err() {
+            RepositoryError::RootNotPublishable {
+                root: failed,
+                status: reported,
+            } => {
+                assert_eq!((&failed, &reported), (root, status), "{order:?}");
+            }
+            other => panic!("expected an unpublishable root, got {other:?}"),
+        }
+    }
+    assert_eq!(witnessed(&repository, &[fine]).await, [false]);
+}
+
+#[tokio::test]
+async fn joint_traversals_keep_the_per_walk_limit() {
+    let limits = FormatLimits {
+        max_traversal_objects: 3,
+        ..FormatLimits::default()
+    };
+    let repository = Repository::with_formats(
+        MemoryBlobStore::new(),
+        MemoryMetadataStore::new().unwrap(),
+        FormatRegistry::builtin(),
+        limits,
+    );
+    // Each walk reaches a directory and its file, two objects; together
+    // they reach four.
+    let roots = one_file_directories(&repository, 2, Children::Independent).await;
+    let (joint, _, verified) = walk_together(&repository, &roots).await;
+    assert_eq!(joint, JointWalk::OverLimit);
+    assert!(verified.is_empty());
+    let session = repository.mutation_session().await.unwrap();
+    session
+        .publish(
+            Vec::new(),
+            vec![set("first", &roots[0]), set("second", &roots[1])],
+        )
+        .await
+        .unwrap();
+    assert_eq!(witnessed(&repository, &roots).await, [true, true]);
+
+    // One walk past the limit still fails.
+    publish_blobs(&repository, &[b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]).await;
+    let wide = Directory::try_from_iter([
+        (component("a"), file(b"a")),
+        (component("b"), file(b"b")),
+        (component("c"), file(b"c")),
+    ])
+    .unwrap();
+    let wide = session.stage_directory(&wide).await.unwrap();
+    let wide_key = wide.record().key().clone();
+    let error = session
+        .publish(vec![wide], vec![set("wide", &wide_key)])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, RepositoryError::LimitExceeded(_)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn joint_traversals_leave_failures_undecided_and_collect_nothing() {
+    let repository = memory_repository();
+    let mut roots = one_file_directories(&repository, 3, Children::Independent).await;
+    let session = repository.mutation_session().await.unwrap();
+    let broken = Directory::try_from_iter([(component("f"), file(b"absent"))]).unwrap();
+    let broken = session.stage_directory(&broken).await.unwrap();
+    roots.insert(1, broken.record().key().clone());
+    session.publish_unrooted(vec![broken]).await.unwrap();
+    let (joint, _, verified) = walk_together(&repository, &roots).await;
+    assert_eq!(joint, JointWalk::Undecided);
+    assert_eq!(verified, []);
+    roots.push(ObjectKey::blob(blob_id(b"absent root")));
+    roots.remove(1);
+    let (joint, _, verified) = walk_together(&repository, &roots).await;
+    assert_eq!(joint, JointWalk::Undecided);
+    assert_eq!(verified, []);
 }
 
 #[tokio::test]
@@ -709,6 +1020,175 @@ async fn missing_link_precedes_a_later_siblings_spill_failure() {
 }
 
 #[tokio::test]
+async fn named_and_requested_closures_keep_their_witness_scopes() {
+    let repository = memory_repository();
+    publish_blobs(
+        &repository,
+        &[b"named".to_vec(), b"first".to_vec(), b"second".to_vec()],
+    )
+    .await;
+    let (named, named_inner) = nested(&repository, b"named").await;
+    let (first, first_inner) = nested(&repository, b"first").await;
+    let (second, second_inner) = nested(&repository, b"second").await;
+    let session = repository.mutation_session().await.unwrap();
+    let result = session
+        .publish_inner_with_metadata(
+            Vec::new(),
+            Vec::new(),
+            vec![set("named", &named)],
+            None,
+            super::mutation::ClosurePublication {
+                requested: BTreeSet::from([first.clone(), second.clone()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, ConditionalPublishResult::Committed(_)));
+    // The named closure witnesses everything it verified; requested
+    // closures witness only their targets.
+    assert_eq!(
+        witnessed(
+            &repository,
+            &[named, named_inner, first, second, first_inner, second_inner],
+        )
+        .await,
+        [true, true, true, true, false, false]
+    );
+    let blobs: Vec<_> = [b"named".as_slice(), b"first", b"second"]
+        .map(|body| ObjectKey::blob(blob_id(body)))
+        .into();
+    assert_eq!(witnessed(&repository, &blobs).await, [false; 3]);
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn nested_targets_outlive_a_lookup_only_when_needed() {
+    let repository = memory_repository().with_spill_limits(SpillLimits {
+        max_memory_objects: CLOSURE_TARGETS,
+        ..SpillLimits::default()
+    });
+    let session = repository.mutation_session().await.unwrap();
+    let mut children = Vec::new();
+    let mut entries = Vec::new();
+    for index in 0..=CLOSURE_TARGETS {
+        let name = component(&format!("child-{index}"));
+        let child = Directory::try_from_iter([(name.clone(), file(b"shared"))]).unwrap();
+        entries.push((
+            name,
+            Node::Directory {
+                digest: child.digest(),
+                size: child.size(),
+            },
+        ));
+        children.push(session.stage_directory(&child).await.unwrap());
+    }
+    session
+        .publish_unrooted(children.split_off(CLOSURE_TARGETS))
+        .await
+        .unwrap();
+    session.publish_unrooted(children).await.unwrap();
+    let mut roots = Vec::new();
+    let mut staged = vec![session.stage_blob(b"shared").await.unwrap()];
+    for slice in [
+        &entries[..CLOSURE_TARGETS],
+        &entries[CLOSURE_TARGETS..],
+        &entries[..],
+    ] {
+        let directory = Directory::try_from_iter(slice.iter().cloned()).unwrap();
+        let root = session.stage_directory(&directory).await.unwrap();
+        roots.push(root.record().key().clone());
+        staged.push(root);
+    }
+    session.publish_unrooted(staged).await.unwrap();
+
+    // Two parents: at the next lookup only the second parent and the
+    // carried children survive. Each child costs its key and one link.
+    // One wide parent: its first slice stays live for format verification.
+    for (parents, live) in [
+        (&roots[..2], 1 + CLOSURE_TARGETS / 2),
+        (&roots[2..], 1 + CLOSURE_TARGETS),
+    ] {
+        let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+        snapshot.ownership = Some(Mutex::default());
+        let mut peaks = closure::TraversalPeaks::default();
+        let mut verifier = repository.closure_verifier();
+        verifier.peaks = Some(&mut peaks);
+        let overlay = BTreeMap::new();
+        let outcome = verify_closures_together(verifier, &snapshot, &overlay, parents, None).await;
+        assert!(matches!(outcome, JointWalk::Complete));
+        assert_eq!(peaks.carried_keys, CLOSURE_TARGETS);
+        assert_eq!(peaks.carried_records, CLOSURE_TARGETS / 2);
+        assert_eq!(peaks.queued, CLOSURE_TARGETS + 1);
+        assert_eq!(peaks.target_slots, CLOSURE_TARGETS);
+        let ownership = snapshot.ownership.unwrap().into_inner().unwrap();
+        assert_eq!(&ownership.before_read[..3], &[0, parents.len(), live]);
+        let live_links = if parents.len() == 1 {
+            // The wide parent still owns all its links as well.
+            2 * CLOSURE_TARGETS + 1
+        } else {
+            live
+        };
+        assert_eq!(
+            &ownership.links_before_read[..3],
+            &[0, CLOSURE_TARGETS + 1, live_links]
+        );
+        assert!(
+            ownership
+                .links
+                .iter()
+                .all(|links| links.strong_count() == 0)
+        );
+    }
+}
+
+#[tokio::test]
+async fn overlapping_siblings_reuse_a_queued_overlay_record() {
+    let repository = memory_repository();
+    // Keep the shared target in the queue behind enough independent
+    // children that the next frontier cannot pop it.
+    let mut roots =
+        one_file_directories(&repository, CLOSURE_FRONTIER - 2, Children::Independent).await;
+    let session = repository.mutation_session().await.unwrap();
+    let shared = session.stage_blob(b"shared overlay").await.unwrap();
+    let key = shared.record().key().clone();
+    let overlay = BTreeMap::from([(key.clone(), shared.record().clone())]);
+    let mut staged = vec![session.stage_blob(b"new common").await.unwrap()];
+    for index in 0..4 {
+        let body = format!("private {index}");
+        let mut entries = vec![
+            (component("common"), file(b"shared overlay")),
+            (component("private"), file(body.as_bytes())),
+        ];
+        if index >= 2 {
+            entries.push((component("new"), file(b"new common")));
+        }
+        let directory = Directory::try_from_iter(entries).unwrap();
+        let parent = session.stage_directory(&directory).await.unwrap();
+        roots.push(parent.record().key().clone());
+        staged.push(parent);
+        staged.push(session.stage_blob(body.as_bytes()).await.unwrap());
+    }
+    session.publish_unrooted(staged).await.unwrap();
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    snapshot.watched = Some(key);
+    let mut verified = Vec::new();
+    let outcome = verify_closures_together(
+        repository.closure_verifier(),
+        &snapshot,
+        &overlay,
+        &roots,
+        Some(&mut verified),
+    )
+    .await;
+    assert_eq!(outcome, JointWalk::Complete);
+    assert_eq!(verified, roots);
+    // Only the first pair resolves the staged target's stored witness.
+    assert_eq!(*snapshot.contacts.lock().unwrap(), 2);
+}
+
+#[tokio::test]
 async fn publication_reads_staged_targets_of_committed_directories() {
     let repository = memory_repository();
     let session = repository.mutation_session().await.unwrap();
@@ -792,6 +1272,11 @@ async fn reread_siblings_report_the_first_parent_of_a_missing_link() {
         );
         assert_eq!(lookups.witnessed, 3 + usize::from(budget < 4));
     }
+}
+
+#[tokio::test]
+async fn roots_sharing_children_are_verified_in_one_traversal() {
+    assert_roots_verified_together(Children::Shared).await;
 }
 
 #[tokio::test]
