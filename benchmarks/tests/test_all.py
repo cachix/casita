@@ -11,6 +11,20 @@ from benchmarks import all as runner
 from benchmarks import cli
 
 class AllSuiteTests(unittest.TestCase):
+    def test_rooting_probe_builds_and_receives_the_library_probe(self):
+        commands = runner.build_commands(["rooting-verification"], pathlib.Path("/build"))
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--lib", commands[0])
+        arguments = runner.suite_arguments("rooting-verification", pathlib.Path("/binaries"), "smoke", 1)
+        self.assertIn("/binaries/casita-lib-test", arguments)
+        # Smoke skips the many-link, large-corpus and fanout groups.
+        self.assertEqual(arguments[arguments.index("--rooting-groups") + 1],
+                         "counts,nested,overlap,witnessed,reopened,wide,spill,limit,sqlite")
+        arguments = runner.suite_arguments("rooting-verification", pathlib.Path("/binaries"), "standard", 1)
+        self.assertNotIn("--rooting-groups", arguments)
+        entry, = [entry for entry in cli.entrypoints() if entry["id"] == "rooting-verification"]
+        self.assertEqual(entry["default_arguments"], ["--probe", "rooting-verification"])
+
     def test_s3wal_checkpoint_probe_builds_and_receives_the_library_probe(self):
         commands = runner.build_commands(["s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal",
                                          "s3wal-publication-checkpoints"],

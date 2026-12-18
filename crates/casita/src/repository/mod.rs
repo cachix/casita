@@ -340,6 +340,8 @@ mod collection_benchmark;
 #[cfg(test)]
 mod fsck_benchmark;
 #[cfg(all(test, feature = "s3"))]
+mod rooting_benchmark;
+#[cfg(all(test, feature = "s3"))]
 mod s3wal_publication_benchmark;
 
 #[cfg(test)]

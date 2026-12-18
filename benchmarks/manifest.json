@@ -1970,6 +1970,21 @@
       ]
     },
     {
+      "id": "rooting-verification",
+      "suite_id": "state-and-publication",
+      "title": "Closure verification when one publication names 1 to 513 existing directories over shared or independent blobs, on s3wal checkpoints and SQLite",
+      "boundaries": {"roots": [1, 4, 6, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513], "links_per_directory": [1, 64, 128, 255, 256, 257, 512, 513, 2048, 2049, 4095, 4096, 4097], "shared_links": [0, 1, 32, 63, 64], "sliding_stride": [1], "links_per_child": [4, 128], "nested_targets": [128, 255, 256, 257, 4095, 4096, 4097, 12288], "spill_memory_objects": [31, 32, 33, 64, 259, 260, 261, 511, 512, 1024, 1025, 1279, 1280, 1281], "traversal_objects": [1023, 1024]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "rooting-verification"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
       "id": "raw-blob-closures",
       "suite_id": "state-and-publication",
       "title": "Raw blob publication without stored closure witnesses",

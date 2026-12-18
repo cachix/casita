@@ -140,6 +140,7 @@ SMOKE = {
     "s3wal-checkpoint-replay": [],
     "s3wal-checkpoint-traversal": [],
     "s3wal-publication-checkpoints": ["--checkpoint-corpora", "512,8192"],
+    "rooting-verification": ["--rooting-groups", "counts,nested,overlap,witnessed,reopened,wide,spill,limit,sqlite"],
     "concurrent-publication": ["--depth", "8", "--files", "4"],
     "casitar": ["--profile", "smoke"],
     "file-publication": [],

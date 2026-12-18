@@ -30,7 +30,11 @@ fn body(index: usize) -> [u8; 8] {
 
 /// Loading the corpus can itself fill the WAL tail and checkpoint it.
 /// Otherwise advance the tail with empty edits until the overlay is folded in.
-async fn checkpoint(repository: &ProbeRepository, expected: usize, prefix: &str) -> usize {
+pub(super) async fn checkpoint(
+    repository: &ProbeRepository,
+    expected: usize,
+    prefix: &str,
+) -> usize {
     let metadata = repository.metadata();
     let mut commits = 0;
     loop {
@@ -104,7 +108,10 @@ async fn load(repository: &ProbeRepository, corpus: usize) -> Vec<ObjectKey> {
     keys
 }
 
-async fn open(storage: &Arc<dyn object_store::ObjectStore>, writer: &str) -> S3WalMetadataStore {
+pub(super) async fn open(
+    storage: &Arc<dyn object_store::ObjectStore>,
+    writer: &str,
+) -> S3WalMetadataStore {
     S3WalMetadataStore::open(storage.clone(), "probe/state", writer)
         .await
         .unwrap()
@@ -230,13 +237,13 @@ async fn witnessed(repository: &ProbeRepository, keys: &[ObjectKey]) -> Vec<bool
     snapshot.validated_closures(keys).await.unwrap()
 }
 
-enum Handle {
+pub(super) enum Handle {
     Warm,
     Reopened,
 }
 
 impl Handle {
-    fn label(&self) -> &'static str {
+    pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Warm => "warm",
             Self::Reopened => "reopened",
@@ -245,7 +252,7 @@ impl Handle {
 }
 
 /// Replace `repository` with one on a freshly opened handle to the same state.
-async fn reopen(
+pub(super) async fn reopen(
     repository: ProbeRepository,
     storage: &Arc<dyn object_store::ObjectStore>,
 ) -> ProbeRepository {

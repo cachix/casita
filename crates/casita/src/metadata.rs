@@ -41,6 +41,8 @@ mod s3wal;
 mod s3wal_shard;
 #[cfg(feature = "s3")]
 pub use s3wal::{S3WalMetadataStore, S3WalReadStats, S3WalRepositoryHold};
+#[cfg(all(test, feature = "s3"))]
+pub(crate) use s3wal_shard::decoded_records::DecodedRecordTracker;
 
 /// Admit a stable metadata view without retaining its logical objects or payloads.
 pub(crate) async fn read_snapshot(
