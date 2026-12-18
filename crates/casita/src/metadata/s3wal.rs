@@ -25,9 +25,9 @@ use super::s3wal_shard::MAX_STATE_MAP_BYTES;
 #[cfg(test)]
 use super::s3wal_shard::decoded_records::DecodedRecordTracker;
 use super::s3wal_shard::{
-    DEFAULT_OBJECT_SHARD_TARGET_BYTES, DEFAULT_ROOT_SHARD_TARGET_BYTES, DEFAULT_SHARD_CACHE_BYTES,
-    ObjectShardStorage, Projection, StateShardMap, StoredObject, decode_state_shard_map,
-    encode_object_shard, encode_root_shard, encode_state_shard_map,
+    CheckedClosureWitness, DEFAULT_OBJECT_SHARD_TARGET_BYTES, DEFAULT_ROOT_SHARD_TARGET_BYTES,
+    DEFAULT_SHARD_CACHE_BYTES, ObjectShardStorage, Projection, StateShardMap, StoredObject,
+    decode_state_shard_map, encode_object_shard, encode_root_shard, encode_state_shard_map,
 };
 use super::{
     CommitResult, MetadataError, MetadataMutation, MetadataSnapshot, MetadataStore, RETAINED_PAGE,
@@ -1955,9 +1955,9 @@ async fn apply_delta(
     // Existing witnesses are visible to the walk through the state lookup.
     let mut newly_validated = BTreeSet::new();
     for keys in delta.validated.chunks(OBJECT_LOOKUP_BATCH) {
-        let witnesses = lookup_closure_witnesses(shards, state, keys).await?;
+        let witnesses = lookup_checked_closure_witnesses(shards, state, keys).await?;
         for (key, witness) in keys.iter().zip(witnesses) {
-            let Some(witness) = witness else {
+            let Some(CheckedClosureWitness { witness }) = witness else {
                 return Err(MetadataError::Corruption(format!(
                     "s3wal delta validates missing object {key}"
                 )));
@@ -2232,17 +2232,13 @@ async fn insert_mutation_objects(
     Ok(inserted)
 }
 
-async fn lookup_closure_witnesses(
+async fn lookup_checked_closure_witnesses(
     shards: &ObjectShardStorage,
     state: &StateData,
     keys: &[ObjectKey],
-) -> Result<Vec<Option<ClosureWitness>>, MetadataError> {
+) -> Result<Vec<Option<CheckedClosureWitness>>, MetadataError> {
     let refs = keys.iter().collect::<Vec<_>>();
-    Ok(lookup_state_objects::<StoredObject>(shards, state, &refs)
-        .await?
-        .into_iter()
-        .map(|entry| entry.map(|stored| stored.witness))
-        .collect())
+    lookup_state_objects::<CheckedClosureWitness>(shards, state, &refs).await
 }
 
 async fn record_closure_witnesses(
@@ -2257,9 +2253,9 @@ async fn record_closure_witnesses(
             .by_ref()
             .take(OBJECT_LOOKUP_BATCH)
             .collect::<Vec<_>>();
-        let found = lookup_closure_witnesses(shards, state, &keys).await?;
+        let found = lookup_checked_closure_witnesses(shards, state, &keys).await?;
         for (key, witness) in keys.into_iter().zip(found) {
-            let Some(witness) = witness else {
+            let Some(CheckedClosureWitness { witness }) = witness else {
                 return Err(MetadataError::MissingObject {
                     missing: key,
                     from: None,
@@ -2412,6 +2408,18 @@ impl StateProjection for ClosureWitness {
 
     fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
         *self = self.merge(state.witness(key));
+    }
+}
+
+impl StateProjection for CheckedClosureWitness {
+    fn from_overlay(state: &StateData, record: &ObjectRecord) -> Result<Self, MetadataError> {
+        Ok(Self {
+            witness: state.witness(record.key()),
+        })
+    }
+
+    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
+        self.witness.merge_overlay(state, key);
     }
 }
 
@@ -3292,12 +3300,16 @@ mod tests {
         assert_damaged_witness_rejected(MAX_TAIL_DELTAS).await;
     }
 
-    fn logical_record(index: u32) -> ObjectRecord {
-        let key = ObjectKey::new(
+    fn logical_key(index: u32) -> ObjectKey {
+        ObjectKey::new(
             crate::NamespaceId::try_from("test.logical.v1").unwrap(),
             index.to_be_bytes().to_vec(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn logical_record(index: u32) -> ObjectRecord {
+        let key = logical_key(index);
         let payload = crate::BlobId::new(crate::Digest::from(
             *blake3::hash(&index.to_le_bytes()).as_bytes(),
         ));

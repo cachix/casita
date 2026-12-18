@@ -1,5 +1,62 @@
 // Included in s3wal::tests to share the checkpoint fixtures.
 
+async fn malformed_checkpoint(directory: &tempfile::TempDir) -> S3WalSnapshot {
+    let storage =
+        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(directory.path()).unwrap());
+    let shards = ObjectShardStorage::new(storage, "malformed".into(), DEFAULT_SHARD_CACHE_BYTES);
+    let invalid = logical_record(3).with_repeated_link(logical_key(9));
+    let entries = [logical_record(1), invalid, logical_record(5)].map(StoredObject::unvalidated);
+    let encoded = encode_object_shard(&entries).unwrap();
+    shards.put(&encoded).await.unwrap();
+    let mut state = StateData::empty().unwrap();
+    append_object_shard_reference(Arc::make_mut(&mut state.base_objects), encoded.reference);
+    S3WalSnapshot {
+        state: Arc::new(state),
+        shards,
+    }
+}
+
+#[tokio::test]
+async fn recording_a_witness_checks_the_selected_record_without_naming_a_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = malformed_checkpoint(&directory).await;
+    let state = snapshot.state.as_ref();
+    let key = &logical_key(3);
+    let keys = std::slice::from_ref(key);
+    assert_eq!(snapshot.validated_closures(keys).await.unwrap(), [false]);
+    let mut mutation = MetadataMutation::new();
+    mutation.mark_validated_closures([key.clone()]);
+    let mut delta = StateDelta::for_mutation(state.revision, &mutation);
+    assert!(matches!(
+        apply_mutation(
+            &snapshot.shards,
+            state.clone(),
+            mutation,
+            None,
+            Some(&mut delta)
+        )
+        .await,
+        Err(MetadataError::Corruption(_))
+    ));
+    assert!(delta.validated.is_empty());
+}
+
+#[tokio::test]
+async fn replaying_a_witness_checks_the_selected_record_without_naming_a_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = malformed_checkpoint(&directory).await;
+    let mut state = snapshot.state.as_ref().clone();
+    let mut delta = StateDelta::for_mutation(state.revision, &MetadataMutation::new());
+    delta.revision = fresh_revision(Some(state.revision)).unwrap();
+    delta.validated.push(logical_key(3));
+    assert!(matches!(
+        apply_delta(&snapshot.shards, &mut state, &delta).await,
+        Err(MetadataError::Corruption(_))
+    ));
+    assert!(state.validated.is_empty());
+    assert_eq!(state.revision, delta.expected);
+}
+
 #[tokio::test]
 async fn batch_state_lookup_matches_point_lookup_with_overlay_and_births() {
     let storage = Arc::new(object_store::memory::InMemory::new());

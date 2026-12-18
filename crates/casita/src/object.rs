@@ -50,8 +50,8 @@ pub enum NamespaceIdError {
 }
 
 impl NamespaceId {
-    fn from_encoded(bytes: &[u8]) -> Result<Self, NamespaceIdError> {
-        Ok(Self(Self::validate_encoded(bytes)?.to_owned()))
+    fn from_validated(value: &str) -> Self {
+        Self(value.to_owned())
     }
 
     fn validate(value: &str) -> Result<(), NamespaceIdError> {
@@ -95,7 +95,7 @@ impl NamespaceId {
     }
 
     /// Check a namespace borrowed from an encoded key without allocating.
-    pub(crate) fn validate_encoded(bytes: &[u8]) -> Result<&str, NamespaceIdError> {
+    fn validate_encoded(bytes: &[u8]) -> Result<&str, NamespaceIdError> {
         let value = std::str::from_utf8(bytes).map_err(|_| NamespaceIdError::NonAscii)?;
         Self::validate(value)?;
         Ok(value)
@@ -117,7 +117,7 @@ impl TryFrom<&str> for NamespaceId {
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         Self::validate(value)?;
-        Ok(Self(value.to_owned()))
+        Ok(Self::from_validated(value))
     }
 }
 
@@ -211,7 +211,7 @@ impl ObjectKey {
     /// A key in the frozen raw-blob namespace.
     pub fn blob(id: BlobId) -> Self {
         Self {
-            namespace: NamespaceId(BLOB_NAMESPACE.to_owned()),
+            namespace: NamespaceId::from_validated(BLOB_NAMESPACE),
             native_id: Bytes::copy_from_slice(id.digest().as_bytes()),
         }
     }
@@ -219,7 +219,7 @@ impl ObjectKey {
     /// A key in the frozen canonical-directory namespace.
     pub fn directory(id: DirectoryId) -> Self {
         Self {
-            namespace: NamespaceId(DIRECTORY_NAMESPACE.to_owned()),
+            namespace: NamespaceId::from_validated(DIRECTORY_NAMESPACE),
             native_id: Bytes::copy_from_slice(id.digest().as_bytes()),
         }
     }
@@ -251,9 +251,56 @@ impl ObjectKey {
     }
 
     fn decode_from(reader: &mut EncodingReader<'_>) -> Result<Self, LogicalEncodingError> {
-        let namespace = NamespaceId::from_encoded(reader.read_bounded_bytes(MAX_NAMESPACE_LEN)?)?;
-        let native_id = Bytes::copy_from_slice(reader.read_bounded_bytes(MAX_NATIVE_ID_LEN)?);
-        Ok(Self::new(namespace, native_id)?)
+        Ok(BorrowedObjectKey::read(reader, None)?.into_owned())
+    }
+}
+
+/// Validated key fields in the same sort order as an owned object key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BorrowedObjectKey<'a> {
+    namespace: &'a str,
+    native_id: &'a [u8],
+}
+
+impl<'a> BorrowedObjectKey<'a> {
+    #[cfg(feature = "s3")]
+    pub(crate) fn from_key(key: &'a ObjectKey) -> Self {
+        Self {
+            namespace: key.namespace().as_str(),
+            native_id: key.native_id(),
+        }
+    }
+
+    /// Read only the key prefix. Sorted keys often share a namespace.
+    #[cfg(feature = "s3")]
+    pub(crate) fn from_record(
+        record: &'a [u8],
+        previous: Option<Self>,
+    ) -> Result<Self, LogicalEncodingError> {
+        Self::read(&mut EncodingReader::new(record), previous)
+    }
+
+    fn read(
+        reader: &mut EncodingReader<'a>,
+        previous: Option<Self>,
+    ) -> Result<Self, LogicalEncodingError> {
+        let bytes = reader.read_bounded_bytes(MAX_NAMESPACE_LEN)?;
+        let namespace = match previous {
+            Some(key) if key.namespace.as_bytes() == bytes => key.namespace,
+            _ => NamespaceId::validate_encoded(bytes)?,
+        };
+        let native_id = reader.read_bounded_bytes(MAX_NATIVE_ID_LEN)?;
+        Ok(Self {
+            namespace,
+            native_id,
+        })
+    }
+
+    fn into_owned(self) -> ObjectKey {
+        ObjectKey {
+            namespace: NamespaceId::from_validated(self.namespace),
+            native_id: Bytes::copy_from_slice(self.native_id),
+        }
     }
 }
 
@@ -526,20 +573,63 @@ impl ObjectRecord {
 
     /// Decode exactly one frozen v0.2 object-record wire form.
     pub(crate) fn decode(encoded: &[u8]) -> Result<Self, LogicalEncodingError> {
+        let mut links = Vec::new();
+        let header = ObjectRecordHeader::parse(encoded, |link| links.push(link.into_owned()))?;
+        Ok(Self {
+            key: header.key.into_owned(),
+            payload: header.payload,
+            payload_size: header.payload_size,
+            links: links.into(),
+        })
+    }
+
+    /// Check the complete wire form without retaining any links.
+    #[cfg(any(test, feature = "s3"))]
+    pub(crate) fn validate_encoded(encoded: &[u8]) -> Result<(), LogicalEncodingError> {
+        ObjectRecordHeader::parse(encoded, |_| ()).map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_repeated_link(mut self, link: ObjectKey) -> Self {
+        self.links = Arc::new([link.clone(), link]);
+        self
+    }
+}
+
+struct ObjectRecordHeader<'a> {
+    key: BorrowedObjectKey<'a>,
+    payload: BlobId,
+    payload_size: u64,
+}
+
+impl<'a> ObjectRecordHeader<'a> {
+    fn parse(
+        encoded: &'a [u8],
+        mut visit_link: impl FnMut(BorrowedObjectKey<'a>),
+    ) -> Result<Self, LogicalEncodingError> {
         let mut reader = EncodingReader::new(encoded);
-        let key = ObjectKey::decode_from(&mut reader)?;
+        let key = BorrowedObjectKey::read(&mut reader, None)?;
         let payload = BlobId::new(
             Digest::try_from(reader.read(32)?)
                 .expect("the exact digest width was requested from the reader"),
         );
         let payload_size = reader.read_u64()?;
         let link_count = reader.read_u64()?;
-        let mut links = Vec::new();
+        let mut previous = None;
         for _ in 0..link_count {
-            links.push(ObjectKey::decode_from(&mut reader)?);
+            let link = BorrowedObjectKey::read(&mut reader, previous)?;
+            if previous.is_some_and(|prior| prior >= link) {
+                return Err(ObjectRecordError::NonCanonicalLinks.into());
+            }
+            visit_link(link);
+            previous = Some(link);
         }
         reader.finish()?;
-        Ok(Self::new(key, payload, payload_size, links)?)
+        Ok(Self {
+            key,
+            payload,
+            payload_size,
+        })
     }
 }
 
@@ -809,6 +899,56 @@ mod tests {
         expected.extend_from_slice(&[0x3c; 32]);
         assert_eq!(record.encode(), expected);
         assert_eq!(RootRecord::decode(&expected).unwrap(), record);
+    }
+
+    #[test]
+    fn borrowed_validation_matches_record_decoding() {
+        fn rejects(bytes: &[u8], expected: LogicalEncodingError) {
+            assert_eq!(ObjectRecord::validate_encoded(bytes).unwrap_err(), expected);
+            assert_eq!(ObjectRecord::decode(bytes).unwrap_err(), expected);
+        }
+
+        let first = ObjectKey::blob(BlobId::new(Digest::from([1; 32])));
+        let second = ObjectKey::blob(BlobId::new(Digest::from([2; 32])));
+        let record = ObjectRecord::new(
+            ObjectKey::directory(DirectoryId::new(Digest::from([3; 32]))),
+            BlobId::new(Digest::from([4; 32])),
+            17,
+            vec![first.clone(), second.clone()],
+        )
+        .unwrap();
+        let bytes = record.encode();
+        assert_eq!(ObjectRecord::decode(&bytes).unwrap(), record);
+        ObjectRecord::validate_encoded(&bytes).unwrap();
+        for end in 0..bytes.len() {
+            rejects(&bytes[..end], LogicalEncodingError::UnexpectedEof);
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        rejects(&trailing, LogicalEncodingError::TrailingBytes);
+
+        let last_link = bytes.len() - second.encode().len();
+        let mut malformed = bytes.clone();
+        malformed[last_link + 8] = 0xff;
+        rejects(&malformed, NamespaceIdError::NonAscii.into());
+        let mut oversized = bytes;
+        oversized[last_link..last_link + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        rejects(
+            &oversized,
+            LogicalEncodingError::LengthLimit {
+                declared: u64::MAX,
+                limit: MAX_NAMESPACE_LEN,
+            },
+        );
+
+        let mut reversed = record.clone();
+        reversed.links = Arc::new([second, first.clone()]);
+        for invalid in [reversed, record.with_repeated_link(first)] {
+            rejects(
+                &invalid.encode(),
+                ObjectRecordError::NonCanonicalLinks.into(),
+            );
+        }
     }
 
     #[test]

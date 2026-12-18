@@ -22,10 +22,7 @@ use object_store::{
 use super::closure::{ClosureWitness, WitnessedClosureRecord};
 use crate::Digest;
 use crate::metadata::MetadataError;
-use crate::object::{
-    MAX_NAMESPACE_LEN, MAX_NATIVE_ID_LEN, NamespaceId, ObjectKey, ObjectRecord, RootName,
-    RootRecord,
-};
+use crate::object::{BorrowedObjectKey, ObjectKey, ObjectRecord, RootName, RootRecord};
 
 #[cfg(test)]
 pub(super) mod decoded_records;
@@ -1242,6 +1239,21 @@ impl Projection for ClosureWitness {
     }
 }
 
+/// A witness whose record was structurally checked before updating state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CheckedClosureWitness {
+    pub(super) witness: ClosureWitness,
+}
+
+impl Projection for CheckedClosureWitness {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        ObjectRecord::validate_encoded(block.records[at].bytes).map_err(io::Error::other)?;
+        Ok(Self {
+            witness: block.witness(at),
+        })
+    }
+}
+
 impl Projection for WitnessedClosureRecord {
     fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
         Ok(Self {
@@ -1707,9 +1719,10 @@ impl ObjectBlockRef {
             return Err(io::Error::other("logical object block checksum mismatch"));
         }
         let view = ObjectBlockView::parse(bytes)?;
-        if view.records.first().map(|record| record.key) != Some(EncodedKey::from_key(&self.first))
+        if view.records.first().map(|record| record.key)
+            != Some(BorrowedObjectKey::from_key(&self.first))
             || view.records.last().map(|record| record.key)
-                != Some(EncodedKey::from_key(&self.last))
+                != Some(BorrowedObjectKey::from_key(&self.last))
         {
             return Err(io::Error::other(
                 "logical object block does not match its directory range",
@@ -1735,43 +1748,9 @@ pub(super) struct ObjectBlockView<'a> {
     birth_generations: Option<&'a [u8]>,
 }
 
-/// The namespace and native identifier that begin an encoded object record.
-/// The derived order compares the namespace first, then the native
-/// identifier, exactly as [`ObjectKey`] orders decoded keys.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct EncodedKey<'a> {
-    namespace: &'a [u8],
-    native_id: &'a [u8],
-}
-
-impl<'a> EncodedKey<'a> {
-    /// The encoded form of a decoded key, for comparison with stored keys.
-    fn from_key(key: &'a ObjectKey) -> Self {
-        Self {
-            namespace: key.namespace().as_bytes(),
-            native_id: key.native_id(),
-        }
-    }
-
-    /// Borrow the key that begins encoded object record `record`, within the
-    /// limits its decoding enforces. The rest of the record is left unread.
-    fn from_record(record: &'a [u8]) -> io::Result<Self> {
-        let mut input = Input::new(record);
-        let namespace = input.bytes()?;
-        let native_id = input.bytes()?;
-        if namespace.len() > MAX_NAMESPACE_LEN || native_id.len() > MAX_NATIVE_ID_LEN {
-            return Err(io::Error::other("logical object key exceeds its limits"));
-        }
-        Ok(Self {
-            namespace,
-            native_id,
-        })
-    }
-}
-
 /// An object record left encoded, with its key borrowed from the encoding.
 struct EncodedRecord<'a> {
-    key: EncodedKey<'a>,
+    key: BorrowedObjectKey<'a>,
     /// The record's complete encoding, key included.
     bytes: &'a [u8],
 }
@@ -1787,15 +1766,9 @@ impl<'a> ObjectBlockView<'a> {
         let mut records = Vec::<EncodedRecord<'a>>::with_capacity(count);
         for _ in 0..count {
             let bytes = input.bytes()?;
-            let key = EncodedKey::from_record(bytes)?;
-            // Equal namespaces are contiguous in key order.
-            if records
-                .last()
-                .is_none_or(|previous| previous.key.namespace != key.namespace)
-            {
-                NamespaceId::validate_encoded(key.namespace).map_err(io::Error::other)?;
-            }
-            if records.last().is_some_and(|previous| previous.key >= key) {
+            let previous = records.last().map(|record| record.key);
+            let key = BorrowedObjectKey::from_record(bytes, previous).map_err(io::Error::other)?;
+            if previous.is_some_and(|prior| prior >= key) {
                 return Err(io::Error::other(
                     "logical object block records are not strictly ordered",
                 ));
@@ -1827,7 +1800,7 @@ impl<'a> ObjectBlockView<'a> {
 
     /// The index of the record whose key is `key`, without decoding records.
     fn find(&self, key: &ObjectKey) -> Option<usize> {
-        let key = EncodedKey::from_key(key);
+        let key = BorrowedObjectKey::from_key(key);
         self.records
             .binary_search_by(|candidate| candidate.key.cmp(&key))
             .ok()
@@ -2090,6 +2063,7 @@ impl<'a> Input<'a> {
 mod tests {
     use super::*;
     use crate::BlobId;
+    use crate::object::{LogicalEncodingError, MAX_NATIVE_ID_LEN, NamespaceId, NamespaceIdError};
 
     fn record(index: u32) -> ObjectRecord {
         let key = ObjectKey::new(
@@ -2799,14 +2773,9 @@ mod tests {
 
     #[test]
     fn block_lookups_decode_only_the_selected_record() {
-        // Repeated links are not canonical, so only decoding this record
-        // rejects it: its key frames, orders and fits like any other.
-        let link = record(9).key().clone();
-        let mut invalid = record(3).encode();
-        invalid.truncate(invalid.len() - 8);
-        invalid.extend_from_slice(&2_u64.to_le_bytes());
-        invalid.extend(link.encode());
-        invalid.extend(link.encode());
+        let invalid = record(3)
+            .with_repeated_link(record(9).key().clone())
+            .encode();
         let bytes = raw_object_block(&[record(1).encode(), record(2).encode(), invalid]);
         assert_eq!(
             lookup_object_block(&bytes, record(2).key()).unwrap(),
@@ -2820,6 +2789,7 @@ mod tests {
             ClosureWitness::from_block(&block, at).unwrap(),
             ClosureWitness::Absent
         );
+        assert!(CheckedClosureWitness::from_block(&block, at).is_err());
         assert!(ObjectRecord::from_block(&block, at).is_err());
         assert!(WitnessedClosureRecord::from_block(&block, at).is_err());
         assert!(decode_object_block(&bytes).is_err());
@@ -2846,13 +2816,19 @@ mod tests {
         put_bytes(&mut long_native_id, &[0; MAX_NATIVE_ID_LEN + 1]);
         assert_eq!(
             lookup(&[record(1).encode(), long_native_id]),
-            "logical object key exceeds its limits"
+            LogicalEncodingError::LengthLimit {
+                declared: (MAX_NATIVE_ID_LEN + 1) as u64,
+                limit: MAX_NATIVE_ID_LEN
+            }
+            .to_string()
         );
-        for namespace in [b"invalid".as_slice(), b"invalid.v\xff"] {
+        for (namespace, error) in [
+            (b"invalid".as_slice(), NamespaceIdError::InvalidSyntax),
+            (b"invalid.v\xff", NamespaceIdError::NonAscii),
+        ] {
             let mut invalid = Vec::new();
             put_bytes(&mut invalid, namespace);
             put_bytes(&mut invalid, &[2]);
-            let error = NamespaceId::validate_encoded(namespace).unwrap_err();
             assert_eq!(lookup(&[record(1).encode(), invalid]), error.to_string());
         }
     }

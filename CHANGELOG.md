@@ -158,8 +158,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - s3wal batches checkpoint lookups for publication, replay and snapshots
   in groups of up to 512 keys. Closure walks queue each reachable key once.
   Sparse collection reads pages of up to 1,024 keys.
-- s3wal decodes only requested checkpoint records. Read-only witness lookups
-  read the validation bits without decoding records or their links.
+- s3wal decodes only requested checkpoint records. Read-only closure witness
+  queries read the validation bits directly. Recording or replaying a witness
+  checks the selected record without allocating its links.
 - s3wal now checks that checkpoint block directories cover the entire
   shard body and that selected blocks match their declared key ranges.
   If cached bytes fail verification, s3wal evicts the damaged entry and
