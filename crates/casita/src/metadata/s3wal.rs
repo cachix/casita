@@ -422,6 +422,19 @@ impl S3WalMetadataStore {
         }
     }
 
+    /// Flip a closure witness bit of the first block of every cached
+    /// checkpoint object shard, leaving the stored shards intact.
+    #[cfg(test)]
+    pub(crate) fn damage_cached_witnesses(&self) {
+        let checkpoint = self.checkpoint.lock().unwrap();
+        let checkpoint = checkpoint
+            .as_ref()
+            .expect("a successfully opened s3wal store has a checkpoint");
+        for shard in &checkpoint.state.base_objects.objects {
+            self.object_shards.damage_cached_validation(shard);
+        }
+    }
+
     async fn reader(&self) -> Result<S3WalReader, MetadataError> {
         s3wal::LogReader::open_classic(
             s3wal::LogReaderOptions::default(),
@@ -1491,6 +1504,22 @@ impl MetadataSnapshot for S3WalSnapshot {
                 }
             }
         })
+    }
+
+    async fn witnessed_object_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+        let mut found = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(OBJECT_LOOKUP_BATCH) {
+            let keys = chunk.iter().collect::<Vec<_>>();
+            found.extend(
+                lookup_state_objects::<WitnessedClosureRecord>(&self.shards, &self.state, &keys)
+                    .await
+                    .into_entries()?,
+            );
+        }
+        Ok(found)
     }
 }
 
@@ -2586,7 +2615,7 @@ async fn lookup_scattered<P: StateProjection, T: Clone>(
 /// A later witness can also apply to a record still in the checkpoint.
 trait StateProjection: Projection {
     fn from_overlay(state: &StateData, record: &ObjectRecord) -> Result<Self, MetadataError>;
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey);
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self;
 }
 
 impl StateProjection for ObjectRecord {
@@ -2594,7 +2623,9 @@ impl StateProjection for ObjectRecord {
         Ok(record.clone())
     }
 
-    fn merge_overlay(&mut self, _: &StateData, _: &ObjectKey) {}
+    fn merge_overlay(self, _: &StateData, _: &ObjectKey) -> Self {
+        self
+    }
 }
 
 impl StateProjection for ClosureWitness {
@@ -2602,8 +2633,8 @@ impl StateProjection for ClosureWitness {
         Ok(state.witness(record.key()))
     }
 
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
-        *self = self.merge(state.witness(key));
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self {
+        self.merge(state.witness(key))
     }
 }
 
@@ -2614,21 +2645,21 @@ impl StateProjection for CheckedClosureWitness {
         })
     }
 
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
-        self.witness.merge_overlay(state, key);
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self {
+        Self {
+            witness: self.witness.merge(state.witness(key)),
+        }
     }
 }
 
 impl StateProjection for WitnessedClosureRecord {
     fn from_overlay(state: &StateData, record: &ObjectRecord) -> Result<Self, MetadataError> {
-        Ok(Self {
-            record: record.clone(),
-            witness: state.witness(record.key()),
-        })
+        Ok(Self::new(record.clone(), state.witness(record.key())))
     }
 
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
-        self.witness.merge_overlay(state, key);
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self {
+        let witness = self.witness().merge(state.witness(key));
+        Self::new(self.into_record(), witness)
     }
 }
 
@@ -2637,8 +2668,8 @@ impl StateProjection for StoredObject {
         state.overlay_object(record)
     }
 
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
-        self.witness.merge_overlay(state, key);
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self {
+        self.with_witness(state.witness(key))
     }
 }
 
@@ -2652,9 +2683,7 @@ async fn lookup_state_objects<P: StateProjection>(
         let mut found = shards.lookup_batch::<P>(&state.base_objects, keys).await;
         if !state.validated.is_empty() {
             for (key, entry) in keys.iter().zip(&mut found.entries) {
-                if let Some(stored) = entry {
-                    stored.merge_overlay(state, key);
-                }
+                *entry = entry.take().map(|stored| stored.merge_overlay(state, key));
             }
         }
         return found;
@@ -2676,9 +2705,8 @@ async fn lookup_state_objects<P: StateProjection>(
     let stored = lookup_pending::<P>(shards, &state.base_objects, &pending).await;
     for (lookup, entry) in pending.iter().zip(stored.into_results()) {
         match entry {
-            Ok(Some(mut stored)) => {
-                stored.merge_overlay(state, lookup.key);
-                found.entries[lookup.slot] = Some(stored);
+            Ok(Some(stored)) => {
+                found.entries[lookup.slot] = Some(stored.merge_overlay(state, lookup.key));
             }
             Ok(None) => {}
             Err(error) => {
@@ -2745,7 +2773,7 @@ async fn validate_root_closures_sharded(
             MissingKeyPolicy::Stop,
             |slot, stored: WitnessedClosureRecord| {
                 walk.stage_children(&mut parents, slot, stored.visit());
-                stored.witness
+                stored.witness()
             },
         )
         .await;
@@ -3488,6 +3516,8 @@ mod tests {
         let blob = crate::BlobId::new(crate::Digest::from([0x7a; 32]));
         let directory = directory_with_missing_blob(blob).await;
         let key = directory.record().key().clone();
+        let unwitnessed =
+            WitnessedClosureRecord::new(directory.record().clone(), ClosureWitness::Absent);
         let mut seed = MetadataMutation::new();
         seed.add_object(directory);
         let mut revision = store
@@ -3526,6 +3556,14 @@ mod tests {
                 .await
                 .unwrap(),
             [false]
+        );
+        store.object_shards.damage_cached_validation(shard);
+        assert_eq!(
+            snapshot
+                .witnessed_object_batch(&[key.clone(), key.clone()])
+                .await
+                .unwrap(),
+            [Some(unwitnessed.clone()), Some(unwitnessed)]
         );
         drop(snapshot);
 

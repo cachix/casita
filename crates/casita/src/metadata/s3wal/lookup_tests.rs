@@ -989,3 +989,92 @@ async fn root_closure_walks_read_each_frontier_of_checkpointed_objects_once() {
         }
     }
 }
+
+#[tokio::test]
+async fn witnessed_batches_agree_with_records_and_witnesses() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "witnessed".into(), 1 << 20);
+    // Every third checkpointed record carries a stored witness.
+    let entries = (0..1_100)
+        .map(|index| {
+            let entry = StoredObject::unvalidated(logical_record(index));
+            if index % 3 == 0 {
+                entry.witnessed()
+            } else {
+                entry
+            }
+        })
+        .collect::<Vec<_>>();
+    let encoded = encode_object_shard(&entries).unwrap();
+    shards.put(&encoded).await.unwrap();
+    let mut state = StateData::empty().unwrap();
+    state.base_objects = Arc::new(StateShardMap {
+        objects: vec![encoded.reference],
+        object_count: 1_100,
+        validated_count: 367,
+        ..StateShardMap::default()
+    });
+    // A witness recorded after the checkpoint, a record shadowed by the
+    // overlay, and records only in the overlay, one of them witnessed.
+    state.validated.insert(logical_record(1).key().clone());
+    for index in [3, 2_000, 2_001] {
+        let record = logical_record(index);
+        state.birth_generations.insert(record.key().clone(), 13);
+        state.objects.insert(record.key().clone(), record);
+    }
+    state.validated.insert(logical_record(2_001).key().clone());
+    let snapshot = S3WalSnapshot {
+        state: Arc::new(state),
+        shards: shards.clone(),
+    };
+    let key = |index| logical_record(index).key().clone();
+    let mixed = [2_001, 1, 3, 4_000, 0, 2, 1, 2_000, 4_000, 0].map(key);
+    // More than two lookup batches, with duplicates across their bounds.
+    let wide = (0..1_100)
+        .chain([5_000, 511, 512, 0])
+        .chain((1_000..1_100).rev())
+        .map(key)
+        .collect::<Vec<_>>();
+    for keys in [&mixed[..], &wide, &[], &mixed[..1]] {
+        let witnessed = snapshot.witnessed_object_batch(keys).await.unwrap();
+        let records = snapshot.object_batch(keys).await.unwrap();
+        let validated = snapshot.validated_closures(keys).await.unwrap();
+        assert_eq!(witnessed.len(), keys.len());
+        for (((found, record), validated), key) in
+            witnessed.into_iter().zip(records).zip(validated).zip(keys)
+        {
+            let expected = record.map(|record| {
+                assert_eq!(record.key(), key);
+                let witness = match validated {
+                    true => ClosureWitness::Recorded,
+                    false => ClosureWitness::Absent,
+                };
+                WitnessedClosureRecord::new(record, witness)
+            });
+            assert_eq!(found, expected, "{key}");
+        }
+    }
+    let witnesses = snapshot
+        .witnessed_object_batch(&mixed)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|found| found.map(|found| found.witness()))
+        .collect::<Vec<_>>();
+    use ClosureWitness::{Absent, Recorded};
+    assert_eq!(
+        witnesses,
+        [
+            Some(Recorded),
+            Some(Recorded),
+            Some(Absent),
+            None,
+            Some(Recorded),
+            Some(Absent),
+            Some(Recorded),
+            Some(Absent),
+            None,
+            Some(Recorded),
+        ]
+    );
+}

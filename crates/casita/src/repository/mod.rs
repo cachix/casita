@@ -25,7 +25,8 @@ use crate::format::{
     PayloadReader, VerificationContext, VerifiedObject,
 };
 use crate::metadata::{
-    CommitResult, MetadataError, MetadataMutation, MetadataSnapshot, MetadataStore, RootChange,
+    ClosureWitness, CommitResult, MetadataError, MetadataMutation, MetadataSnapshot, MetadataStore,
+    RootChange, WitnessedClosureRecord,
 };
 use crate::object::{ObjectKey, ObjectRecord, RootName};
 use crate::path::{PathComponent, SymlinkTarget};
@@ -335,6 +336,8 @@ where
 
 #[cfg(test)]
 mod closure_benchmarks;
+#[cfg(test)]
+mod closure_verification_tests;
 #[cfg(all(test, unix))]
 mod collection_benchmark;
 #[cfg(test)]

@@ -203,20 +203,25 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
             break;
         }
         let keys: Vec<_> = frontier.iter().map(|(_, key)| key.clone()).collect();
+        let found = resolve_frontier(snapshot, overlay, &keys, audit).await?;
         // An already-verified object stands in for everything beneath it, so
         // the walk neither reads it nor descends into it.
-        let mut settled = match audit {
-            ClosureAudit::Exhaustive => vec![false; keys.len()],
-            ClosureAudit::Incremental => snapshot.validated_closures(&keys).await?,
-        };
+        let mut settled: Vec<_> = found
+            .iter()
+            .map(|found| {
+                found
+                    .as_ref()
+                    .is_some_and(|found| found.witness().is_recorded())
+            })
+            .collect();
         if let Some(proven) = proven.as_deref() {
             for (settled, proven) in settled.iter_mut().zip(proven.contains_batch(&keys).await?) {
                 *settled |= proven;
             }
         }
-        let found = overlay_records(snapshot, overlay, &keys).await?;
 
-        for (((from, key), record), settled) in frontier.into_iter().zip(found).zip(settled) {
+        for (((from, key), found), settled) in frontier.into_iter().zip(found).zip(settled) {
+            let record = found.map(WitnessedClosureRecord::into_record);
             if !reachable.insert(key.clone()).await? {
                 continue;
             }
@@ -350,6 +355,43 @@ pub(super) async fn overlay_records(
         });
     }
     Ok(resolved)
+}
+
+/// Resolve the keys of one traversal frontier, answered in input order.
+///
+/// Staged records win over committed ones. An incremental walk reads each
+/// object's stored closure witness in the same lookup as its record, staged
+/// keys included, since an identical record may already be committed with a
+/// witness. An exhaustive audit never trusts a witness, so it reads records
+/// alone and every witness it reports is absent.
+async fn resolve_frontier(
+    snapshot: &dyn MetadataSnapshot,
+    overlay: &BTreeMap<ObjectKey, ObjectRecord>,
+    keys: &[ObjectKey],
+    audit: ClosureAudit,
+) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+    let unwitnessed = |record| WitnessedClosureRecord::new(record, ClosureWitness::Absent);
+    match audit {
+        ClosureAudit::Exhaustive => Ok(overlay_records(snapshot, overlay, keys)
+            .await?
+            .into_iter()
+            .map(|record| record.map(unwitnessed))
+            .collect()),
+        ClosureAudit::Incremental => {
+            let committed = snapshot.witnessed_object_batch(keys).await?;
+            Ok(keys
+                .iter()
+                .zip(committed)
+                .map(|(key, committed)| match overlay.get(key) {
+                    Some(staged) => Some(WitnessedClosureRecord::new(
+                        staged.clone(),
+                        committed.map_or(ClosureWitness::Absent, |committed| committed.witness()),
+                    )),
+                    None => committed,
+                })
+                .collect())
+        }
+    }
 }
 
 pub(super) struct RepositoryDirectLinkView<'a, PS> {

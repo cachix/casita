@@ -170,6 +170,12 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   shard body and that selected blocks match their declared key ranges.
   If cached bytes fail verification, s3wal evicts the damaged entry and
   retries once from storage.
+- Incremental closure checks read each object's record and stored closure
+  witness in one lookup. The experimental
+  `MetadataSnapshot::witnessed_object_batch` returns both as a
+  `WitnessedClosureRecord`. Its default combines `object_batch` and
+  `validated_closures`; the memory, SQLite and s3wal backends answer it
+  directly.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
