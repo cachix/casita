@@ -207,6 +207,8 @@ class NativeProbeTests(unittest.TestCase):
                 cases.update({f"witness_{count}_links_{links}": reads
                               for count, reads in ((511, 1), (512, 1), (513, 2))})
             metrics = {"traversal_validated": 1}
+            for case, gets in (("buffer_short", 2), ("buffer_exact", 1)):
+                metrics.update({case + "_nanos": 9, case + "_shard_reads": 2, case + "_shard_gets": gets})
             for case, reads in cases.items():
                 metrics.update({case + "_nanos": 9, case + "_shard_reads": reads, case + "_shard_gets": 0})
             for case, reads in cases.items():
@@ -214,7 +216,8 @@ class NativeProbeTests(unittest.TestCase):
                     with self.subTest(case=case, field=field), self.assertRaisesRegex(suite.common.BenchmarkError, case):
                         suite.validate_checkpoint_traversal(metrics | {case + field: value})
             complete = " ".join(f"{field} {value}" for field, value in metrics.items())
-            for missing in ("traversal_validated 1", "walk_513_links_64_nanos 9",
+            for missing in ("traversal_validated 1", "buffer_short_shard_gets 2", "buffer_exact_nanos 9",
+                            "walk_513_links_64_nanos 9",
                             "witness_511_links_1_nanos 9", "witness_512_links_64_shard_gets 0",
                             "witness_513_links_64_shard_reads 2", "retain_2047_shard_reads 2"):
                 binary = fake_probe(root, complete.replace(missing, ""))

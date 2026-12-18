@@ -36,6 +36,7 @@ class AllSuiteTests(unittest.TestCase):
         self.assertEqual(publication["checkpoint_corpora"], [512, 8080, 8081, 8192, 131072])
         self.assertEqual(publication["handles"], ["warm", "reopened"])
         traversal = entries["s3wal-checkpoint-traversal"]["boundaries"]
+        self.assertEqual(traversal["buffer_capacity_bytes_from_exact"], [-1, 0])
         self.assertEqual(traversal["walk_widths"], [511, 512, 513, 8192])
         self.assertEqual(traversal["retained_objects"], [1023, 1024, 1025, 2047, 2048, 2049])
 

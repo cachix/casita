@@ -202,6 +202,8 @@ in `s3wal-checkpoint-memory` use the same round trip.
 ## s3wal checkpoint traversal
 
 `benchmark run s3wal-checkpoint-traversal --output /tmp/s3wal-traversal.json`
+first reads the first and last records of one 8,192-record shard. A cache
+one byte short requires two GETs, while an exact fit requires one. It then
 walks a checkpointed graph of 511, 512, 513 or 8,192 parents sharing a leaf.
 A second 513-parent case shares 64 leaves. Each case checks the first parent
 of a missing leaf, adds that leaf to the overlay, then times a complete walk.

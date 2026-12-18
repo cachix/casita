@@ -254,7 +254,12 @@ async fn witness_checkpoint(shards: &ObjectShardStorage, links: u32) {
 async fn benchmark_checkpoint_traversal() {
     let storage: Arc<dyn object_store::ObjectStore> =
         Arc::new(object_store::memory::InMemory::new());
-    let shards = ObjectShardStorage::new(storage, "traversal".into(), DEFAULT_SHARD_CACHE_BYTES);
+    let shards = ObjectShardStorage::new(
+        storage.clone(),
+        "traversal".into(),
+        DEFAULT_SHARD_CACHE_BYTES,
+    );
+    checkpoint_buffer_reuse(storage, &shards).await;
     for width in [511, 512, 513, 8192] {
         walk_checkpoint(&shards, width, 1).await;
     }
@@ -265,6 +270,39 @@ async fn benchmark_checkpoint_traversal() {
     collect_checkpoint(&shards).await;
     crate::flush_repository_leases().await.unwrap();
     println!("traversal_validated 1");
+}
+
+async fn checkpoint_buffer_reuse(
+    storage: Arc<dyn object_store::ObjectStore>,
+    shards: &ObjectShardStorage,
+) {
+    let entries = (0..8192)
+        .map(|n| StoredObject::unvalidated(record(n)))
+        .collect::<Vec<_>>();
+    let shard = encode_object_shard(&entries).unwrap();
+    shards.put(&shard).await.unwrap();
+    let mut map = StateShardMap::default();
+    append_object_shard_reference(&mut map, shard.reference);
+    let size = shard.bytes.len();
+    for (case, capacity) in [("buffer_short", size - 1), ("buffer_exact", size)] {
+        let reader = ObjectShardStorage::new(storage.clone(), "traversal".into(), capacity);
+        let started = Instant::now();
+        for entry in [&entries[0], &entries[8191]] {
+            assert_eq!(
+                reader
+                    .lookup::<StoredObject>(&map, entry.record.key())
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(entry)
+            );
+        }
+        report_reads(&reader, case, started.elapsed().as_nanos());
+        assert_eq!(
+            reader.stats().get_requests,
+            if capacity == size { 1 } else { 2 }
+        );
+    }
 }
 
 async fn measure_checkpoint<T>(

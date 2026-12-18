@@ -160,6 +160,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   Sparse collection reads pages of up to 1,024 keys. Internal full-record
   lookups split each group at 16 MiB of distinct encoded shards, allowing
   a single larger shard to make progress.
+- s3wal reuses encoded shard buffers on writes and single-buffer reads.
+  It checks response lengths against checkpoint references and rejects
+  oversized chunks before appending them.
 - s3wal decodes only requested checkpoint records. Read-only closure witness
   queries read the validation bits directly. Recording or replaying a witness
   checks the selected record without allocating its links.

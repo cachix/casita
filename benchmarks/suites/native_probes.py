@@ -168,6 +168,8 @@ def validate_checkpoint_replay(metrics):
 def validate_checkpoint_traversal(metrics):
     if metrics.get("traversal_validated") != 1:
         raise common.BenchmarkError("incomplete s3wal traversal probe")
+    check_checkpoint_reads(metrics, "buffer_short", 2, 2)
+    check_checkpoint_reads(metrics, "buffer_exact", 2, 1)
     # A walk reads the root and then one shard per 512-key window.
     for width in (*S3WAL_CHECKPOINT_BATCHES, 8192):
         check_checkpoint_reads(metrics, f"walk_{width}_links_1", 1 + (width + 511) // 512, 0)

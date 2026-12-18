@@ -175,8 +175,46 @@ pub(super) struct MetadataDeletionPause {
 struct ShardCache {
     capacity: usize,
     bytes: usize,
-    values: BTreeMap<Digest, Arc<Vec<u8>>>,
+    values: BTreeMap<Digest, Arc<Bytes>>,
     recency: VecDeque<Digest>,
+}
+
+/// Retain a single response buffer directly. For streamed responses, check
+/// every chunk before appending so a bad body cannot grow past the shard size.
+async fn read_shard_body(
+    object: object_store::GetResult,
+    path: &str,
+    expected: u64,
+) -> Result<Bytes, MetadataError> {
+    let invalid = || {
+        MetadataError::Corruption(format!(
+            "invalid logical shard length at {path}, expected {expected} bytes"
+        ))
+    };
+    let backend = |error| MetadataError::Backend(format!("read logical shard {path}: {error}"));
+    if !(1..=MAX_OBJECT_SHARD_BYTES as u64).contains(&expected)
+        || object.meta.size != expected
+        || object.range != (0..expected)
+    {
+        return Err(invalid());
+    }
+    let object_store::GetResultPayload::Stream(chunks) = object.payload else {
+        // Local files support a single bounded range read.
+        return object.bytes().await.map_err(backend);
+    };
+    let mut remaining = expected;
+    let bounded = chunks.map(|chunk| {
+        let bytes = chunk.map_err(backend)?;
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(invalid)?;
+        Ok::<_, MetadataError>(bytes)
+    });
+    let bytes = object_store::collect_bytes(bounded, Some(expected)).await?;
+    if remaining != 0 {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 
 // Listed keys and pin resources already contain the literal repository
@@ -571,7 +609,7 @@ impl ObjectShardStorage {
             return Ok(None);
         };
         let bytes = self.get_root(reference).await?;
-        lookup_verified_root_shard(bytes.as_slice(), reference, name)
+        lookup_verified_root_shard(&bytes, reference, name)
             .map_err(|error| root_shard_corruption(reference, error))
     }
 
@@ -580,7 +618,7 @@ impl ObjectShardStorage {
         reference: &RootShardRef,
     ) -> Result<Vec<RootRecord>, MetadataError> {
         let bytes = self.get_root(reference).await?;
-        decode_verified_root_shard(bytes.as_slice(), reference)
+        decode_verified_root_shard(&bytes, reference)
             .map_err(|error| root_shard_corruption(reference, error))
     }
 
@@ -592,7 +630,7 @@ impl ObjectShardStorage {
         self.cache
             .lock()
             .unwrap()
-            .insert(shard.reference.digest, Arc::new(bytes.clone()));
+            .insert(shard.reference.digest, Arc::new(bytes.clone().into()));
         EncodedObjectShard {
             reference: shard.reference.clone(),
             bytes: bytes.into(),
@@ -614,7 +652,7 @@ impl ObjectShardStorage {
         self.cache
             .lock()
             .unwrap()
-            .insert(reference.digest, Arc::new(bytes));
+            .insert(reference.digest, Arc::new(bytes.into()));
     }
 
     pub(super) async fn put(&self, shard: &EncodedObjectShard) -> Result<(), MetadataError> {
@@ -634,7 +672,7 @@ impl ObjectShardStorage {
                 self.cache
                     .lock()
                     .map_err(|_| MetadataError::Poisoned)?
-                    .insert(shard.reference.digest, Arc::new(shard.bytes.to_vec()));
+                    .insert(shard.reference.digest, Arc::new(shard.bytes.clone()));
                 Ok(())
             }
             Err(error) => Err(MetadataError::Backend(format!(
@@ -660,7 +698,7 @@ impl ObjectShardStorage {
                 self.cache
                     .lock()
                     .map_err(|_| MetadataError::Poisoned)?
-                    .insert(shard.reference.digest, Arc::new(shard.bytes.to_vec()));
+                    .insert(shard.reference.digest, Arc::new(shard.bytes.clone()));
                 Ok(())
             }
             Err(error) => Err(MetadataError::Backend(format!(
@@ -669,13 +707,18 @@ impl ObjectShardStorage {
         }
     }
 
-    async fn shard_bytes(&self, path: &str) -> object_store::Result<Arc<Vec<u8>>> {
-        let object = self.storage.get(&Path::parse(path)?).await?;
-        Ok(Arc::new(object.bytes().await?.to_vec()))
+    async fn shard_bytes(&self, path: &str, expected: u64) -> Result<Arc<Bytes>, MetadataError> {
+        let backend = |error| MetadataError::Backend(format!("read logical shard {path}: {error}"));
+        let object = self
+            .storage
+            .get(&shard_location(path)?)
+            .await
+            .map_err(backend)?;
+        read_shard_body(object, path, expected).await.map(Arc::new)
     }
 
     /// The cached copy of the shard, if any, without counting a hit.
-    fn cached(&self, reference: &ObjectShardRef) -> Result<Option<Arc<Vec<u8>>>, MetadataError> {
+    fn cached(&self, reference: &ObjectShardRef) -> Result<Option<Arc<Bytes>>, MetadataError> {
         Ok(self
             .cache
             .lock()
@@ -690,9 +733,7 @@ impl ObjectShardStorage {
     ) -> Result<VerifiedObjectShard, MetadataError> {
         let path = self.path(reference.digest);
         self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-        let bytes = self.shard_bytes(&path).await.map_err(|error| {
-            MetadataError::Backend(format!("read logical object shard {path}: {error}"))
-        })?;
+        let bytes = self.shard_bytes(&path, reference.encoded_bytes).await?;
         self.metrics
             .get_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -705,7 +746,7 @@ impl ObjectShardStorage {
         Ok(shard)
     }
 
-    async fn get_root(&self, reference: &RootShardRef) -> Result<Arc<Vec<u8>>, MetadataError> {
+    async fn get_root(&self, reference: &RootShardRef) -> Result<Arc<Bytes>, MetadataError> {
         if let Some(bytes) = self
             .cache
             .lock()
@@ -717,13 +758,11 @@ impl ObjectShardStorage {
         }
         let path = self.root_path(reference.digest);
         self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-        let bytes = self.shard_bytes(&path).await.map_err(|error| {
-            MetadataError::Backend(format!("read logical root shard {path}: {error}"))
-        })?;
+        let bytes = self.shard_bytes(&path, reference.encoded_bytes).await?;
         self.metrics
             .get_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        verify_root_shard(bytes.as_slice(), reference)
+        verify_root_shard(&bytes, reference)
             .map_err(|error| root_shard_corruption(reference, error))?;
         self.cache
             .lock()
@@ -956,13 +995,13 @@ impl ShardCache {
         }
     }
 
-    fn get(&mut self, digest: Digest) -> Option<Arc<Vec<u8>>> {
+    fn get(&mut self, digest: Digest) -> Option<Arc<Bytes>> {
         let value = self.values.get(&digest)?.clone();
         self.touch(digest);
         Some(value)
     }
 
-    fn insert(&mut self, digest: Digest, bytes: Arc<Vec<u8>>) {
+    fn insert(&mut self, digest: Digest, bytes: Arc<Bytes>) {
         if bytes.len() > self.capacity {
             return;
         }
@@ -982,7 +1021,7 @@ impl ShardCache {
     }
 
     /// Drop `digest` if it still maps to `bytes`, which failed verification.
-    fn evict(&mut self, digest: Digest, bytes: &Arc<Vec<u8>>) {
+    fn evict(&mut self, digest: Digest, bytes: &Arc<Bytes>) {
         if self
             .values
             .get(&digest)
@@ -1102,7 +1141,7 @@ impl StateShardMap {
             if shard.first > shard.last
                 || shard.entries == 0
                 || shard.validated > shard.entries
-                || shard.encoded_bytes == 0
+                || !(1..=MAX_OBJECT_SHARD_BYTES as u64).contains(&shard.encoded_bytes)
                 || previous.as_ref().is_some_and(|last| last >= &shard.first)
             {
                 return Err(io::Error::other("invalid logical object shard reference"));
@@ -1125,7 +1164,7 @@ impl StateShardMap {
         for shard in &self.roots {
             if shard.first > shard.last
                 || shard.entries == 0
-                || shard.encoded_bytes == 0
+                || !(1..=MAX_OBJECT_SHARD_BYTES as u64).contains(&shard.encoded_bytes)
                 || previous.as_ref().is_some_and(|last| last >= &shard.first)
             {
                 return Err(io::Error::other("invalid logical root shard reference"));
@@ -1548,7 +1587,7 @@ pub(super) fn lookup_object_shard(
     reference: &ObjectShardRef,
     key: &ObjectKey,
 ) -> io::Result<Option<StoredObject>> {
-    let shard = VerifiedObjectShard::verify(Arc::new(bytes.to_vec()), reference)?;
+    let shard = VerifiedObjectShard::verify(Arc::new(Bytes::copy_from_slice(bytes)), reference)?;
     lookup_verified_object_shard(&shard, reference, key)
 }
 
@@ -1704,7 +1743,7 @@ pub(super) fn decode_object_shard(
     bytes: &[u8],
     reference: &ObjectShardRef,
 ) -> io::Result<Vec<StoredObject>> {
-    let shard = VerifiedObjectShard::verify(Arc::new(bytes.to_vec()), reference)?;
+    let shard = VerifiedObjectShard::verify(Arc::new(Bytes::copy_from_slice(bytes)), reference)?;
     decode_verified_object_shard(&shard, reference)
 }
 
@@ -1737,10 +1776,10 @@ fn decode_verified_object_shard(
 /// Object-shard bytes verified against their content address on fetch or
 /// encoded by this process. Every read separately checks the parts it uses.
 #[derive(Clone)]
-struct VerifiedObjectShard(Arc<Vec<u8>>);
+struct VerifiedObjectShard(Arc<Bytes>);
 
 impl VerifiedObjectShard {
-    fn verify(bytes: Arc<Vec<u8>>, reference: &ObjectShardRef) -> io::Result<Self> {
+    fn verify(bytes: Arc<Bytes>, reference: &ObjectShardRef) -> io::Result<Self> {
         verify_object_shard(&bytes, reference)?;
         Ok(Self(bytes))
     }
@@ -1748,7 +1787,7 @@ impl VerifiedObjectShard {
     /// The cache holds only bytes verified, or encoded, under the BLAKE3
     /// digest they are keyed by, but holds root shards too. Recheck what
     /// distinguishes an object shard of this reference.
-    fn cached(bytes: Arc<Vec<u8>>, reference: &ObjectShardRef) -> io::Result<Self> {
+    fn cached(bytes: Arc<Bytes>, reference: &ObjectShardRef) -> io::Result<Self> {
         if !bytes.starts_with(SHARD_MAGIC_V1) || bytes.len() as u64 != reference.encoded_bytes {
             return Err(io::Error::other(
                 "cached logical object shard does not match its reference",
@@ -2158,6 +2197,58 @@ mod tests {
     use super::*;
     use crate::BlobId;
     use crate::object::{LogicalEncodingError, MAX_NATIVE_ID_LEN, NamespaceId, NamespaceIdError};
+
+    #[tokio::test]
+    async fn shard_body_preserves_single_buffers_and_bounds_streams() {
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("body");
+        store
+            .put(&path, Bytes::from_static(b"abcd").into())
+            .await
+            .unwrap();
+        let response = |chunks: Vec<Bytes>| async {
+            let mut object = store.get(&path).await.unwrap();
+            object.payload = object_store::GetResultPayload::Stream(
+                stream::iter(chunks.into_iter().map(Ok)).boxed(),
+            );
+            object
+        };
+        let bytes = Bytes::from(vec![1, 2, 3, 4]);
+        let body = read_shard_body(response(vec![bytes.clone()]).await, "body", 4)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ptr(), bytes.as_ptr());
+        let halves = vec![bytes.slice(..2), bytes.slice(2..)];
+        assert_eq!(
+            read_shard_body(response(halves).await, "body", 4)
+                .await
+                .unwrap(),
+            bytes
+        );
+        for chunks in [
+            vec![],
+            vec![bytes.slice(..3)],
+            vec![bytes.clone(), bytes.clone()],
+            vec![bytes.slice(..2), bytes.clone()],
+            vec![Bytes::from_static(b"abcde")],
+        ] {
+            assert!(matches!(
+                read_shard_body(response(chunks).await, "body", 4).await,
+                Err(MetadataError::Corruption(_))
+            ));
+        }
+        let mut partial = store.get(&path).await.unwrap();
+        partial.range = 1..4;
+        assert!(matches!(
+            read_shard_body(partial, "body", 4).await,
+            Err(MetadataError::Corruption(_))
+        ));
+        let wrong_size = store.get(&path).await.unwrap();
+        assert!(matches!(
+            read_shard_body(wrong_size, "body", 5).await,
+            Err(MetadataError::Corruption(_))
+        ));
+    }
 
     fn record(index: u32) -> ObjectRecord {
         let key = ObjectKey::new(
@@ -2614,7 +2705,7 @@ mod tests {
     }
 
     fn verified(encoded: &EncodedObjectShard) -> VerifiedObjectShard {
-        VerifiedObjectShard::verify(Arc::new(encoded.bytes.to_vec()), &encoded.reference).unwrap()
+        VerifiedObjectShard::verify(Arc::new(encoded.bytes.clone()), &encoded.reference).unwrap()
     }
 
     #[test]
@@ -2641,7 +2732,7 @@ mod tests {
         let mut corrupt = encoded.bytes.to_vec();
         corrupt[(blocks[0].offset + blocks[0].encoded_bytes - 1) as usize] ^= 1;
         let verify = |bytes: &[u8], reference: &ObjectShardRef| {
-            VerifiedObjectShard::verify(Arc::new(bytes.to_vec()), reference).is_err()
+            VerifiedObjectShard::verify(Arc::new(Bytes::copy_from_slice(bytes)), reference).is_err()
         };
         assert!(verify(&corrupt, &encoded.reference));
         for end in [0, 8, encoded.bytes.len() - 1] {
@@ -2650,7 +2741,7 @@ mod tests {
 
         // A cache hit is keyed by content digest but shared with root shards.
         let cached = |bytes: &[u8], reference: &ObjectShardRef| {
-            VerifiedObjectShard::cached(Arc::new(bytes.to_vec()), reference).is_ok()
+            VerifiedObjectShard::cached(Arc::new(Bytes::copy_from_slice(bytes)), reference).is_ok()
         };
         assert!(cached(&encoded.bytes, &encoded.reference));
         let root = encode_root_shard(&[RootRecord::new(
@@ -2675,7 +2766,7 @@ mod tests {
 
     #[track_caller]
     fn assert_directory_rejected(bytes: Vec<u8>, reference: &ObjectShardRef, key: &ObjectKey) {
-        let shard = VerifiedObjectShard::verify(Arc::new(bytes), reference).unwrap();
+        let shard = VerifiedObjectShard::verify(Arc::new(bytes.into()), reference).unwrap();
         assert!(lookup_verified_object_shard::<ObjectRecord>(&shard, reference, key).is_err());
         assert!(
             lookup_verified_object_shard_batch::<ClosureWitness>(
@@ -2760,7 +2851,7 @@ mod tests {
                 "logical object block does not match its directory range",
             ),
         ] {
-            let shard = VerifiedObjectShard::verify(Arc::new(bytes), &reference).unwrap();
+            let shard = VerifiedObjectShard::verify(Arc::new(bytes.into()), &reference).unwrap();
             let keys = [entries[0].record.key(), entries[599].record.key()];
             assert_eq!(
                 lookup_verified_object_shard_batch::<ClosureWitness>(&shard, &reference, &keys)
@@ -2813,7 +2904,7 @@ mod tests {
             (narrow_right, entries[512].record.key()),
         ] {
             let (bytes, reference) = resealed(&encoded, &blocks, DirectoryDigest::Correct);
-            let shard = VerifiedObjectShard::verify(Arc::new(bytes), &reference).unwrap();
+            let shard = VerifiedObjectShard::verify(Arc::new(bytes.into()), &reference).unwrap();
             let message = "logical object block does not match its directory range";
             assert_eq!(
                 lookup_verified_object_shard::<ObjectRecord>(&shard, &reference, key)
@@ -3114,12 +3205,32 @@ mod tests {
         assert_eq!(reader.stats().get_bytes, encoded.bytes.len() as u64);
     }
 
+    #[tokio::test]
+    async fn shard_writes_cache_the_original_encoded_buffers() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let object = encode_object_shard(&[StoredObject::unvalidated(record(1))]).unwrap();
+        let roots = encode_root_shard(&[root(1)]).unwrap();
+        let capacity = object.bytes.len() + roots.bytes.len();
+        let shards = ObjectShardStorage::new(storage, "writes".into(), capacity);
+
+        shards.put(&object).await.unwrap();
+        shards.put_root(&roots).await.unwrap();
+
+        let mut cache = shards.cache.lock().unwrap();
+        let cached = cache.get(object.reference.digest).unwrap();
+        assert_eq!(cached.as_ptr(), object.bytes.as_ptr());
+        assert_eq!(cached.len(), object.bytes.len());
+        let cached = cache.get(roots.reference.digest).unwrap();
+        assert_eq!(cached.as_ptr(), roots.bytes.as_ptr());
+        assert_eq!(cached.len(), roots.bytes.len());
+    }
+
     #[test]
     fn stale_eviction_preserves_replacement_bytes() {
         let mut cache = ShardCache::new(100);
         let digest = Digest::from([1; 32]);
-        let original = Arc::new(vec![1]);
-        let replacement = Arc::new(vec![1]);
+        let original = Arc::new(Bytes::from_static(&[1]));
+        let replacement = Arc::new(Bytes::from_static(&[1]));
         cache.insert(digest, original.clone());
         cache.insert(digest, replacement.clone());
         cache.evict(digest, &original);
@@ -3166,7 +3277,7 @@ mod tests {
             shards.put(&encoded).await.unwrap();
             let mut damaged = encoded.bytes.to_vec();
             damaged[at] ^= 1;
-            let damaged = Arc::new(damaged);
+            let damaged = Arc::new(Bytes::from(damaged));
             shards
                 .cache
                 .lock()
