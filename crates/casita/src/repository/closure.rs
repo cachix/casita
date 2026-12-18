@@ -4,6 +4,7 @@ mod targets;
 
 use super::*;
 use crate::metadata::check_batch_length;
+use crate::spill::MembershipCheck;
 use targets::TargetGroup;
 
 /// Semantic result of checking one object's complete forward graph.
@@ -349,11 +350,36 @@ async fn walk_closures<PS: BlobStore>(
             break;
         }
         let keys: Vec<_> = frontier.iter().map(|(_, key)| key.clone()).collect();
-        let unread = &keys;
+        // Mark the frontier together when all its keys fit. A later
+        // sibling's flush could otherwise spend the queue's spill budget
+        // before an earlier sibling gets to enqueue its children.
+        let mut reached = reachable.len();
+        let mut pending = None;
+        let fresh = if reachable.can_buffer(keys.len()) {
+            reachable.insert_batch(&keys).await?
+        } else {
+            let insertions = reachable
+                .pending_insertions(keys.clone(), MembershipCheck::BeforeLookup)
+                .await?;
+            // The pending keys form an ordered subsequence. Match each
+            // to its first parent, preserving input order.
+            let mut next = insertions.keys().iter().peekable();
+            let fresh = keys
+                .iter()
+                .map(|key| next.next_if_eq(&key).is_some())
+                .collect();
+            pending = Some(insertions);
+            fresh
+        };
+        let unread = keys
+            .iter()
+            .zip(&fresh)
+            .filter_map(|(key, fresh)| fresh.then_some(key.clone()))
+            .collect::<Vec<_>>();
         // A failed read may belong to a later sibling. Keep the successful
         // batch path intact and isolate the failing slot only on error.
         let mut resolution = Ok(());
-        let mut read = match resolve_frontier(snapshot, overlay, unread, audit).await {
+        let mut read = match resolve_frontier(snapshot, overlay, &unread, audit).await {
             Ok(records) => records,
             Err(error) if unread.len() == 1 => {
                 resolution = Err(RepositoryError::from(error));
@@ -361,7 +387,7 @@ async fn walk_closures<PS: BlobStore>(
             }
             Err(_) => {
                 let mut prefix = Vec::new();
-                for key in unread {
+                for key in &unread {
                     match resolve_frontier(snapshot, overlay, std::slice::from_ref(key), audit)
                         .await
                     {
@@ -379,13 +405,27 @@ async fn walk_closures<PS: BlobStore>(
         // Failed proof reads are retried in frontier order. Even a local
         // spill error may belong to a later sibling.
         let mut proofs = if let Some(proven) = proven.as_deref() {
-            proven.contains_batch(&keys).await.ok().map(Vec::into_iter)
+            let unreached = keys
+                .iter()
+                .zip(&fresh)
+                .filter_map(|(key, fresh)| fresh.then_some(key))
+                .collect::<Vec<_>>();
+            proven
+                .contains_batch(&unreached)
+                .await
+                .ok()
+                .map(Vec::into_iter)
         } else {
             None
         };
         let mut records = Vec::with_capacity(keys.len());
         let mut settled = Vec::with_capacity(keys.len());
-        for key in &keys {
+        for (fresh, key) in fresh.iter().zip(&keys) {
+            if !fresh {
+                records.push(None);
+                settled.push(false);
+                continue;
+            }
             let Some(found) = read.next() else {
                 debug_assert!(resolution.is_err());
                 break;
@@ -425,10 +465,16 @@ async fn walk_closures<PS: BlobStore>(
         let mut targets = TargetGroup::default();
 
         for (position, (from, key)) in frontier.into_iter().enumerate() {
-            if !reachable.insert(key.clone()).await? {
+            if !fresh[position] {
                 continue;
             }
-            if reachable.len() > limits.max_traversal_objects {
+            if let Some(pending) = &mut pending
+                && pending.insert_next(Some(())).await?.is_none()
+            {
+                continue;
+            }
+            reached += 1;
+            if reached > limits.max_traversal_objects {
                 return Err(RepositoryError::LimitExceeded(format!(
                     "closure traversal exceeded {} objects",
                     limits.max_traversal_objects
@@ -627,5 +673,64 @@ where
 
     async fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         tokio::io::AsyncReadExt::read(&mut self.inner, buffer).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BlobId, Digest, MemoryBlobStore, MemoryMetadataStore};
+
+    #[tokio::test]
+    async fn missing_root_and_failed_proof_read_follow_input_order() {
+        let repository =
+            Repository::new(MemoryBlobStore::new(), MemoryMetadataStore::new().unwrap());
+        let mutation = repository.mutation_session().await.unwrap();
+        let present = mutation.stage_blob(b"present").await.unwrap();
+        let key = present.record().key().clone();
+        let missing = ObjectKey::blob(BlobId::new(Digest::hash(b"absent")));
+        let snapshot = repository.metadata().snapshot().await.unwrap();
+        let overlay = BTreeMap::from([(key.clone(), present.record().clone())]);
+        let mut proofs = SpillSet::new(
+            SpillArea::new(
+                None,
+                SpillLimits {
+                    max_memory_objects: 1,
+                    ..SpillLimits::default()
+                },
+            ),
+            "proofs",
+        );
+        proofs.insert(key.clone()).await.unwrap();
+        proofs.damage_storage().await;
+        for roots in [
+            [missing.clone(), key.clone()],
+            [key.clone(), missing.clone()],
+        ] {
+            let result = walk_closures(
+                repository.closure_verifier().with_proofs(&mut proofs),
+                snapshot.as_ref(),
+                &overlay,
+                &roots,
+                None,
+                ClosureAudit::Incremental,
+                None,
+            )
+            .await;
+            if roots[0] == missing {
+                assert_eq!(
+                    result.unwrap(),
+                    ClosureStatus::Missing {
+                        from: None,
+                        missing: missing.clone()
+                    }
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(RepositoryError::Payload(_))),
+                    "{result:?}"
+                );
+            }
+        }
     }
 }

@@ -157,7 +157,11 @@ async fn assert_grouped_target_reads(children: Children) {
         lookups,
         Lookups {
             records: 3,
-            witnessed: 4,
+            witnessed: if matches!(children, Children::Shared) {
+                3
+            } else {
+                4
+            },
             ..Lookups::default()
         }
     );
@@ -168,7 +172,11 @@ async fn assert_grouped_target_reads(children: Children) {
     assert_eq!(
         lookups,
         Lookups {
-            records: 4 + 3,
+            records: if matches!(children, Children::Shared) {
+                6
+            } else {
+                7
+            },
             ..Lookups::default()
         }
     );

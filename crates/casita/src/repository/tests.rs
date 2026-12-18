@@ -2976,6 +2976,69 @@ async fn later_leaf_completes_graph_without_rewriting_parent() {
 }
 
 #[tokio::test]
+async fn later_reached_set_spill_cannot_take_the_first_parents_queue_budget() {
+    let repository = graph_repository();
+    let mutation = repository.mutation_session().await.unwrap();
+    let root = stage_graph(&mutation, 0, &[1, 2, 3]).await;
+    let first = stage_graph(&mutation, 1, &[4, 5, 6, 7]).await;
+    let second = stage_graph(&mutation, 2, &[8]).await;
+    let key = root.record().key().clone();
+    let expected = ClosureStatus::Missing {
+        from: Some(second.record().key().clone()),
+        missing: second.record().links()[0].clone(),
+    };
+
+    // Measure both flushes so the boundary follows the storage engine's page size.
+    let limits = SpillLimits {
+        max_memory_objects: 4,
+        ..SpillLimits::default()
+    };
+    let area = SpillArea::new(None, limits);
+    let mut queue = TraversalQueue::new(area.clone());
+    for target in first.record().links() {
+        queue
+            .push((Some(first.record().key().clone()), target.clone()))
+            .await
+            .unwrap();
+    }
+    let queue_bytes = area.metrics().peak_bytes;
+    let mut reached = SpillSet::new(area.clone(), "closure");
+    reached.insert(key.clone()).await.unwrap();
+    reached.insert_batch(root.record().links()).await.unwrap();
+    let combined = area.metrics().peak_bytes;
+    assert!(combined > queue_bytes);
+
+    let mut staged = vec![root, first, second];
+    for child in 3..=7 {
+        staged.push(stage_graph(&mutation, child, &[]).await);
+    }
+    mutation.publish_unrooted(staged).await.unwrap();
+    for max_spill_bytes in [
+        queue_bytes - 1,
+        queue_bytes,
+        combined - 1,
+        combined,
+        combined + 1,
+    ] {
+        let limited = repository.clone().with_spill_limits(SpillLimits {
+            max_spill_bytes,
+            ..limits
+        });
+        let result = limited.verify_closure_incremental(&key).await;
+        if max_spill_bytes < queue_bytes {
+            assert!(matches!(
+                result,
+                Err(RepositoryError::Payload(
+                    crate::error::Error::LimitExceeded(_)
+                ))
+            ));
+        } else {
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
+}
+
+#[tokio::test]
 async fn generic_closure_handles_cycles_and_high_fanout() {
     let repository = graph_repository();
     let mutation = repository.mutation_session().await.unwrap();
