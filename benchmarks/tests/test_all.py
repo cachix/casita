@@ -52,6 +52,7 @@ class AllSuiteTests(unittest.TestCase):
         entries = {entry["id"]: entry for entry in cli.entrypoints()}
         s3 = entries["s3wal-checkpoint-s3"]["boundaries"]
         self.assertEqual(s3["cold_widths"], [1, 2, 3, 4, 5, 8])
+        self.assertEqual(s3["shared_callers"], [1, 2, 4, 5])
         self.assertEqual(s3["uneven_rows_per_shard"], [512, 64, 256, 128, 32, 384, 192, 96])
         self.assertEqual(s3["delayed_shard"], ["none", "first", "last"])
         self.assertEqual(s3["fetch_delay_ms"], [0, 12])

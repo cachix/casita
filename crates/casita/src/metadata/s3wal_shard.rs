@@ -18,6 +18,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use object_store::{
     Error as StorageError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path,
 };
+use tokio::sync::broadcast;
 
 use super::closure::{ClosureWitness, WitnessedClosureRecord};
 use crate::Digest;
@@ -130,6 +131,7 @@ pub(super) struct ObjectShardStats {
     pub(super) get_bytes: u64,
     pub(super) put_requests: u64,
     pub(super) cache_hits: u64,
+    pub(super) coalesced_reads: u64,
     pub(super) barrier_get_requests: u64,
     pub(super) barrier_put_requests: u64,
     pub(super) inventory_list_requests: u64,
@@ -142,6 +144,7 @@ struct ObjectShardMetrics {
     get_bytes: AtomicU64,
     put_requests: AtomicU64,
     cache_hits: AtomicU64,
+    coalesced_reads: AtomicU64,
     barrier_get_requests: AtomicU64,
     barrier_put_requests: AtomicU64,
     inventory_list_requests: AtomicU64,
@@ -160,6 +163,7 @@ pub(super) struct ObjectShardStorage {
     pub(super) pins: Arc<dyn super::PinStore>,
     cache: Arc<Mutex<ShardCache>>,
     metrics: Arc<ObjectShardMetrics>,
+    pending: Arc<PendingFetches>,
     // Only operation-scoped clones carry this cell. Cached metadata views and
     // the long-lived store never keep abandoned write candidates pinned.
     write_pin: Option<Arc<tokio::sync::OnceCell<super::DataPinLease>>>,
@@ -183,6 +187,37 @@ pub(super) struct MetadataDeletionPause {
 struct FetchDelay {
     digest: Digest,
     delay: std::time::Duration,
+}
+
+// A verified fetch depends on the digest and declared size. Each caller
+// still checks the directory and selected blocks against its own reference.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+struct FetchKey {
+    digest: Digest,
+    encoded_bytes: u64,
+}
+
+type FetchResult = Result<VerifiedObjectShard, MetadataError>;
+// A lone reader needs only the map entry. Allocate a channel when a
+// second reader actually needs to wait for the transfer.
+type PendingFetches = Mutex<BTreeMap<FetchKey, Option<broadcast::Sender<FetchResult>>>>;
+
+struct PendingFetch<'a> {
+    pending: &'a PendingFetches,
+    key: Option<FetchKey>,
+}
+
+impl PendingFetch<'_> {
+    fn unregister(&mut self) -> Option<broadcast::Sender<FetchResult>> {
+        let key = self.key.take()?;
+        self.pending.lock().ok()?.remove(&key)?
+    }
+}
+
+impl Drop for PendingFetch<'_> {
+    fn drop(&mut self) {
+        self.unregister();
+    }
 }
 
 struct ShardCache {
@@ -248,6 +283,7 @@ impl ObjectShardStorage {
             prefix: Arc::new(prefix),
             cache: Arc::new(Mutex::new(ShardCache::new(cache_bytes))),
             metrics: Arc::new(ObjectShardMetrics::default()),
+            pending: Arc::default(),
             write_pin: None,
             #[cfg(test)]
             deletion_pause: Arc::default(),
@@ -310,6 +346,7 @@ impl ObjectShardStorage {
             get_bytes: self.metrics.get_bytes.load(Ordering::Relaxed),
             put_requests: self.metrics.put_requests.load(Ordering::Relaxed),
             cache_hits: self.metrics.cache_hits.load(Ordering::Relaxed),
+            coalesced_reads: self.metrics.coalesced_reads.load(Ordering::Relaxed),
             barrier_get_requests: self.metrics.barrier_get_requests.load(Ordering::Relaxed),
             barrier_put_requests: self.metrics.barrier_put_requests.load(Ordering::Relaxed),
             inventory_list_requests: self.metrics.inventory_list_requests.load(Ordering::Relaxed),
@@ -322,6 +359,7 @@ impl ObjectShardStorage {
         self.metrics.get_bytes.store(0, Ordering::Relaxed);
         self.metrics.put_requests.store(0, Ordering::Relaxed);
         self.metrics.cache_hits.store(0, Ordering::Relaxed);
+        self.metrics.coalesced_reads.store(0, Ordering::Relaxed);
         self.metrics
             .barrier_get_requests
             .store(0, Ordering::Relaxed);
@@ -511,6 +549,37 @@ impl ObjectShardStorage {
                 "write logical shard barrier {path}: {error}"
             ))),
         }
+    }
+
+    /// Fetch the shard from storage, verify it as a whole and cache it.
+    async fn download(
+        &self,
+        reference: &ObjectShardRef,
+    ) -> Result<VerifiedObjectShard, MetadataError> {
+        let path = self.path(reference.digest);
+        self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        let _transfer = match &self.fetch_control {
+            Some(control) => Some(control.begin(self, reference).await),
+            None => None,
+        };
+        #[cfg(test)]
+        if let Some(FetchDelay { digest, delay }) = self.fetch_delay
+            && digest == reference.digest
+        {
+            tokio::time::sleep(delay).await;
+        }
+        let bytes = self.shard_bytes(&path, reference.encoded_bytes).await?;
+        self.metrics
+            .get_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let shard = VerifiedObjectShard::verify(bytes, reference)
+            .map_err(|error| shard_corruption(reference, error))?;
+        self.cache
+            .lock()
+            .map_err(|_| MetadataError::Poisoned)?
+            .insert(reference.digest, shard.0.clone());
+        Ok(shard)
     }
 
     /// A failed refresh preserves the cached prefix. Once fresh bytes
@@ -839,35 +908,46 @@ impl ObjectShardStorage {
             .get(reference.digest))
     }
 
-    /// Fetch the shard from storage, verify it as a whole and cache it.
-    async fn fetch(
-        &self,
-        reference: &ObjectShardRef,
-    ) -> Result<VerifiedObjectShard, MetadataError> {
-        let path = self.path(reference.digest);
-        self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
-        let _transfer = match &self.fetch_control {
-            Some(control) => Some(control.begin(self, reference).await),
-            None => None,
+    /// Share one physical transfer among overlapping readers of this store.
+    /// Only active transfers occupy the registry. Cancellation closes the
+    /// channel without a result so another reader can take over.
+    async fn fetch(&self, reference: &ObjectShardRef) -> FetchResult {
+        use std::collections::btree_map::Entry;
+
+        let key = FetchKey {
+            digest: reference.digest,
+            encoded_bytes: reference.encoded_bytes,
         };
-        #[cfg(test)]
-        if let Some(FetchDelay { digest, delay }) = self.fetch_delay
-            && digest == reference.digest
-        {
-            tokio::time::sleep(delay).await;
+        loop {
+            let mut waiter = {
+                let mut pending = self.pending.lock().map_err(|_| MetadataError::Poisoned)?;
+                match pending.entry(key) {
+                    Entry::Occupied(entry) => entry
+                        .into_mut()
+                        .get_or_insert_with(|| broadcast::Sender::new(1))
+                        .subscribe(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(None);
+                        break;
+                    }
+                }
+            };
+            if let Ok(result) = waiter.recv().await {
+                self.metrics.coalesced_reads.fetch_add(1, Ordering::Relaxed);
+                return result;
+            }
         }
-        let bytes = self.shard_bytes(&path, reference.encoded_bytes).await?;
-        self.metrics
-            .get_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        let shard = VerifiedObjectShard::verify(bytes, reference)
-            .map_err(|error| shard_corruption(reference, error))?;
-        self.cache
-            .lock()
-            .map_err(|_| MetadataError::Poisoned)?
-            .insert(reference.digest, shard.0.clone());
-        Ok(shard)
+        let mut registration = PendingFetch {
+            pending: &self.pending,
+            key: Some(key),
+        };
+        let result = self.download(reference).await;
+        // Unregister before sending so late subscribers can never miss
+        // the only notification. Failed transfers are never cached.
+        if let Some(sender) = registration.unregister() {
+            let _ = sender.send(result.clone());
+        }
+        result
     }
 
     async fn get_root(&self, reference: &RootShardRef) -> Result<Arc<Bytes>, MetadataError> {

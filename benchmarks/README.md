@@ -291,6 +291,10 @@ the same request with no cache, half capacity, one byte below the working
 set and exact capacity. Each shard is fetched once on a cold pass. A repeat
 must issue eight, four, one or zero GETs respectively.
 
+With caching disabled, `s3_shared_{callers}` starts 1, 2, 4 or 5 lookups
+for the same shard. A 12 ms delay before the GET ensures overlap. Each
+pass must issue one GET and return the same record to every caller.
+
 The uniform shards hold 512 records each. Three additional passes disable
 the cache and fetch eight shards holding 512, 64, 256, 128, 32, 384, 192
 and 96 records in that order. Compare `s3_uneven` with `s3_slow_first` and

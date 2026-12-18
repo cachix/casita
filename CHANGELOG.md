@@ -174,7 +174,8 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   512 keys per batch and returns results and errors in request order.
   It checks cached shards before fetching missing ones. Each lookup can
   overlap up to four object store reads within 16 MiB of declared shard
-  sizes. Larger shards are read alone.
+  sizes. Larger shards are read alone. Overlapping lookups on the same
+  store handle share in-flight reads of the same object shard.
 - When every named root carries a new closure proof, s3wal checks the
   records once in root order while recording witnesses. Replay reuses
   the presence checks made while restoring those witnesses.
