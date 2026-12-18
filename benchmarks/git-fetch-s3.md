@@ -1,6 +1,6 @@
 # S3-backed Git HTTP fetch
 
-This permanent suite exercises the production S3/wal3 repository, Git pack
+This permanent suite exercises the production S3/s3wal repository, Git pack
 generation, HTTP server, and a real Git client. It starts a private RustFS
 instance on loopback and deletes only its own temporary storage on completion.
 An explicit `--fixture-dir` retains its private storage for reuse instead.

@@ -15,8 +15,6 @@ use crate::{BlobId, ChunkId, ObjectKey};
 
 mod codec;
 mod persistent;
-#[cfg(feature = "s3")]
-pub(crate) use persistent::chroma_pin_store;
 pub use persistent::{FilePinStore, ObjectPinStore};
 mod runtime;
 pub(crate) use runtime::PruningPinStore;

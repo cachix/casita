@@ -130,6 +130,9 @@ class S3PackGcTests(unittest.TestCase):
             "gc_logical_shard_inventory_list_requests": 0,
             "max_gc_logical_shard_put_requests": 2,
         }
+        ledger = s3_pack_gc.request_ledger(sample["metrics"])
+        self.assertEqual(ledger["wal_head"], 1)
+        self.assertEqual(ledger["wal_get"], 4)
         sample["budget_checks"] = s3_pack_gc.request_budget_checks(sample["metrics"], budgets)
         samples = [sample, sample]
         report = s3_pack_gc.render_report(

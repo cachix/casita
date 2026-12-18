@@ -25,8 +25,6 @@ mod lease;
 pub(crate) use lease::{run_lease_task, spawn_lease_task};
 mod pins;
 pub(crate) use pins::LogicalPinConflict;
-#[cfg(all(test, feature = "s3"))]
-pub(crate) use pins::chroma_pin_store;
 mod sqlite;
 pub use lease::{RepositoryLease, flush_repository_leases};
 pub use pins::{
@@ -38,11 +36,11 @@ pub(crate) use pins::{
 };
 pub use sqlite::TursoMetadataStore;
 #[cfg(feature = "s3")]
-mod wal3;
+mod s3wal;
 #[cfg(feature = "s3")]
-mod wal3_shard;
+mod s3wal_shard;
 #[cfg(feature = "s3")]
-pub use wal3::{Wal3MetadataStore, Wal3ReadStats, Wal3RepositoryHold};
+pub use s3wal::{S3WalMetadataStore, S3WalReadStats, S3WalRepositoryHold};
 
 /// Admit a stable metadata view without retaining its logical objects or payloads.
 pub(crate) async fn read_snapshot(

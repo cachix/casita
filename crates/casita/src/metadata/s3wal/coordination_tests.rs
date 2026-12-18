@@ -1,4 +1,4 @@
-// Included in wal3::tests to share the isolated RustFS fixtures.
+// Included in s3wal::tests to share the isolated RustFS fixtures.
 
 #[tokio::test]
 async fn remote_cancelled_commit_keeps_its_hold_until_publication_finishes() {
@@ -6,10 +6,10 @@ async fn remote_cancelled_commit_keeps_its_hold_until_publication_finishes() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let mut writer = Wal3MetadataStore::open(storage.clone(), "cancel-commit/state", "writer")
+    let mut writer = S3WalMetadataStore::open(storage.clone(), "cancel-commit/state", "writer")
         .await
         .unwrap();
-    let collector = Wal3MetadataStore::open(storage, "cancel-commit/state", "collector")
+    let collector = S3WalMetadataStore::open(storage, "cancel-commit/state", "collector")
         .await
         .unwrap();
     let hold = writer.try_collection_lease().await.unwrap().unwrap();
@@ -177,7 +177,7 @@ async fn remote_cancelled_physical_collection_keeps_claims_until_io_settles() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let state = Wal3MetadataStore::open(storage, "cancel-collection/state", "collector")
+    let state = S3WalMetadataStore::open(storage, "cancel-collection/state", "collector")
         .await
         .unwrap();
     let pause = Arc::new(CheckpointPause::default());
@@ -238,10 +238,10 @@ async fn remote_cancelled_admission_releases_only_after_its_cas_completes() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let first = Wal3MetadataStore::open(storage.clone(), "cancel/state", "first")
+    let first = S3WalMetadataStore::open(storage.clone(), "cancel/state", "first")
         .await
         .unwrap();
-    let second = Wal3MetadataStore::open(storage, "cancel/state", "second")
+    let second = S3WalMetadataStore::open(storage, "cancel/state", "second")
         .await
         .unwrap();
     let pause = Arc::new(CheckpointPause::default());
@@ -276,17 +276,8 @@ async fn remote_gc_preserves_online_staging_and_refreshes_its_catalog() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let endpoint = rustfs.endpoint();
-    let writer = rustfs_repository(
-        storage.clone(),
-        "casita-test",
-        &endpoint,
-        "admission",
-        "writer",
-    )
-    .await;
-    let collector =
-        rustfs_repository(storage, "casita-test", &endpoint, "admission", "collector").await;
+    let writer = rustfs_repository(storage.clone(), "admission", "writer").await;
+    let collector = rustfs_repository(storage, "admission", "collector").await;
     let session = writer.mutation_session().await.unwrap();
     let staged = session
         .stage_blob(b"uploaded before publication")
@@ -347,17 +338,8 @@ async fn remote_gc_preserves_an_old_retained_read_after_root_removal() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let endpoint = rustfs.endpoint();
-    let reader = rustfs_repository(
-        storage.clone(),
-        "casita-test",
-        &endpoint,
-        "reader",
-        "reader",
-    )
-    .await;
-    let collector =
-        rustfs_repository(storage, "casita-test", &endpoint, "reader", "collector").await;
+    let reader = rustfs_repository(storage.clone(), "reader", "reader").await;
+    let collector = rustfs_repository(storage, "reader", "collector").await;
     let root = RootName::try_from("retained/current").unwrap();
     let session = reader.mutation_session().await.unwrap();
     let staged = session.stage_blob(b"old snapshot bytes").await.unwrap();
@@ -427,10 +409,10 @@ async fn remote_admission_serializes_collectors_but_allows_online_pins() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let first = Wal3MetadataStore::open(storage.clone(), "race/state", "same-writer")
+    let first = S3WalMetadataStore::open(storage.clone(), "race/state", "same-writer")
         .await
         .unwrap();
-    let second = Wal3MetadataStore::open(storage, "race/state", "same-writer")
+    let second = S3WalMetadataStore::open(storage, "race/state", "same-writer")
         .await
         .unwrap();
     // Diagnostic writer names never grant or conflate ownership.
@@ -445,7 +427,7 @@ async fn remote_admission_serializes_collectors_but_allows_online_pins() {
         flush_repository_leases().await.unwrap();
         assert!(first.repository_holds().await.unwrap().is_empty());
     }
-    let pin = |store: Wal3MetadataStore| async move {
+    let pin = |store: S3WalMetadataStore| async move {
         crate::metadata::DataPinLease::acquire(
             store.pin_store().await.unwrap(),
             crate::metadata::DataPin {
@@ -482,7 +464,7 @@ async fn remote_abandoned_holds_survive_reopen_and_recovery_is_token_specific() 
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let first = Wal3MetadataStore::open(storage.clone(), "abandoned/state", "worker")
+    let first = S3WalMetadataStore::open(storage.clone(), "abandoned/state", "worker")
         .await
         .unwrap();
     let mut hold = first.try_collection_lease().await.unwrap().unwrap();
@@ -490,7 +472,7 @@ async fn remote_abandoned_holds_survive_reopen_and_recovery_is_token_specific() 
     hold.retain_on_drop();
     drop(hold); // models interrupted collection: no durable release
     drop(first);
-    let restarted = Wal3MetadataStore::open(storage, "abandoned/state", "worker")
+    let restarted = S3WalMetadataStore::open(storage, "abandoned/state", "worker")
         .await
         .unwrap();
     assert!(restarted.try_collection_lease().await.unwrap().is_none());
@@ -521,10 +503,10 @@ async fn remote_state_log_gc_runs_with_repository_readers() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let reader = Wal3MetadataStore::open(storage.clone(), "state-gc/state", "reader")
+    let reader = S3WalMetadataStore::open(storage.clone(), "state-gc/state", "reader")
         .await
         .unwrap();
-    let collector = Wal3MetadataStore::open(storage, "state-gc/state", "collector")
+    let collector = S3WalMetadataStore::open(storage, "state-gc/state", "collector")
         .await
         .unwrap();
     let repository = crate::repository::Repository::new(crate::MemoryBlobStore::new(), reader);
@@ -549,7 +531,7 @@ async fn remote_state_log_gc_runs_with_repository_readers() {
 }
 
 struct RejectedCollectionCommit {
-    inner: Wal3MetadataStore,
+    inner: S3WalMetadataStore,
     reject: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -589,7 +571,7 @@ async fn remote_rejected_logical_prune_releases_collection_hold() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let state = Wal3MetadataStore::open(storage, "reject-collection/state", "collector")
+    let state = S3WalMetadataStore::open(storage, "reject-collection/state", "collector")
         .await
         .unwrap();
     let reject = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -632,7 +614,7 @@ async fn remote_catalog_maintenance_retains_admission_through_publish_or_discard
 
     async fn payloads(
         objects: Arc<dyn ObjectStore>,
-        state: &Wal3MetadataStore,
+        state: &S3WalMetadataStore,
     ) -> ChunkedBlobStore {
         let catalog = state
             .snapshot()
@@ -650,7 +632,7 @@ async fn remote_catalog_maintenance_retains_admission_through_publish_or_discard
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
     for competing_write in [false, true] {
-        let state = Wal3MetadataStore::open(
+        let state = S3WalMetadataStore::open(
             storage.clone(),
             format!("maintenance-{competing_write}/state"),
             "writer",
@@ -725,7 +707,7 @@ async fn remote_coordination_gc_preserves_lazy_diagnostic_snapshot() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let state = Wal3MetadataStore::open(storage.clone(), "diagnostic-pins/state", "reader")
+    let state = S3WalMetadataStore::open(storage.clone(), "diagnostic-pins/state", "reader")
         .await
         .unwrap();
     let hold = state.try_collection_lease().await.unwrap().unwrap();
@@ -741,7 +723,7 @@ async fn remote_coordination_gc_preserves_lazy_diagnostic_snapshot() {
             .revision;
     }
     // Open a fresh handle so the diagnostic has not cached the lazy roots.
-    let reader = Wal3MetadataStore::open(storage, "diagnostic-pins/state", "diagnostic")
+    let reader = S3WalMetadataStore::open(storage, "diagnostic-pins/state", "diagnostic")
         .await
         .unwrap();
     let (snapshot, pin) = reader
@@ -796,7 +778,7 @@ async fn remote_coordination_gc_cancellation_releases_ownership_after_io() {
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let storage = rustfs_storage(&rustfs).await;
-    let state = Wal3MetadataStore::open(storage, "cancel-coordination/state", "collector")
+    let state = S3WalMetadataStore::open(storage, "cancel-coordination/state", "collector")
         .await
         .unwrap();
     let coordination = state.repository_coordination().await.unwrap();

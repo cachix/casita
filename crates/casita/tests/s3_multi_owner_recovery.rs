@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use casita::experimental::{
-    MetadataStore, PinResource, PinScope, PinStore, PinToken, Wal3MetadataStore,
+    MetadataStore, PinResource, PinScope, PinStore, PinToken, S3WalMetadataStore,
     flush_repository_leases,
 };
 use casita::{ErrorKind, RetryDisposition, RootName};
@@ -66,7 +66,7 @@ fn s3_multi_owner_recovery_worker() {
 
 /// The scenario's durable pin ledger, opened without taking any ownership.
 async fn ledger(context: &Context) -> Arc<dyn PinStore> {
-    Wal3MetadataStore::open_s3(
+    S3WalMetadataStore::open_s3(
         rustfs::BUCKET,
         format!("{}/state", context.prefix),
         "inspector",
@@ -348,7 +348,7 @@ async fn abandoned_collector_recover(context: &Context) {
         .parse()
         .unwrap();
     let collector = read_value::<PinToken>(&context.work, "collector");
-    let state = Wal3MetadataStore::open_s3(
+    let state = S3WalMetadataStore::open_s3(
         rustfs::BUCKET,
         format!("{}/state", context.prefix),
         "recoverer",

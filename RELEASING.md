@@ -16,8 +16,8 @@ The initial supported distribution is:
 - `SHA256SUMS` covering every attached artifact.
 
 Crates.io publication of the `casita` and `casita-fs` packages is not part of
-the initial contract. Optional WAL3 and Chroma dependencies remain pinned to
-Git revisions and cannot currently be represented by a publishable crates.io
+the initial contract. The optional s3wal dependency is pinned to a Git
+revision and cannot currently be represented by a publishable crates.io
 package. Do not treat `cargo publish` or `cargo package` for those packages as
 a release gate until that policy changes explicitly. The independent
 `fskit-native` crate can be published separately; its package verification

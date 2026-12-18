@@ -135,7 +135,7 @@
         ],
         "suite_id": "blob-backends",
         "target": "benchmarks.suites.pack.s3_index",
-        "title": "RustFS/wal3 persistent catalog reopen"
+        "title": "RustFS/s3wal persistent catalog reopen"
       },
       {
         "id": "s3-path-transfer",

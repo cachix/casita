@@ -2,7 +2,7 @@
 //!
 //! Repository construction and import happen outside the timed region. The
 //! helper then measures the same path-selected transfer twice through one
-//! real S3/wal3 source handle: first with a cold pack cache and then with the
+//! real S3/s3wal source handle: first with a cold pack cache and then with the
 //! cache state left by the first transfer. Stable key/value output lets the
 //! Python matrix driver retain exact request amplification beside latency.
 
@@ -23,14 +23,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use casita::experimental::object_store::path::Path;
     use casita::experimental::{
         ChunkedBlobStore, ClosureStatus, HeldSession, MemoryBlobStore, MemoryMetadataStore,
-        MetadataStore, Node, ObjectKey, Repository, RequestedStatus, RootName, TransferOptions,
-        TransferReadSession, Wal3MetadataStore, Wal3ReadStats, connect_transfer_stdio_source,
+        MetadataStore, Node, ObjectKey, Repository, RequestedStatus, RootName, S3WalMetadataStore,
+        S3WalReadStats, TransferOptions, TransferReadSession, connect_transfer_stdio_source,
         serve_transfer_stdio, transfer_path,
     };
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::sync::mpsc;
 
-    type S3Repository = Repository<ChunkedBlobStore, Wal3MetadataStore>;
+    type S3Repository = Repository<ChunkedBlobStore, S3WalMetadataStore>;
 
     struct RemoteTarget {
         bucket: String,
@@ -38,7 +38,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     async fn open_repository(
-        storage: Arc<chroma_storage::Storage>,
         bucket: &str,
         prefix: &str,
         writer: &str,
@@ -54,8 +53,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .with_allow_http(true)
             .with_checksum_algorithm(casita::experimental::object_store::aws::Checksum::SHA256)
             .build()?;
+        let objects = Arc::new(objects);
         let payloads = ChunkedBlobStore::packed_with_options(
-            Arc::new(objects),
+            objects.clone(),
             Path::from(format!("{prefix}/payloads")),
             casita::experimental::DEFAULT_AVG_CHUNK_SIZE,
             casita::experimental::PackOptions {
@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 cache_capacity: pack_cache,
             },
         );
-        let state = Wal3MetadataStore::open(storage, format!("{prefix}/state"), writer);
+        let state = S3WalMetadataStore::open(objects.clone(), format!("{prefix}/state"), writer);
         let (payloads, state) = tokio::join!(payloads, state);
         Ok(Repository::new(payloads?, state?))
     }
@@ -86,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .await?)
     }
 
-    fn print_wal_stats(prefix: &str, stats: Wal3ReadStats) {
+    fn print_wal_stats(prefix: &str, stats: S3WalReadStats) {
         println!(
             "{prefix}-wal-writer-open-requests {}",
             stats.writer_open_requests
@@ -371,32 +371,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         )
         .await?
     } else {
-        let mut storage = None;
-        let mut last_panic = None;
-        for _ in 0..5 {
-            match tokio::spawn(chroma_storage::s3_client_for_test_with_new_bucket()).await {
-                Ok(created) => {
-                    storage = Some(Arc::new(created));
-                    break;
-                }
-                Err(error) if error.is_panic() => {
-                    last_panic = Some(error);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => {
-                    return Err(format!("RustFS bucket setup was cancelled: {error}").into());
-                }
-            }
-        }
-        let storage = storage
-            .ok_or_else(|| format!("RustFS did not accept bucket creation: {last_panic:?}"))?;
-        let bucket = storage
-            .bucket_name()
-            .ok_or("RustFS test storage has no bucket")?
-            .to_owned();
+        let bucket = format!(
+            "casita-path-{:016x}",
+            getrandom::u64().map_err(std::io::Error::other)?
+        );
+        let config = aws_sdk_s3::config::Builder::new()
+            .endpoint_url("http://127.0.0.1:9000")
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "minio",
+                "minio123",
+                None,
+                None,
+                "path-transfer",
+            ))
+            .behavior_version_latest()
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .force_path_style(true)
+            .build();
+        aws_sdk_s3::Client::from_conf(config)
+            .create_bucket()
+            .bucket(&bucket)
+            .send()
+            .await?;
         let prefix = format!("path-transfer/{writer}");
         let writer_repository = open_repository(
-            storage.clone(),
             &bucket,
             &prefix,
             &format!("{writer}-seed"),
@@ -412,7 +410,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .await?;
         drop(writer_repository);
         open_repository(
-            storage,
             &bucket,
             &prefix,
             &format!("{writer}-reader"),

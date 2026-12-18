@@ -361,7 +361,7 @@ async fn open_s3_repository(
 ) -> Result<
     casita::experimental::Repository<
         casita::experimental::ChunkedBlobStore,
-        casita::experimental::Wal3MetadataStore,
+        casita::experimental::S3WalMetadataStore,
     >,
     Error,
 > {
@@ -457,7 +457,7 @@ pub(super) async fn list_holds(endpoint: &str, json: bool) -> Result<(), Error> 
             } else {
                 format!("{}/state", location.prefix)
             };
-            let state = casita::experimental::Wal3MetadataStore::open_s3(
+            let state = casita::experimental::S3WalMetadataStore::open_s3(
                 location.bucket,
                 prefix,
                 sync_writer(None)?,

@@ -813,24 +813,10 @@ mod tests {
 
     #[cfg(feature = "s3")]
     #[tokio::test]
-    async fn chroma_pin_store_shares_the_contract() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = std::sync::Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let pins = crate::metadata::chroma_pin_store(storage, "pins".into());
-        check_pin_store(pins.as_ref()).await.unwrap();
-    }
-
-    #[cfg(feature = "s3")]
-    #[tokio::test]
-    async fn wal3_state_store_shares_the_contract() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = std::sync::Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
+    async fn s3wal_state_store_shares_the_contract() {
+        let storage = std::sync::Arc::new(object_store::memory::InMemory::new());
         let store =
-            crate::metadata::Wal3MetadataStore::open(storage, "conformance/state", "writer")
+            crate::metadata::S3WalMetadataStore::open(storage, "conformance/state", "writer")
                 .await
                 .unwrap();
         check_builtin_state_store(&store).await;

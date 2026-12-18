@@ -203,10 +203,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: "36.1"
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install pinned RustFS fixture
         shell: pwsh
         run: |

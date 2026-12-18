@@ -167,9 +167,9 @@ single-set design uses 152,386,512 bytes, about 48% less.
 
 ## S3 state experiment: retain the current engine and format policy
 
-An ignored release test, `metadata::wal3::experiments::checkpoint_window_amplification`,
-uses the actual logical-shard encoding, reads, compaction, and writes over local
-Chroma storage. It starts with 16 shards and 16,384 objects, then adds 16 objects
+An ignored release test, `metadata::s3wal::experiments::checkpoint_window_amplification`,
+uses the actual logical-shard encoding, reads, compaction, and writes over an
+in-memory object store. It starts with 16 shards and 16,384 objects, then adds 16 objects
 per generation for 128 generations. It compares checkpoint windows using the
 same final 18,432-object state and verifies sampled additions. This isolates
 physical shard amplification; it excludes WAL records, network latency, leases,
@@ -264,7 +264,7 @@ python3 benchmarks/experiments/compare_local.py /path/to/baseline /path/to/candi
 python3 -m benchmarks.experiments.transfer --binary /path/to/candidate --output /path/to/transfer-results
 python3 -m benchmarks.experiments.large_edit --binary /path/to/candidate --output /path/to/large-edit-results
 python3 -m benchmarks.cli run repository --profile standard --implementations casita --operations sync-cold,sync-warm --cache-policies warm --repetitions 2 --no-build --casita-bin /path/to/candidate --casita-incremental-sync --output /path/to/incremental.json --report /path/to/incremental.md
-cargo test --release --all-features --lib metadata::wal3::experiments::checkpoint_window_amplification -- --ignored --nocapture
+cargo test --release --all-features --lib metadata::s3wal::experiments::checkpoint_window_amplification -- --ignored --nocapture
 cargo run --release --manifest-path benchmarks/experiments/slatedb/Cargo.toml
 ```
 

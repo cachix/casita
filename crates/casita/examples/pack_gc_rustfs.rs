@@ -2,7 +2,7 @@
 //!
 //! This is deliberately an example rather than a production command: it
 //! creates one fresh RustFS bucket, publishes a base and retained tree through
-//! the S3/wal3 repository profile, times GC, validates the result, and prints
+//! the S3/s3wal repository profile, times GC, validates the result, and prints
 //! stable key/value metrics for the Python matrix driver.
 
 #[cfg(not(feature = "s3"))]
@@ -19,8 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     use casita::experimental::object_store::aws::AmazonS3Builder;
     use casita::experimental::object_store::path::Path;
-    use casita::experimental::{ChunkedBlobStore, Repository, RootName, Wal3MetadataStore};
-    use chroma_config::Configurable;
+    use casita::experimental::{ChunkedBlobStore, Repository, RootName, S3WalMetadataStore};
 
     let mut args = std::env::args_os().skip(1);
     let base = args.next().ok_or("missing base tree")?;
@@ -67,26 +66,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .bucket(&bucket)
         .send()
         .await?;
-    let storage_config =
-        chroma_storage::config::StorageConfig::S3(chroma_storage::S3StorageConfig {
-            bucket: bucket.clone(),
-            credentials: chroma_storage::S3CredentialsConfig::Explicit {
-                access_key_id: "minio".to_owned(),
-                secret_access_key: "minio123".to_owned(),
-                session_token: None,
-                custom_endpoint: Some(endpoint.clone()),
-                region: "us-east-1".to_owned(),
-            },
-            ..Default::default()
-        });
-    let storage = Arc::new(chroma_storage::Storage::S3(
-        chroma_storage::S3Storage::try_from_config(
-            &storage_config,
-            &chroma_config::registry::Registry::default(),
-        )
-        .await
-        .map_err(|error| error.to_string())?,
-    ));
     let prefix = format!("pack-gc/{writer}");
     let objects = AmazonS3Builder::new()
         .with_bucket_name(&bucket)
@@ -97,8 +76,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .with_allow_http(true)
         .with_checksum_algorithm(casita::experimental::object_store::aws::Checksum::SHA256)
         .build()?;
+    let objects = Arc::new(objects);
     let payloads = ChunkedBlobStore::packed_with_options(
-        Arc::new(objects),
+        objects.clone(),
         Path::from(format!("{prefix}/payloads")),
         casita::experimental::DEFAULT_AVG_CHUNK_SIZE,
         casita::experimental::PackOptions {
@@ -107,7 +87,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         },
     )
     .await?;
-    let state = Wal3MetadataStore::open(storage, format!("{prefix}/state"), writer).await?;
+    let state =
+        S3WalMetadataStore::open(objects.clone(), format!("{prefix}/state"), writer).await?;
     let repository = Repository::new(payloads, state);
     let name = RootName::try_from("bench/current")?;
     repository

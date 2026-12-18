@@ -1,9 +1,9 @@
-//! Object-store-authoritative [`MetadataStore`] backed by Chroma's wal3.
+//! Object-store-authoritative [`MetadataStore`] backed by s3wal.
 //!
 //! State is an immutable full checkpoint followed by a bounded cumulative
 //! delta tail. Each new tail record repeats the small exact deltas since its
 //! checkpoint, so reopening needs at most two fragment GETs: the tail and its
-//! checkpoint. wal3's conditional manifest publication serializes competing
+//! checkpoint. s3wal's conditional manifest publication serializes competing
 //! writers. Collection and every ninth mutation install a fresh checkpoint.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,8 +18,8 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 
 #[cfg(test)]
-use super::wal3_shard::MAX_STATE_MAP_BYTES;
-use super::wal3_shard::{
+use super::s3wal_shard::MAX_STATE_MAP_BYTES;
+use super::s3wal_shard::{
     DEFAULT_OBJECT_SHARD_TARGET_BYTES, DEFAULT_ROOT_SHARD_TARGET_BYTES, DEFAULT_SHARD_CACHE_BYTES,
     ObjectShardStorage, StateShardMap, decode_state_shard_map, encode_object_shard,
     encode_root_shard, encode_state_shard_map,
@@ -31,16 +31,18 @@ use super::{
 use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootRecord};
 
 #[cfg(test)]
-#[path = "wal3/experiments.rs"]
+#[path = "s3wal/experiments.rs"]
 mod experiments;
 
 #[cfg(test)]
-#[path = "wal3/commit_benchmarks.rs"]
+#[path = "s3wal/commit_benchmarks.rs"]
 mod commit_benchmarks;
 
 mod coordination;
-pub use coordination::Wal3RepositoryHold;
+pub use coordination::S3WalRepositoryHold;
 
+// These tags identify Casita records inside the log. The outer manifest
+// and fragment formats are versioned independently by s3wal.
 const STATE_MAGIC_V4: &[u8] = b"casita.wal3.state.v4\0";
 const STATE_MAGIC_V3: &[u8] = b"casita.wal3.state.v3\0";
 const DELTA_MAGIC_V1: &[u8] = b"casita.wal3.delta.v1\0";
@@ -49,28 +51,24 @@ const MAX_COMMIT_CONTENTION_ATTEMPTS: usize = 12;
 const MAX_TAIL_DELTAS: usize = 8;
 const MAX_DELTA_RECORD_BYTES: usize = 1024 * 1024;
 
-type Wal3Writer = wal3::LogWriter<
-    (wal3::FragmentSeqNo, wal3::LogPosition),
-    wal3::S3FragmentManagerFactory,
-    wal3::S3ManifestManagerFactory,
->;
-type Wal3Reader = wal3::LogReader<
-    (wal3::FragmentSeqNo, wal3::LogPosition),
-    wal3::S3FragmentPuller,
-    wal3::ManifestReader,
+type S3WalWriter = s3wal::S3LogWriter;
+type S3WalReader = s3wal::LogReader<
+    (s3wal::FragmentSeqNo, s3wal::LogPosition),
+    s3wal::S3FragmentPuller,
+    s3wal::ManifestReader,
 >;
 
-/// Cumulative wal3 object-store work performed by one shared state-store handle.
+/// Cumulative s3wal object-store work performed by one shared state-store handle.
 ///
 /// Read counts include failed attempts. Successful append counts describe the
-/// fragment and manifest PUTs that make one wal3 record durable. Nanosecond
+/// fragment and manifest PUTs that make one s3wal record durable. Nanosecond
 /// fields measure elapsed wall time around the named operation and may overlap
 /// when callers execute concurrently.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Wal3ReadStats {
-    /// Initial stable-manifest GET performed while opening wal3's writer.
+pub struct S3WalReadStats {
+    /// Initial stable-manifest GET performed while opening s3wal's writer.
     pub writer_open_requests: u64,
-    /// Time spent opening wal3's writer and its initial stable manifest.
+    /// Time spent opening s3wal's writer and its initial stable manifest.
     pub writer_open_nanos: u64,
     /// Strong manifest GET attempts made after the writer was opened.
     pub manifest_load_requests: u64,
@@ -80,7 +78,7 @@ pub struct Wal3ReadStats {
     pub manifest_refresh_requests: u64,
     /// Time spent verifying cached manifest witnesses.
     pub manifest_refresh_nanos: u64,
-    /// Full wal3 fragment GET attempts.
+    /// Full s3wal fragment GET attempts.
     pub fragment_get_requests: u64,
     /// Bytes returned by successful fragment GETs.
     pub fragment_get_bytes: u64,
@@ -90,8 +88,8 @@ pub struct Wal3ReadStats {
     pub fragment_record_bytes: u64,
     /// Time spent fetching fragment bytes.
     pub fragment_get_nanos: u64,
-    /// Time spent verifying and decoding Parquet fragments.
-    pub parquet_parse_nanos: u64,
+    /// Time spent verifying and decoding binary fragments.
+    pub fragment_parse_nanos: u64,
     /// Time spent decoding Casita state records.
     pub state_decode_nanos: u64,
     /// Immutable fragment PUTs completed by successful state appends.
@@ -131,7 +129,7 @@ pub struct Wal3ReadStats {
 }
 
 #[derive(Default)]
-struct Wal3ReadMetrics {
+struct S3WalReadMetrics {
     writer_open_requests: AtomicU64,
     writer_open_nanos: AtomicU64,
     manifest_load_requests: AtomicU64,
@@ -143,7 +141,7 @@ struct Wal3ReadMetrics {
     fragment_records: AtomicU64,
     fragment_record_bytes: AtomicU64,
     fragment_get_nanos: AtomicU64,
-    parquet_parse_nanos: AtomicU64,
+    fragment_parse_nanos: AtomicU64,
     state_decode_nanos: AtomicU64,
     fragment_put_requests: AtomicU64,
     manifest_put_requests: AtomicU64,
@@ -156,9 +154,9 @@ struct Wal3ReadMetrics {
     tail_deltas: AtomicU64,
 }
 
-impl Wal3ReadMetrics {
-    fn snapshot(&self) -> Wal3ReadStats {
-        Wal3ReadStats {
+impl S3WalReadMetrics {
+    fn snapshot(&self) -> S3WalReadStats {
+        S3WalReadStats {
             writer_open_requests: self.writer_open_requests.load(Ordering::Relaxed),
             writer_open_nanos: self.writer_open_nanos.load(Ordering::Relaxed),
             manifest_load_requests: self.manifest_load_requests.load(Ordering::Relaxed),
@@ -170,7 +168,7 @@ impl Wal3ReadMetrics {
             fragment_records: self.fragment_records.load(Ordering::Relaxed),
             fragment_record_bytes: self.fragment_record_bytes.load(Ordering::Relaxed),
             fragment_get_nanos: self.fragment_get_nanos.load(Ordering::Relaxed),
-            parquet_parse_nanos: self.parquet_parse_nanos.load(Ordering::Relaxed),
+            fragment_parse_nanos: self.fragment_parse_nanos.load(Ordering::Relaxed),
             state_decode_nanos: self.state_decode_nanos.load(Ordering::Relaxed),
             fragment_put_requests: self.fragment_put_requests.load(Ordering::Relaxed),
             manifest_put_requests: self.manifest_put_requests.load(Ordering::Relaxed),
@@ -204,7 +202,7 @@ impl Wal3ReadMetrics {
         self.fragment_records.store(0, Ordering::Relaxed);
         self.fragment_record_bytes.store(0, Ordering::Relaxed);
         self.fragment_get_nanos.store(0, Ordering::Relaxed);
-        self.parquet_parse_nanos.store(0, Ordering::Relaxed);
+        self.fragment_parse_nanos.store(0, Ordering::Relaxed);
         self.state_decode_nanos.store(0, Ordering::Relaxed);
         self.fragment_put_requests.store(0, Ordering::Relaxed);
         self.manifest_put_requests.store(0, Ordering::Relaxed);
@@ -213,29 +211,31 @@ impl Wal3ReadMetrics {
     }
 }
 
-/// Revisioned Casita state published through a wal3 object-store log.
+/// Revisioned Casita state published through an s3wal object-store log.
 ///
-/// All runners of one repository must use the same wal3 prefix.  `storage`
-/// may be S3, an S3-compatible service, or Chroma's local test storage; its
-/// conditional writes are wal3's cross-process serialization point.
+/// All runners of one repository must use the same s3wal prefix.  `storage`
+/// can be S3 or another store with equivalent consistency guarantees. Its
+/// conditional writes are s3wal's cross-process serialization point.
 #[derive(Clone)]
-pub struct Wal3MetadataStore {
-    storage: Arc<chroma_storage::Storage>,
+pub struct S3WalMetadataStore {
+    storage: Arc<dyn object_store::ObjectStore>,
     prefix: String,
     writer_name: String,
-    writer: Arc<Wal3Writer>,
-    // wal3 batches append requests with the same required fragment start. A
+    writer: Arc<S3WalWriter>,
+    // s3wal batches append requests with the same required fragment start. A
     // MetadataStore commit is a compare-and-swap, so clones must submit at most
     // one such append at a time.
     commit_lock: Arc<tokio::sync::Mutex<()>>,
     // The complete state record is immutable once its manifest is published.
     // Keep the decoded checkpoint beside that manifest's witness so snapshots
-    // can refresh freshness with one conditional GET instead of downloading
+    // can refresh freshness with one HEAD instead of downloading
     // and decoding the same fragment again.
     checkpoint: Arc<std::sync::Mutex<Option<CachedCheckpoint>>>,
     // Collapse concurrent cache misses into one manifest/fragment reload.
     snapshot_refresh_lock: Arc<tokio::sync::Mutex<()>>,
-    read_metrics: Arc<Wal3ReadMetrics>,
+    read_metrics: Arc<S3WalReadMetrics>,
+    // Stable across clones. Independently opened stores, even at the same
+    // prefix, must admit their own snapshot before reusing a lease.
     object_shards: ObjectShardStorage,
     coordination: Arc<tokio::sync::OnceCell<Arc<coordination::Coordination>>>,
     is_coordination: bool,
@@ -250,62 +250,56 @@ struct CheckpointPause {
     resume: tokio::sync::Notify,
 }
 
-impl Wal3MetadataStore {
-    /// Open an AWS S3-backed state log using the standard AWS credential
-    /// provider chain.  Use [`Self::open`] with a custom
-    /// [`chroma_storage::Storage`] for an S3-compatible endpoint or explicit
-    /// credentials.
-    #[tracing::instrument(name = "state.wal3.open", skip_all, fields(storage = "s3"))]
+impl S3WalMetadataStore {
+    /// Open an S3 state log using [object_store]'s AWS environment settings.
+    /// Use [Self::open] for a custom endpoint or credential provider.
+    #[tracing::instrument(name = "state.s3wal.open", skip_all, fields(storage = "s3"))]
     pub async fn open_s3(
         bucket: impl Into<String>,
         prefix: impl Into<String>,
         writer: impl Into<String>,
     ) -> Result<Self, MetadataError> {
-        use chroma_config::{Configurable, registry::Registry};
-
-        let config =
-            chroma_storage::config::StorageConfig::S3(chroma_storage::config::S3StorageConfig {
-                bucket: bucket.into(),
-                credentials: chroma_storage::config::S3CredentialsConfig::AWS,
-                ..Default::default()
-            });
-        let storage = chroma_storage::Storage::try_from_config(&config, &Registry::default())
-            .await
-            .map_err(|error| MetadataError::Backend(format!("wal3 S3 configuration: {error}")))?;
+        let storage = object_store::aws::AmazonS3Builder::from_env()
+            .with_bucket_name(bucket.into())
+            .with_checksum_algorithm(object_store::aws::Checksum::SHA256)
+            .build()
+            .map_err(|error| MetadataError::Backend(format!("s3wal S3 configuration: {error}")))?;
         Self::open(Arc::new(storage), prefix, writer).await
     }
 
     /// Open (or atomically initialize) the state log below `prefix`.
     ///
-    /// `writer` is diagnostic metadata written by wal3, normally a stable
+    /// The store must support conditional create and ETag updates, with
+    /// read-after-write consistency. Use a fresh prefix for a new repository.
+    ///
+    /// `writer` is diagnostic metadata written by s3wal, normally a stable
     /// runner name or instance ID.  It is not an ownership lease: multiple
     /// runners may open this store, and a racing commit becomes a normal
     /// [`MetadataError::StaleRevision`].
-    #[tracing::instrument(name = "state.wal3.open", skip_all, fields(storage = "configured"))]
+    #[tracing::instrument(name = "state.s3wal.open", skip_all, fields(storage = "configured"))]
     pub async fn open(
-        storage: Arc<chroma_storage::Storage>,
+        storage: Arc<dyn object_store::ObjectStore>,
         prefix: impl Into<String>,
         writer: impl Into<String>,
     ) -> Result<Self, MetadataError> {
+        let write = s3wal::LogWriterOptions::default();
         let prefix = prefix.into();
         let writer_name = writer.into();
-        let write = wal3::LogWriterOptions::default();
-        let read = wal3::LogReaderOptions::default();
-        let (fragments, manifests) = wal3::create_s3_factories(
+        let (fragments, manifests) = s3wal::create_s3_factories(
             write.clone(),
-            read,
-            storage.clone(),
+            Default::default(),
+            Arc::new(s3wal::Storage::new(storage.clone())),
             prefix.clone(),
             writer_name.clone(),
             Arc::new(()),
             Arc::new(()),
         );
-        let read_metrics = Arc::new(Wal3ReadMetrics::default());
+        let read_metrics = Arc::new(S3WalReadMetrics::default());
         let writer_started = Instant::now();
         let writer =
-            wal3::LogWriter::open_or_initialize(write, &writer_name, fragments, manifests, None)
+            s3wal::LogWriter::open_or_initialize(write, &writer_name, fragments, manifests, None)
                 .await
-                .map_err(wal3_error)?;
+                .map_err(s3wal_error)?;
         read_metrics
             .writer_open_requests
             .store(1, Ordering::Relaxed);
@@ -314,15 +308,18 @@ impl Wal3MetadataStore {
             .store(elapsed_nanos(writer_started), Ordering::Relaxed);
         // Opening the writer has already loaded a stable manifest. Reuse it
         // instead of immediately issuing a second manifest GET.
-        let manifest_and_witness = writer.manifest_and_witness().await.map_err(wal3_error)?;
+        let manifest_and_witness = writer.manifest_and_witness().await.map_err(s3wal_error)?;
+        let object_shards = ObjectShardStorage::new(
+            storage.clone(),
+            object_store::path::Path::parse(&prefix).map_err(|error| {
+                MetadataError::Backend(format!("invalid s3wal prefix: {error}"))
+            })?,
+            DEFAULT_SHARD_CACHE_BYTES,
+        );
         let store = Self {
             coordination: Arc::new(tokio::sync::OnceCell::new()),
             is_coordination: false,
-            object_shards: ObjectShardStorage::new(
-                storage.clone(),
-                prefix.clone(),
-                DEFAULT_SHARD_CACHE_BYTES,
-            ),
+            object_shards,
             storage,
             prefix,
             writer_name,
@@ -339,8 +336,8 @@ impl Wal3MetadataStore {
         Ok(store)
     }
 
-    /// Return a point-in-time snapshot of cumulative wal3 read-path metrics.
-    pub fn read_stats(&self) -> Wal3ReadStats {
+    /// Return a point-in-time snapshot of cumulative s3wal read-path metrics.
+    pub fn read_stats(&self) -> S3WalReadStats {
         let mut stats = self.read_metrics.snapshot();
         let shards = self.object_shards.stats();
         stats.logical_shard_get_requests = shards.get_requests;
@@ -354,7 +351,7 @@ impl Wal3MetadataStore {
         stats
     }
 
-    /// Reset cumulative wal3 read-path metrics for isolated phase measurements.
+    /// Reset cumulative s3wal read-path metrics for isolated phase measurements.
     ///
     /// Resetting is atomic per counter but not a transaction across counters;
     /// benchmark callers should avoid concurrent operations while resetting.
@@ -377,37 +374,37 @@ impl Wal3MetadataStore {
             .lock()
             .unwrap()
             .as_ref()
-            .expect("a successfully opened wal3 store has a checkpoint")
+            .expect("a successfully opened s3wal store has a checkpoint")
             .state
             .clone();
-        Arc::new(Wal3Snapshot {
+        Arc::new(S3WalSnapshot {
             state,
             shards: self.object_shards.clone(),
         })
     }
 
-    async fn reader(&self) -> Result<Wal3Reader, MetadataError> {
-        wal3::LogReader::open_classic(
-            wal3::LogReaderOptions::default(),
-            self.storage.clone(),
+    async fn reader(&self) -> Result<S3WalReader, MetadataError> {
+        s3wal::LogReader::open_classic(
+            s3wal::LogReaderOptions::default(),
+            Arc::new(s3wal::Storage::new(self.storage.clone())),
             self.prefix.clone(),
         )
         .await
-        .map_err(wal3_error)
+        .map_err(s3wal_error)
     }
 
-    /// Advance wal3's intrinsic cursor to the latest full checkpoint and
+    /// Advance s3wal's intrinsic cursor to the latest full checkpoint and
     /// garbage-collect older state-log fragments.
     ///
     /// `reader_grace_period` must exceed the longest time a reader can retain
-    /// a previously loaded manifest before fetching its fragments.  wal3's
+    /// a previously loaded manifest before fetching its fragments.  s3wal's
     /// phase 2 first removes garbage from the live manifest; this method waits
     /// for that interval before phase 3 physically deletes the old objects.
     /// This waits for exclusive repository admission across runners. A failed
     /// or cancelled collection retains its durable hold for offline recovery.
     /// Drain [`crate::flush_repository_leases`] before runtime shutdown.
     #[tracing::instrument(
-        name = "state.wal3.collect",
+        name = "state.s3wal.collect",
         skip_all,
         fields(reader_grace_ms = reader_grace_period.as_millis())
     )]
@@ -506,30 +503,26 @@ impl Wal3MetadataStore {
             let reader = self.reader().await?;
             boxed_wal_future(reader.update_intrinsic_cursor(
                 checkpoint_position,
-                wal3::now_micros(),
+                s3wal::now_micros(),
                 &self.writer_name,
                 false,
             ))
             .await
-            .map_err(wal3_error)?;
-            let options = wal3::GarbageCollectionOptions::default();
-            let gc_state = boxed_wal_future(
+            .map_err(s3wal_error)?;
+            let options = s3wal::GarbageCollectionOptions::default();
+            boxed_wal_future(
                 self.writer
                     .garbage_collect_phase1_compute_garbage(&options, Some(checkpoint_position)),
             )
             .await
-            .map_err(wal3_error)?
-            .unwrap_or_default();
+            .map_err(s3wal_error)?;
             boxed_wal_future(self.writer.garbage_collect_phase2_update_manifest(&options))
                 .await
-                .map_err(wal3_error)?;
+                .map_err(s3wal_error)?;
             tokio::time::sleep(reader_grace_period).await;
-            boxed_wal_future(
-                self.writer
-                    .garbage_collect_phase3_delete_garbage(&options, &gc_state),
-            )
-            .await
-            .map_err(wal3_error)?;
+            boxed_wal_future(self.writer.garbage_collect_phase3_delete_garbage(&options))
+                .await
+                .map_err(s3wal_error)?;
 
             let live = self.live_shard_paths(&reader).await?;
             if !self.object_shards.owns_barrier(&lease).await? {
@@ -543,7 +536,7 @@ impl Wal3MetadataStore {
                 .collect::<Vec<_>>();
             tracing::info!(
                 orphaned_shards = orphaned.len(),
-                "WAL3 garbage collection planned orphan deletion"
+                "s3wal garbage collection planned orphan deletion"
             );
             self.object_shards
                 .delete_paths_pinned(&orphaned, self.pin_store().await?)
@@ -560,7 +553,7 @@ impl Wal3MetadataStore {
     async fn publish_gc_fence(
         &self,
         mut loaded: LoadedState,
-        lease: &super::wal3_shard::ShardBarrierLease,
+        lease: &super::s3wal_shard::ShardBarrierLease,
     ) -> Result<LoadedState, MetadataError> {
         for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
             if !self.object_shards.owns_barrier(lease).await? {
@@ -569,7 +562,7 @@ impl Wal3MetadataStore {
                 ));
             }
             let state = loaded.state.as_ref().ok_or_else(|| {
-                MetadataError::Corruption("initialized wal3 log has no state record".to_owned())
+                MetadataError::Corruption("initialized s3wal log has no state record".to_owned())
             })?;
             let compacted = compact_state_objects(&self.object_shards, state).await?;
             let record = encode_state(&compacted)?;
@@ -578,17 +571,17 @@ impl Wal3MetadataStore {
                 .append_with_options_outcome(
                     record,
                     Some(
-                        wal3::AppendOptions::default()
+                        s3wal::AppendOptions::default()
                             .with_required_fragment_start(loaded.next_write_position),
                     ),
                 )
                 .await
             {
-                Ok(wal3::AppendOutcome::Committed(_)) => {
+                Ok(s3wal::AppendOutcome::Committed(_)) => {
                     self.record_successful_append();
                     return self.load_state_at_manifest().await;
                 }
-                Ok(wal3::AppendOutcome::Contended(_)) => {
+                Ok(s3wal::AppendOutcome::Contended(_)) => {
                     loaded = self.load_state_at_manifest().await?;
                     if loaded.tail_deltas.is_empty()
                         && loaded.base_position()? == loaded.latest_position()?
@@ -602,7 +595,7 @@ impl Wal3MetadataStore {
                         return Ok(loaded);
                     }
                 }
-                Err(error) => return Err(wal3_error(error)),
+                Err(error) => return Err(s3wal_error(error)),
             }
         }
         Err(MetadataError::Transient(format!(
@@ -612,28 +605,28 @@ impl Wal3MetadataStore {
 
     async fn live_shard_paths(
         &self,
-        reader: &Wal3Reader,
+        reader: &S3WalReader,
     ) -> Result<BTreeSet<String>, MetadataError> {
         let manifest = reader
             .manifest()
             .await
-            .map_err(wal3_error)?
+            .map_err(s3wal_error)?
             .ok_or_else(|| {
-                MetadataError::Corruption("wal3 manifest disappeared during GC".to_owned())
+                MetadataError::Corruption("s3wal manifest disappeared during GC".to_owned())
             })?;
         let mut short_read = false;
         let fragments = reader
             .scan_with_cache(
                 &manifest,
                 manifest.oldest_timestamp(),
-                wal3::Limits::UNLIMITED,
+                s3wal::Limits::UNLIMITED,
                 &mut short_read,
             )
             .await
-            .map_err(wal3_error)?;
+            .map_err(s3wal_error)?;
         if short_read {
             return Err(MetadataError::Corruption(
-                "wal3 live-reference scan was unexpectedly truncated".to_owned(),
+                "s3wal live-reference scan was unexpectedly truncated".to_owned(),
             ));
         }
 
@@ -650,7 +643,7 @@ impl Wal3MetadataStore {
                     decode_delta_record(&record)?;
                 } else {
                     return Err(MetadataError::Corruption(
-                        "unknown wal3 record format during live-reference scan".to_owned(),
+                        "unknown s3wal record format during live-reference scan".to_owned(),
                     ));
                 }
             }
@@ -660,7 +653,7 @@ impl Wal3MetadataStore {
 
     async fn ensure_initialized(
         &self,
-        manifest_and_witness: wal3::ManifestAndWitness,
+        manifest_and_witness: s3wal::ManifestAndWitness,
     ) -> Result<LoadedState, MetadataError> {
         let mut loaded = match self
             .load_state_from_manifest(manifest_and_witness.clone())
@@ -690,22 +683,22 @@ impl Wal3MetadataStore {
                 .append_with_options_outcome(
                     encoded,
                     Some(
-                        wal3::AppendOptions::default()
+                        s3wal::AppendOptions::default()
                             .with_required_fragment_start(loaded.next_write_position),
                     ),
                 )
                 .await;
             match append {
-                Ok(wal3::AppendOutcome::Committed(_)) => {
+                Ok(s3wal::AppendOutcome::Committed(_)) => {
                     self.record_successful_append();
                     let manifest_and_witness = self
                         .writer
                         .manifest_and_witness()
                         .await
-                        .map_err(wal3_error)?;
+                        .map_err(s3wal_error)?;
                     manifest_and_witness.manifest.scrub().map_err(|error| {
                         MetadataError::Corruption(format!(
-                            "invalid wal3 manifest after initialization: {error}"
+                            "invalid s3wal manifest after initialization: {error}"
                         ))
                     })?;
                     return Ok(LoadedState {
@@ -717,18 +710,18 @@ impl Wal3MetadataStore {
                         tail_deltas: Vec::new(),
                     });
                 }
-                Ok(wal3::AppendOutcome::Contended(
-                    wal3::AppendContention::Retryable | wal3::AppendContention::Indeterminate,
+                Ok(s3wal::AppendOutcome::Contended(
+                    s3wal::AppendContention::Retryable | s3wal::AppendContention::Indeterminate,
                 )) => {
                     loaded = self.load_state_at_manifest().await?;
                 }
-                Ok(wal3::AppendOutcome::Contended(wal3::AppendContention::Durable)) => {
+                Ok(s3wal::AppendOutcome::Contended(s3wal::AppendContention::Durable)) => {
                     loaded = self.load_state_at_manifest().await?;
                     if loaded.state.is_none() {
-                        return Err(wal3_error(wal3::Error::LogContentionDurable));
+                        return Err(s3wal_error(s3wal::Error::LogContentionDurable));
                     }
                 }
-                Err(error) => return Err(wal3_error(error)),
+                Err(error) => return Err(s3wal_error(error)),
             }
         }
         let loaded = self.load_state_at_manifest().await?;
@@ -736,7 +729,7 @@ impl Wal3MetadataStore {
             Ok(loaded)
         } else {
             Err(MetadataError::Transient(
-                "wal3 initialization remained contended".to_owned(),
+                "s3wal initialization remained contended".to_owned(),
             ))
         }
     }
@@ -747,7 +740,7 @@ impl Wal3MetadataStore {
     /// essential: a later append must condition on the exact manifest from
     /// which its expected state was derived, rather than observing a newer
     /// tail in a separate read.
-    #[tracing::instrument(name = "state.wal3.load", level = "debug", skip_all)]
+    #[tracing::instrument(name = "state.s3wal.load", level = "debug", skip_all)]
     async fn load_state_at_manifest(&self) -> Result<LoadedState, MetadataError> {
         let reader = self.reader().await?;
         for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
@@ -760,8 +753,8 @@ impl Wal3MetadataStore {
                 .manifest_load_nanos
                 .fetch_add(elapsed_nanos(started), Ordering::Relaxed);
             let manifest = result
-                .map_err(wal3_error)?
-                .ok_or_else(|| MetadataError::Backend("wal3 log is uninitialized".into()))?;
+                .map_err(s3wal_error)?
+                .ok_or_else(|| MetadataError::Backend("s3wal log is uninitialized".into()))?;
             match self.load_state_from_manifest(manifest.clone()).await {
                 Ok(state) => return Ok(state),
                 Err(error) => {
@@ -784,21 +777,10 @@ impl Wal3MetadataStore {
 
     async fn manifest_is_current(
         &self,
-        reader: &Wal3Reader,
-        manifest: &wal3::ManifestAndWitness,
+        reader: &S3WalReader,
+        manifest: &s3wal::ManifestAndWitness,
     ) -> Result<bool, MetadataError> {
-        if matches!(self.storage.as_ref(), chroma_storage::Storage::Local(_)) {
-            // Local test storage has no HEAD implementation and is mutable in
-            // place. Compare a fresh full manifest instead of a cached witness.
-            Ok(reader
-                .manifest_and_witness()
-                .await
-                .map_err(wal3_error)?
-                .as_ref()
-                == Some(manifest))
-        } else {
-            reader.verify(manifest).await.map_err(wal3_error)
-        }
+        reader.verify(manifest).await.map_err(s3wal_error)
     }
 
     async fn pin_state_shards(
@@ -815,7 +797,7 @@ impl Wal3MetadataStore {
             return Ok(None);
         }
         super::DataPinLease::try_acquire(
-            self.pin_store().await?,
+            self.object_shards.pins.clone(),
             super::DataPin {
                 scope: super::PinScope::Metadata,
                 catalog: None,
@@ -829,11 +811,11 @@ impl Wal3MetadataStore {
 
     async fn load_state_from_manifest(
         &self,
-        manifest_and_witness: wal3::ManifestAndWitness,
+        manifest_and_witness: s3wal::ManifestAndWitness,
     ) -> Result<LoadedState, MetadataError> {
         let manifest = &manifest_and_witness.manifest;
         manifest.scrub().map_err(|error| {
-            MetadataError::Corruption(format!("invalid wal3 manifest: {error}"))
+            MetadataError::Corruption(format!("invalid s3wal manifest: {error}"))
         })?;
         let next_write_position = manifest.next_write_timestamp();
         if manifest.fragments.is_empty()
@@ -852,10 +834,10 @@ impl Wal3MetadataStore {
         }
         let Some(latest_offset) = next_write_position.offset().checked_sub(1) else {
             return Err(MetadataError::Corruption(
-                "wal3 manifest has an invalid next write position".to_owned(),
+                "s3wal manifest has an invalid next write position".to_owned(),
             ));
         };
-        let latest_position = wal3::LogPosition::from_offset(latest_offset);
+        let latest_position = s3wal::LogPosition::from_offset(latest_offset);
         let reader = self.reader().await?;
         let tail = self
             .read_record_at(&reader, manifest, latest_position)
@@ -875,7 +857,7 @@ impl Wal3MetadataStore {
             let (base_position, deltas) = decode_delta_record(&tail)?;
             if base_position >= latest_position {
                 return Err(MetadataError::Corruption(
-                    "wal3 delta tail does not reference an older checkpoint".to_owned(),
+                    "s3wal delta tail does not reference an older checkpoint".to_owned(),
                 ));
             }
             let checkpoint = self
@@ -883,7 +865,7 @@ impl Wal3MetadataStore {
                 .await?;
             if !(checkpoint.starts_with(STATE_MAGIC_V3) || checkpoint.starts_with(STATE_MAGIC_V4)) {
                 return Err(MetadataError::Corruption(
-                    "wal3 delta base is not a full checkpoint".to_owned(),
+                    "s3wal delta base is not a full checkpoint".to_owned(),
                 ));
             }
             let checkpoint_bytes = checkpoint.len() as u64;
@@ -904,7 +886,7 @@ impl Wal3MetadataStore {
             (state, checkpoint_bytes, base_position, deltas)
         } else {
             return Err(MetadataError::Corruption(
-                "unknown wal3 tail record format".to_owned(),
+                "unknown s3wal tail record format".to_owned(),
             ));
         };
         self.read_metrics
@@ -922,26 +904,26 @@ impl Wal3MetadataStore {
 
     async fn read_record_at(
         &self,
-        reader: &Wal3Reader,
-        manifest: &wal3::Manifest,
-        position: wal3::LogPosition,
+        reader: &S3WalReader,
+        manifest: &s3wal::Manifest,
+        position: s3wal::LogPosition,
     ) -> Result<Vec<u8>, MetadataError> {
         let mut short_read = false;
         let fragments = reader
             .scan_with_cache(
                 manifest,
                 position,
-                wal3::Limits {
+                s3wal::Limits {
                     max_records: Some(1),
-                    ..wal3::Limits::UNLIMITED
+                    ..s3wal::Limits::UNLIMITED
                 },
                 &mut short_read,
             )
             .await
-            .map_err(wal3_error)?;
+            .map_err(s3wal_error)?;
         if short_read {
             return Err(MetadataError::Corruption(
-                "wal3 exact-record scan was unexpectedly truncated".to_owned(),
+                "s3wal exact-record scan was unexpectedly truncated".to_owned(),
             ));
         }
         let mut result = None;
@@ -954,7 +936,7 @@ impl Wal3MetadataStore {
             {
                 if result.is_some() {
                     return Err(MetadataError::Corruption(
-                        "wal3 record position appears in multiple fragments".to_owned(),
+                        "s3wal record position appears in multiple fragments".to_owned(),
                     ));
                 }
                 result = Some(bytes);
@@ -962,18 +944,18 @@ impl Wal3MetadataStore {
         }
         result.ok_or_else(|| {
             MetadataError::Corruption(format!(
-                "wal3 manifest has no record at position {}",
+                "s3wal manifest has no record at position {}",
                 position.offset()
             ))
         })
     }
 
-    #[tracing::instrument(name = "state.wal3.read_fragment", level = "debug", skip_all)]
+    #[tracing::instrument(name = "state.s3wal.read_fragment", level = "debug", skip_all)]
     async fn read_fragment_entries(
         &self,
-        reader: &Wal3Reader,
-        fragment: &wal3::Fragment,
-    ) -> Result<Vec<(wal3::LogPosition, Vec<u8>)>, MetadataError> {
+        reader: &S3WalReader,
+        fragment: &s3wal::Fragment,
+    ) -> Result<Vec<(s3wal::LogPosition, Vec<u8>)>, MetadataError> {
         self.read_metrics
             .fragment_get_requests
             .fetch_add(1, Ordering::Relaxed);
@@ -982,19 +964,19 @@ impl Wal3MetadataStore {
         self.read_metrics
             .fragment_get_nanos
             .fetch_add(elapsed_nanos(started), Ordering::Relaxed);
-        let fragment_bytes = fragment_result.map_err(wal3_error)?;
+        let fragment_bytes = fragment_result.map_err(s3wal_error)?;
         self.read_metrics
             .fragment_get_bytes
             .fetch_add(fragment_bytes.len() as u64, Ordering::Relaxed);
 
         let started = Instant::now();
         let parse_result = reader
-            .parse_parquet(fragment_bytes.as_slice(), fragment.start)
+            .parse_records(fragment_bytes.as_slice(), fragment.start)
             .await;
         self.read_metrics
-            .parquet_parse_nanos
+            .fragment_parse_nanos
             .fetch_add(elapsed_nanos(started), Ordering::Relaxed);
-        let (setsum, entries, num_bytes, _) = parse_result.map_err(wal3_error)?;
+        let (setsum, entries, num_bytes, _) = parse_result.map_err(s3wal_error)?;
         self.read_metrics
             .fragment_records
             .fetch_add(entries.len() as u64, Ordering::Relaxed);
@@ -1006,19 +988,19 @@ impl Wal3MetadataStore {
             .fetch_add(record_bytes, Ordering::Relaxed);
         if setsum != fragment.setsum {
             return Err(MetadataError::Corruption(format!(
-                "wal3 fragment {} has a mismatched setsum",
+                "s3wal fragment {} has a mismatched setsum",
                 fragment.path
             )));
         }
         if num_bytes != fragment.num_bytes {
             return Err(MetadataError::Corruption(format!(
-                "wal3 fragment {} has a mismatched byte length",
+                "s3wal fragment {} has a mismatched byte length",
                 fragment.path
             )));
         }
         if entries.is_empty() || fragment.limit != fragment.start + entries.len() {
             return Err(MetadataError::Corruption(format!(
-                "wal3 fragment {} has invalid record bounds",
+                "s3wal fragment {} has invalid record bounds",
                 fragment.path
             )));
         }
@@ -1028,7 +1010,7 @@ impl Wal3MetadataStore {
             .any(|(index, (position, _))| *position != fragment.start + index)
         {
             return Err(MetadataError::Corruption(format!(
-                "wal3 fragment {} has non-contiguous record positions",
+                "s3wal fragment {} has non-contiguous record positions",
                 fragment.path
             )));
         }
@@ -1039,7 +1021,7 @@ impl Wal3MetadataStore {
         let base_position = loaded.base_position()?;
         let tail_delta_count = loaded.tail_deltas.len() as u64;
         let state = Arc::new(loaded.state.ok_or_else(|| {
-            MetadataError::Corruption("initialized wal3 log has no state record".to_owned())
+            MetadataError::Corruption("initialized s3wal log has no state record".to_owned())
         })?);
         *self.checkpoint.lock().unwrap() = Some(CachedCheckpoint {
             manifest_and_witness: loaded.manifest_and_witness,
@@ -1074,7 +1056,7 @@ impl Wal3MetadataStore {
     }
 
     fn record_successful_append(&self) {
-        // The single-region S3 wal3 profile publishes one immutable Parquet
+        // The single-region S3 s3wal profile publishes one immutable binary
         // fragment, then advances MANIFEST with one conditional PUT.
         self.read_metrics
             .fragment_put_requests
@@ -1097,35 +1079,35 @@ fn elapsed_nanos(started: Instant) -> u64 {
 
 struct LoadedState {
     state: Option<StateData>,
-    next_write_position: wal3::LogPosition,
-    manifest_and_witness: wal3::ManifestAndWitness,
+    next_write_position: s3wal::LogPosition,
+    manifest_and_witness: s3wal::ManifestAndWitness,
     checkpoint_bytes: u64,
-    base_position: Option<wal3::LogPosition>,
+    base_position: Option<s3wal::LogPosition>,
     tail_deltas: Vec<StateDelta>,
 }
 
 #[derive(Clone)]
 struct CachedCheckpoint {
-    manifest_and_witness: wal3::ManifestAndWitness,
+    manifest_and_witness: s3wal::ManifestAndWitness,
     state: Arc<StateData>,
-    base_position: wal3::LogPosition,
+    base_position: s3wal::LogPosition,
     tail_deltas: Vec<StateDelta>,
 }
 
 impl LoadedState {
-    fn latest_position(&self) -> Result<wal3::LogPosition, MetadataError> {
+    fn latest_position(&self) -> Result<s3wal::LogPosition, MetadataError> {
         self.next_write_position
             .offset()
             .checked_sub(1)
-            .map(wal3::LogPosition::from_offset)
+            .map(s3wal::LogPosition::from_offset)
             .ok_or_else(|| {
-                MetadataError::Corruption("wal3 has an invalid next write position".to_owned())
+                MetadataError::Corruption("s3wal has an invalid next write position".to_owned())
             })
     }
 
-    fn base_position(&self) -> Result<wal3::LogPosition, MetadataError> {
+    fn base_position(&self) -> Result<s3wal::LogPosition, MetadataError> {
         self.base_position.ok_or_else(|| {
-            MetadataError::Corruption("initialized wal3 log has no checkpoint position".to_owned())
+            MetadataError::Corruption("initialized s3wal log has no checkpoint position".to_owned())
         })
     }
 
@@ -1158,7 +1140,7 @@ impl CommitIntent {
 /// A record to append after one loaded log view, and what to cache once it
 /// lands there.
 struct PlannedAppend {
-    required_position: wal3::LogPosition,
+    required_position: s3wal::LogPosition,
     record: Vec<u8>,
     /// The state after the append; a checkpoint record encodes exactly this.
     state: StateData,
@@ -1166,7 +1148,7 @@ struct PlannedAppend {
     tail_deltas: Vec<StateDelta>,
     /// The checkpoint a delta record builds on; `None` for a checkpoint
     /// record, which becomes the base where it lands.
-    delta_base: Option<wal3::LogPosition>,
+    delta_base: Option<s3wal::LogPosition>,
     checkpoint_bytes: u64,
 }
 
@@ -1242,13 +1224,13 @@ impl StateData {
 }
 
 #[derive(Clone)]
-struct Wal3Snapshot {
+struct S3WalSnapshot {
     state: Arc<StateData>,
     shards: ObjectShardStorage,
 }
 
 #[async_trait]
-impl MetadataSnapshot for Wal3Snapshot {
+impl MetadataSnapshot for S3WalSnapshot {
     fn revision(&self) -> RepositoryRevision {
         self.state.revision
     }
@@ -1402,12 +1384,9 @@ impl MetadataSnapshot for Wal3Snapshot {
 }
 
 #[async_trait]
-impl MetadataStore for Wal3MetadataStore {
+impl MetadataStore for S3WalMetadataStore {
     async fn pin_store(&self) -> Result<Arc<dyn super::PinStore>, MetadataError> {
-        Ok(super::pins::chroma_pin_store(
-            self.storage.clone(),
-            format!("{}/online-pins-v1", self.prefix),
-        ))
+        Ok(self.object_shards.pins.clone())
     }
     async fn try_collection_lease(&self) -> Result<Option<super::RepositoryLease>, MetadataError> {
         if self.is_coordination {
@@ -1424,26 +1403,12 @@ impl MetadataStore for Wal3MetadataStore {
         name = "state.snapshot",
         level = "debug",
         skip_all,
-        fields(backend = "wal3")
+        fields(backend = "s3wal")
     )]
     async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
         let _refresh_guard = self.snapshot_refresh_lock.lock().await;
         let cached = self.checkpoint.lock().unwrap().clone();
         if let Some(cached) = cached {
-            // Local test storage is mutable in place, so an unchanged manifest
-            // cannot prove its fragment is unchanged. Reload it to preserve
-            // snapshot's corruption detection. Object-store fragments are
-            // immutable after publication and can use the manifest witness.
-            if matches!(self.storage.as_ref(), chroma_storage::Storage::Local(_)) {
-                self.read_metrics
-                    .checkpoint_cache_misses
-                    .fetch_add(1, Ordering::Relaxed);
-                let state = self.cache_loaded(self.load_state_at_manifest().await?)?;
-                return Ok(Arc::new(Wal3Snapshot {
-                    state,
-                    shards: self.object_shards.clone(),
-                }));
-            }
             let reader = self.reader().await?;
             // Verify the cached witness without loading the manifest body.
             // A changed witness requires a subsequent strong manifest load.
@@ -1460,8 +1425,8 @@ impl MetadataStore for Wal3MetadataStore {
                     self.read_metrics
                         .checkpoint_cache_hits
                         .fetch_add(1, Ordering::Relaxed);
-                    tracing::debug!(revision = %cached.state.revision, cache = "hit", "WAL3 snapshot opened");
-                    return Ok(Arc::new(Wal3Snapshot {
+                    tracing::debug!(revision = %cached.state.revision, cache = "hit", "s3wal snapshot opened");
+                    return Ok(Arc::new(S3WalSnapshot {
                         state: cached.state,
                         shards: self.object_shards.clone(),
                     }));
@@ -1471,8 +1436,8 @@ impl MetadataStore for Wal3MetadataStore {
                         .checkpoint_cache_misses
                         .fetch_add(1, Ordering::Relaxed);
                     let state = self.cache_loaded(self.load_state_at_manifest().await?)?;
-                    tracing::debug!(revision = %state.revision, cache = "refresh", "WAL3 snapshot opened");
-                    return Ok(Arc::new(Wal3Snapshot {
+                    tracing::debug!(revision = %state.revision, cache = "refresh", "s3wal snapshot opened");
+                    return Ok(Arc::new(S3WalSnapshot {
                         state,
                         shards: self.object_shards.clone(),
                     }));
@@ -1484,7 +1449,7 @@ impl MetadataStore for Wal3MetadataStore {
             .checkpoint_cache_misses
             .fetch_add(1, Ordering::Relaxed);
         let state = self.cache_loaded(self.load_state_at_manifest().await?)?;
-        Ok(Arc::new(Wal3Snapshot {
+        Ok(Arc::new(S3WalSnapshot {
             state,
             shards: self.object_shards.clone(),
         }))
@@ -1494,7 +1459,7 @@ impl MetadataStore for Wal3MetadataStore {
         name = "state.commit",
         skip_all,
         fields(
-            backend = "wal3",
+            backend = "s3wal",
             expected_revision = %expected,
             objects = mutation.objects.len(),
             root_changes = mutation.roots.len(),
@@ -1515,7 +1480,7 @@ impl MetadataStore for Wal3MetadataStore {
         let expected = *expected;
         // Retain the commit mutex in the task even if its caller is cancelled.
         // Repository hold cleanup waits for this task before releasing admission.
-        super::run_lease_task("WAL3 commit", |send| async move {
+        super::run_lease_task("s3wal commit", |send| async move {
             let _guard = guard;
             let result = store.commit_unlocked(&expected, mutation).await;
             drop(send.send(result));
@@ -1525,22 +1490,19 @@ impl MetadataStore for Wal3MetadataStore {
     }
 }
 
-impl Wal3MetadataStore {
+impl S3WalMetadataStore {
     async fn commit_unlocked(
         &self,
         expected: &RepositoryRevision,
         mutation: MetadataMutation,
     ) -> Result<CommitResult, MetadataError> {
         let retained = mutation.retained_objects.clone();
-        let cached = if matches!(self.storage.as_ref(), chroma_storage::Storage::Local(_)) {
-            None
-        } else {
-            self.checkpoint
-                .lock()
-                .unwrap()
-                .clone()
-                .filter(|cached| cached.state.revision == *expected)
-        };
+        let cached = self
+            .checkpoint
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|cached| cached.state.revision == *expected);
         let loaded = match cached {
             Some(cached) => LoadedState {
                 state: Some(cached.state.as_ref().clone()),
@@ -1557,7 +1519,7 @@ impl Wal3MetadataStore {
     }
 
     #[tracing::instrument(
-        name = "state.wal3.commit_loaded",
+        name = "state.s3wal.commit_loaded",
         skip_all,
         fields(expected_revision = %expected, collection = retained.is_some())
     )]
@@ -1573,7 +1535,7 @@ impl Wal3MetadataStore {
         // commit settles, because a checkpoint record may reference them.
         let mut read_pins = Vec::from_iter(read_pin);
         let current = view.state.take().ok_or_else(|| {
-            MetadataError::Corruption("initialized wal3 log has no state record".to_owned())
+            MetadataError::Corruption("initialized s3wal log has no state record".to_owned())
         })?;
         let collection = retained.is_some();
         // Collection materializes replacement shards while applying its exact
@@ -1616,23 +1578,23 @@ impl Wal3MetadataStore {
                     .append_with_options_outcome(
                         plan.record.clone(),
                         Some(
-                            wal3::AppendOptions::default()
+                            s3wal::AppendOptions::default()
                                 .with_required_fragment_start(plan.required_position),
                         ),
                     )
                     .await
                 {
-                    Ok(wal3::AppendOutcome::Committed(_)) => {
-                        tracing::debug!(attempt = attempt + 1, "WAL3 append committed");
+                    Ok(s3wal::AppendOutcome::Committed(_)) => {
+                        tracing::debug!(attempt = attempt + 1, "s3wal append committed");
                         self.record_successful_append();
                         let manifest_and_witness = self
                             .writer
                             .manifest_and_witness()
                             .await
-                            .map_err(wal3_error)?;
+                            .map_err(s3wal_error)?;
                         manifest_and_witness.manifest.scrub().map_err(|error| {
                             MetadataError::Corruption(format!(
-                                "invalid wal3 manifest after commit: {error}"
+                                "invalid s3wal manifest after commit: {error}"
                             ))
                         })?;
                         // The record landed at the position required by its
@@ -1653,17 +1615,17 @@ impl Wal3MetadataStore {
                         })?;
                         return Ok(result);
                     }
-                    Ok(wal3::AppendOutcome::Contended(contention)) => {
+                    Ok(s3wal::AppendOutcome::Contended(contention)) => {
                         match contention {
-                            wal3::AppendContention::Indeterminate => tracing::warn!(
+                            s3wal::AppendContention::Indeterminate => tracing::warn!(
                                 attempt = attempt + 1,
                                 ?contention,
-                                "reconciling WAL3 append contention"
+                                "reconciling s3wal append contention"
                             ),
                             _ => tracing::debug!(
                                 attempt = attempt + 1,
                                 ?contention,
-                                "reconciling WAL3 append contention"
+                                "reconciling s3wal append contention"
                             ),
                         }
                         let Some(reloaded) = reconcile_contention(
@@ -1676,16 +1638,16 @@ impl Wal3MetadataStore {
                             return Ok(result);
                         };
                         match contention {
-                            wal3::AppendContention::Retryable => {}
-                            wal3::AppendContention::Indeterminate => {
+                            s3wal::AppendContention::Retryable => {}
+                            s3wal::AppendContention::Indeterminate => {
                                 return Err(MetadataError::Backend(
-                                    "wal3 could not determine whether the contended commit became durable"
+                                    "s3wal could not determine whether the contended commit became durable"
                                         .to_owned(),
                                 ));
                             }
-                            wal3::AppendContention::Durable => {
+                            s3wal::AppendContention::Durable => {
                                 return Err(MetadataError::Backend(
-                                    "wal3 reported a durable commit that is absent from the stable manifest"
+                                    "s3wal reported a durable commit that is absent from the stable manifest"
                                         .to_owned(),
                                 ));
                             }
@@ -1707,7 +1669,7 @@ impl Wal3MetadataStore {
                                 CommitIntent::Delta(delta) => {
                                     let mut state = view.state.take().ok_or_else(|| {
                                         MetadataError::Corruption(
-                                            "initialized wal3 log has no state record".to_owned(),
+                                            "initialized s3wal log has no state record".to_owned(),
                                         )
                                     })?;
                                     apply_delta(&self.object_shards, &mut state, delta).await?;
@@ -1724,11 +1686,11 @@ impl Wal3MetadataStore {
                         let delay_ms = 1_u64 << attempt.min(6);
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
-                    Err(error) => return Err(wal3_error(error)),
+                    Err(error) => return Err(s3wal_error(error)),
                 }
             }
             Err(MetadataError::Transient(format!(
-                "wal3 commit remained contended after {MAX_COMMIT_CONTENTION_ATTEMPTS} attempts"
+                "s3wal commit remained contended after {MAX_COMMIT_CONTENTION_ATTEMPTS} attempts"
             )))
         }
         .await;
@@ -1754,7 +1716,7 @@ impl Wal3MetadataStore {
     ) -> Result<(LoadedState, Option<super::DataPinLease>), MetadataError> {
         for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
             let state = loaded.state.as_ref().ok_or_else(|| {
-                MetadataError::Corruption("initialized wal3 log has no state record".into())
+                MetadataError::Corruption("initialized s3wal log has no state record".into())
             })?;
             if state.revision != expected {
                 return Err(MetadataError::StaleRevision {
@@ -1801,7 +1763,7 @@ impl Wal3MetadataStore {
         view: &mut LoadedState,
         next: StateData,
         intent: &CommitIntent,
-        checkpoint_lease: &mut Option<super::wal3_shard::ShardBarrierLease>,
+        checkpoint_lease: &mut Option<super::s3wal_shard::ShardBarrierLease>,
     ) -> Result<PlannedAppend, MetadataError> {
         // Collection is an exact replacement and must not retain or republish
         // pre-collection additions from the old cumulative tail.
@@ -1837,17 +1799,17 @@ impl Wal3MetadataStore {
 /// `Some` is the unchanged logical revision on which a retry may be planned.
 /// A conflicting revision or lost checkpoint barrier prevents retry.
 async fn reconcile_contention(
-    store: &Wal3MetadataStore,
+    store: &S3WalMetadataStore,
     expected: RepositoryRevision,
     committed: RepositoryRevision,
-    checkpoint_lease: Option<&super::wal3_shard::ShardBarrierLease>,
+    checkpoint_lease: Option<&super::s3wal_shard::ShardBarrierLease>,
 ) -> Result<Option<LoadedState>, MetadataError> {
     let loaded = store.load_state_at_manifest().await?;
     let actual = loaded
         .state
         .as_ref()
         .ok_or_else(|| {
-            MetadataError::Corruption("wal3 contention left no state record".to_owned())
+            MetadataError::Corruption("s3wal contention left no state record".to_owned())
         })?
         .revision;
     if actual == committed {
@@ -1899,7 +1861,7 @@ async fn apply_mutation(
         if dense_retention {
             state = compact_state_objects(shards, &state).await?;
         }
-        let mut roots = Wal3Snapshot {
+        let mut roots = S3WalSnapshot {
             state: Arc::new(state.clone()),
             shards: shards.clone(),
         }
@@ -2182,7 +2144,7 @@ async fn apply_delta(
 ) -> Result<(), MetadataError> {
     if state.revision != delta.expected || delta.revision == delta.expected {
         return Err(MetadataError::Corruption(
-            "wal3 delta revision chain is invalid".to_owned(),
+            "s3wal delta revision chain is invalid".to_owned(),
         ));
     }
     let generation = next_generation(state.generation)?;
@@ -2191,7 +2153,7 @@ async fn apply_delta(
             Some((existing, _, _)) if existing == *record => {}
             Some(_) => {
                 return Err(MetadataError::Corruption(format!(
-                    "wal3 delta changes immutable object {}",
+                    "s3wal delta changes immutable object {}",
                     record.key()
                 )));
             }
@@ -2232,7 +2194,7 @@ async fn apply_delta(
             Some((_, true, _)) => {}
             None => {
                 return Err(MetadataError::Corruption(format!(
-                    "wal3 delta validates missing object {key}"
+                    "s3wal delta validates missing object {key}"
                 )));
             }
         }
@@ -2240,13 +2202,13 @@ async fn apply_delta(
     validate_root_closures_sharded(shards, state, &newly_named, &newly_validated)
         .await
         .map_err(|error| {
-            MetadataError::Corruption(format!("invalid wal3 delta closure: {error}"))
+            MetadataError::Corruption(format!("invalid s3wal delta closure: {error}"))
         })?;
     state.validated.extend(actual_newly_validated);
     if let Some(payload_catalog) = &delta.payload_catalog {
         if payload_catalog.is_empty() || payload_catalog.len() > MAX_PAYLOAD_CATALOG_BYTES {
             return Err(MetadataError::Corruption(
-                "wal3 delta has an invalid payload catalog".to_owned(),
+                "s3wal delta has an invalid payload catalog".to_owned(),
             ));
         }
         state.payload_catalog.clone_from(payload_catalog);
@@ -2562,7 +2524,7 @@ async fn push_object_shard_entry(
 
 fn append_object_shard_reference(
     map: &mut StateShardMap,
-    reference: super::wal3_shard::ObjectShardRef,
+    reference: super::s3wal_shard::ObjectShardRef,
 ) {
     map.object_count = map.object_count.saturating_add(reference.entries);
     map.validated_count = map.validated_count.saturating_add(reference.validated);
@@ -2607,7 +2569,7 @@ async fn push_root_shard_entry(
 
 fn append_root_shard_reference(
     map: &mut StateShardMap,
-    reference: super::wal3_shard::RootShardRef,
+    reference: super::s3wal_shard::RootShardRef,
 ) {
     map.root_count = map.root_count.saturating_add(reference.entries);
     map.roots.push(reference);
@@ -2643,7 +2605,10 @@ fn take_commit_tail(tail: &mut Vec<StateDelta>, delta: Option<StateDelta>) -> Ve
 }
 
 /// Only serialize tails that could be appended without a full checkpoint.
-fn encode_commit_delta(base_position: wal3::LogPosition, deltas: &[StateDelta]) -> Option<Vec<u8>> {
+fn encode_commit_delta(
+    base_position: s3wal::LogPosition,
+    deltas: &[StateDelta],
+) -> Option<Vec<u8>> {
     if deltas.is_empty() || deltas.len() > MAX_TAIL_DELTAS {
         return None;
     }
@@ -2651,7 +2616,7 @@ fn encode_commit_delta(base_position: wal3::LogPosition, deltas: &[StateDelta]) 
     (record.len() <= MAX_DELTA_RECORD_BYTES).then_some(record)
 }
 
-fn encode_delta_record(base_position: wal3::LogPosition, deltas: &[StateDelta]) -> Vec<u8> {
+fn encode_delta_record(base_position: s3wal::LogPosition, deltas: &[StateDelta]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(DELTA_MAGIC_V1);
     out.extend_from_slice(&base_position.offset().to_le_bytes());
@@ -2695,24 +2660,24 @@ fn encode_root_change(change: &RootChange) -> Vec<u8> {
 
 fn decode_delta_record(
     bytes: &[u8],
-) -> Result<(wal3::LogPosition, Vec<StateDelta>), MetadataError> {
+) -> Result<(s3wal::LogPosition, Vec<StateDelta>), MetadataError> {
     if bytes.len() > MAX_DELTA_RECORD_BYTES {
         return Err(MetadataError::Corruption(format!(
-            "wal3 delta record has {} bytes, limit is {MAX_DELTA_RECORD_BYTES}",
+            "s3wal delta record has {} bytes, limit is {MAX_DELTA_RECORD_BYTES}",
             bytes.len()
         )));
     }
     let mut input = Input::new(bytes);
     if input.take(DELTA_MAGIC_V1.len())? != DELTA_MAGIC_V1 {
         return Err(MetadataError::Corruption(
-            "unknown wal3 delta record format".to_owned(),
+            "unknown s3wal delta record format".to_owned(),
         ));
     }
-    let base_position = wal3::LogPosition::from_offset(input.u64()?);
+    let base_position = s3wal::LogPosition::from_offset(input.u64()?);
     let entries = input.entries()?;
     if entries.is_empty() || entries.len() > MAX_TAIL_DELTAS {
         return Err(MetadataError::Corruption(format!(
-            "wal3 delta tail has {} entries, expected 1..={MAX_TAIL_DELTAS}",
+            "s3wal delta tail has {} entries, expected 1..={MAX_TAIL_DELTAS}",
             entries.len()
         )));
     }
@@ -2732,14 +2697,14 @@ fn decode_delta(bytes: &[u8]) -> Result<StateDelta, MetadataError> {
     let mut previous_object = None;
     for entry in input.entries()? {
         let record = ObjectRecord::decode(entry).map_err(|error| {
-            MetadataError::Corruption(format!("invalid wal3 delta object record: {error}"))
+            MetadataError::Corruption(format!("invalid s3wal delta object record: {error}"))
         })?;
         if previous_object
             .as_ref()
             .is_some_and(|key| key >= record.key())
         {
             return Err(MetadataError::Corruption(
-                "wal3 delta objects are not strictly ordered".to_owned(),
+                "s3wal delta objects are not strictly ordered".to_owned(),
             ));
         }
         previous_object = Some(record.key().clone());
@@ -2754,7 +2719,7 @@ fn decode_delta(bytes: &[u8]) -> Result<StateDelta, MetadataError> {
             .is_some_and(|name: &RootName| name >= change.name())
         {
             return Err(MetadataError::Corruption(
-                "wal3 delta root changes are not strictly ordered".to_owned(),
+                "s3wal delta root changes are not strictly ordered".to_owned(),
             ));
         }
         previous_root = Some(change.name().clone());
@@ -2763,11 +2728,11 @@ fn decode_delta(bytes: &[u8]) -> Result<StateDelta, MetadataError> {
     let mut validated = Vec::new();
     for entry in input.entries()? {
         let key = ObjectKey::decode(entry).map_err(|error| {
-            MetadataError::Corruption(format!("invalid wal3 delta validation key: {error}"))
+            MetadataError::Corruption(format!("invalid s3wal delta validation key: {error}"))
         })?;
         if validated.last().is_some_and(|previous| previous >= &key) {
             return Err(MetadataError::Corruption(
-                "wal3 delta validation keys are not strictly ordered".to_owned(),
+                "s3wal delta validation keys are not strictly ordered".to_owned(),
             ));
         }
         validated.push(key);
@@ -2776,18 +2741,18 @@ fn decode_delta(bytes: &[u8]) -> Result<StateDelta, MetadataError> {
         0 => None,
         1 => {
             let len = usize::try_from(input.u64()?).map_err(|_| {
-                MetadataError::Corruption("wal3 delta payload catalog is too large".to_owned())
+                MetadataError::Corruption("s3wal delta payload catalog is too large".to_owned())
             })?;
             if len == 0 || len > MAX_PAYLOAD_CATALOG_BYTES {
                 return Err(MetadataError::Corruption(
-                    "wal3 delta has an invalid payload catalog".to_owned(),
+                    "s3wal delta has an invalid payload catalog".to_owned(),
                 ));
             }
             Some(input.take(len)?.to_vec())
         }
         _ => {
             return Err(MetadataError::Corruption(
-                "wal3 delta has an invalid payload catalog tag".to_owned(),
+                "s3wal delta has an invalid payload catalog tag".to_owned(),
             ));
         }
     };
@@ -2807,20 +2772,20 @@ fn decode_root_change(bytes: &[u8]) -> Result<RootChange, MetadataError> {
     let tag = input.u8()?;
     let name_bytes = input.bytes()?;
     let name = std::str::from_utf8(name_bytes)
-        .map_err(|_| MetadataError::Corruption("wal3 delta root name is not UTF-8".to_owned()))?;
+        .map_err(|_| MetadataError::Corruption("s3wal delta root name is not UTF-8".to_owned()))?;
     let name = RootName::try_from(name)
-        .map_err(|error| MetadataError::Corruption(format!("invalid wal3 delta root: {error}")))?;
+        .map_err(|error| MetadataError::Corruption(format!("invalid s3wal delta root: {error}")))?;
     let change = match tag {
         0 => RootChange::Remove { name },
         1 => {
             let target = ObjectKey::decode(input.bytes()?).map_err(|error| {
-                MetadataError::Corruption(format!("invalid wal3 delta root target: {error}"))
+                MetadataError::Corruption(format!("invalid s3wal delta root target: {error}"))
             })?;
             RootChange::Set { name, target }
         }
         _ => {
             return Err(MetadataError::Corruption(
-                "wal3 delta has an invalid root-change tag".to_owned(),
+                "s3wal delta has an invalid root-change tag".to_owned(),
             ));
         }
     };
@@ -2865,7 +2830,7 @@ fn decode_state(bytes: &[u8]) -> Result<StateData, MetadataError> {
     let magic = input.take(STATE_MAGIC_V3.len())?;
     if magic != STATE_MAGIC_V3 && magic != STATE_MAGIC_V4 {
         return Err(MetadataError::Corruption(
-            "unknown wal3 state record format".to_owned(),
+            "unknown s3wal state record format".to_owned(),
         ));
     }
     let revision = RepositoryRevision::from_bytes(input.take(32)?.try_into().expect("exact width"));
@@ -2910,10 +2875,10 @@ impl<'a> Input<'a> {
         Self {
             reader: crate::binary::Reader::new(bytes, |error| {
                 let message = match error {
-                    crate::binary::ReadError::UnexpectedEof => "truncated wal3 state record",
-                    crate::binary::ReadError::LengthOverflow => "wal3 byte string is too large",
+                    crate::binary::ReadError::UnexpectedEof => "truncated s3wal state record",
+                    crate::binary::ReadError::LengthOverflow => "s3wal byte string is too large",
                     crate::binary::ReadError::TrailingBytes => {
-                        "trailing bytes in wal3 state record"
+                        "trailing bytes in s3wal state record"
                     }
                 };
                 MetadataError::Corruption(message.to_owned())
@@ -2939,17 +2904,17 @@ impl<'a> Input<'a> {
 
     fn entries(&mut self) -> Result<Vec<&'a [u8]>, MetadataError> {
         let count = usize::try_from(self.u64()?).map_err(|_| {
-            MetadataError::Corruption("wal3 state entry count overflows usize".to_owned())
+            MetadataError::Corruption("s3wal state entry count overflows usize".to_owned())
         })?;
         if count > self.reader.remaining() / 8 {
             return Err(MetadataError::Corruption(
-                "wal3 state entry count exceeds remaining bytes".to_owned(),
+                "s3wal state entry count exceeds remaining bytes".to_owned(),
             ));
         }
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
             let len = usize::try_from(self.u64()?).map_err(|_| {
-                MetadataError::Corruption("wal3 state entry length overflows usize".to_owned())
+                MetadataError::Corruption("s3wal state entry length overflows usize".to_owned())
             })?;
             entries.push(self.take(len)?);
         }
@@ -2961,31 +2926,24 @@ impl<'a> Input<'a> {
     }
 }
 
-fn wal3_error(error: wal3::Error) -> MetadataError {
+fn s3wal_error(error: s3wal::Error) -> MetadataError {
     match error {
-        wal3::Error::Backoff | wal3::Error::LogContentionRetry => {
-            MetadataError::Transient(format!("wal3: {error}"))
+        s3wal::Error::Backoff | s3wal::Error::LogContentionRetry => {
+            MetadataError::Transient(format!("s3wal: {error}"))
         }
-        wal3::Error::StorageError(ref storage)
-            if matches!(storage.as_ref(), chroma_storage::StorageError::Backoff) =>
-        {
-            MetadataError::Transient(format!("wal3: {error}"))
-        }
-        wal3::Error::CorruptManifest(_)
-        | wal3::Error::CorruptFragment(_)
-        | wal3::Error::CorruptCursor(_)
-        | wal3::Error::CorruptGarbage(_)
-        | wal3::Error::ScrubError(_)
-        | wal3::Error::ParquetError(_) => MetadataError::Corruption(format!("wal3: {error}")),
-        error => MetadataError::Backend(format!("wal3: {error}")),
+        s3wal::Error::CorruptManifest(_)
+        | s3wal::Error::CorruptFragment(_)
+        | s3wal::Error::CorruptCursor(_)
+        | s3wal::Error::CorruptGarbage(_)
+        | s3wal::Error::ScrubError(_) => MetadataError::Corruption(format!("s3wal: {error}")),
+        error => MetadataError::Backend(format!("s3wal: {error}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    include!("wal3/coordination_tests.rs");
+    include!("s3wal/coordination_tests.rs");
     use super::*;
-    use crate::object_store::ObjectStore;
     use futures::TryStreamExt;
     use std::io::{Cursor, Read, Seek, SeekFrom, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -3052,23 +3010,21 @@ mod tests {
     }
 
     #[test]
-    fn wal3_errors_preserve_retry_and_corruption_semantics() {
+    fn s3wal_errors_preserve_retry_and_corruption_semantics() {
         assert!(matches!(
-            wal3_error(wal3::Error::Backoff),
+            s3wal_error(s3wal::Error::Backoff),
             MetadataError::Transient(_)
         ));
         assert!(matches!(
-            wal3_error(wal3::Error::StorageError(Arc::new(
-                chroma_storage::StorageError::Backoff,
-            ))),
+            s3wal_error(s3wal::Error::LogContentionRetry),
             MetadataError::Transient(_)
         ));
         assert!(matches!(
-            wal3_error(wal3::Error::CorruptManifest("bad checksum".to_owned())),
+            s3wal_error(s3wal::Error::CorruptManifest("bad checksum".to_owned())),
             MetadataError::Corruption(_)
         ));
         assert!(matches!(
-            wal3_error(wal3::Error::LogContentionFailure),
+            s3wal_error(s3wal::Error::LogContentionFailure),
             MetadataError::Backend(_)
         ));
     }
@@ -3140,8 +3096,6 @@ mod tests {
                 .arg(address.to_string())
                 .arg("--console-address")
                 .arg(console_address.to_string())
-                // Chroma's public S3 test client uses these MinIO-compatible
-                // credentials for its localhost endpoint.
                 .env("RUSTFS_ACCESS_KEY", "minio")
                 .env("RUSTFS_SECRET_KEY", "minio123")
                 .env("RUSTFS_OBS_LOG_STDOUT_ENABLED", "true")
@@ -3191,9 +3145,7 @@ mod tests {
         }
     }
 
-    async fn rustfs_storage(rustfs: &Rustfs) -> Arc<chroma_storage::Storage> {
-        use chroma_config::Configurable;
-
+    async fn rustfs_storage(rustfs: &Rustfs) -> Arc<dyn object_store::ObjectStore> {
         let bucket = "casita-test";
         let credentials = aws_sdk_s3::config::Credentials::new(
             "minio",
@@ -3216,49 +3168,31 @@ mod tests {
             .await
             .unwrap();
 
-        let config = chroma_storage::config::StorageConfig::S3(chroma_storage::S3StorageConfig {
-            bucket: bucket.to_owned(),
-            credentials: chroma_storage::S3CredentialsConfig::Explicit {
-                access_key_id: "minio".to_owned(),
-                secret_access_key: "minio123".to_owned(),
-                session_token: None,
-                custom_endpoint: Some(rustfs.endpoint()),
-                region: "us-east-1".to_owned(),
-            },
-            ..Default::default()
-        });
-        let storage = chroma_storage::S3Storage::try_from_config(
-            &config,
-            &chroma_config::registry::Registry::default(),
+        Arc::new(
+            object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name(bucket)
+                .with_access_key_id("minio")
+                .with_secret_access_key("minio123")
+                .with_region("us-east-1")
+                .with_endpoint(rustfs.endpoint())
+                .with_allow_http(true)
+                .with_checksum_algorithm(object_store::aws::Checksum::SHA256)
+                .build()
+                .unwrap(),
         )
-        .await
-        .unwrap();
-        Arc::new(chroma_storage::Storage::S3(storage))
     }
 
     async fn rustfs_repository(
-        storage: Arc<chroma_storage::Storage>,
-        bucket: &str,
-        endpoint: &str,
+        storage: Arc<dyn object_store::ObjectStore>,
         prefix: &str,
         writer: &str,
-    ) -> crate::repository::Repository<crate::ChunkedBlobStore, Wal3MetadataStore> {
-        let objects = crate::object_store::aws::AmazonS3Builder::new()
-            .with_bucket_name(bucket)
-            .with_access_key_id("minio")
-            .with_secret_access_key("minio123")
-            .with_region("us-east-1")
-            .with_endpoint(endpoint)
-            .with_allow_http(true)
-            .with_checksum_algorithm(crate::object_store::aws::Checksum::SHA256)
-            .build()
-            .unwrap();
-        let state = Wal3MetadataStore::open(storage, format!("{prefix}/state"), writer)
+    ) -> crate::repository::Repository<crate::ChunkedBlobStore, S3WalMetadataStore> {
+        let state = S3WalMetadataStore::open(storage.clone(), format!("{prefix}/state"), writer)
             .await
             .unwrap();
         let snapshot = state.opened_snapshot();
         let payloads = crate::ChunkedBlobStore::packed_with_catalog(
-            Arc::new(objects),
+            storage,
             crate::object_store::path::Path::from(format!("{prefix}/payloads")),
             crate::blob::DEFAULT_AVG_CHUNK_SIZE,
             crate::PackOptions {
@@ -3305,7 +3239,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let state =
-            Wal3MetadataStore::open(rustfs_storage(&rustfs).await, "recovery/state", "recoverer")
+            S3WalMetadataStore::open(rustfs_storage(&rustfs).await, "recovery/state", "recoverer")
                 .await
                 .unwrap();
         super::super::tests::assert_exact_collection_recovery(state).await;
@@ -3315,7 +3249,7 @@ mod tests {
     async fn remote_online_snapshot_excludes_future_garbage() {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
-        let state = Wal3MetadataStore::open(
+        let state = S3WalMetadataStore::open(
             rustfs_storage(&rustfs).await,
             "snapshot-birth/state",
             "reader",
@@ -3327,11 +3261,8 @@ mod tests {
 
     #[tokio::test]
     async fn wal_snapshot_generations_survive_replay_and_checkpoint() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let state = Wal3MetadataStore::open(storage.clone(), "births", "writer")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let state = S3WalMetadataStore::open(storage.clone(), "births", "writer")
             .await
             .unwrap();
         super::super::tests::assert_snapshot_generations(&state).await;
@@ -3344,7 +3275,7 @@ mod tests {
             .unwrap();
         drop(before);
         for index in 0..=MAX_TAIL_DELTAS {
-            let reopened = Wal3MetadataStore::open(storage.clone(), "births", "reader")
+            let reopened = S3WalMetadataStore::open(storage.clone(), "births", "reader")
                 .await
                 .unwrap();
             let snapshot = reopened.snapshot().await.unwrap();
@@ -3460,7 +3391,7 @@ mod tests {
             });
             state.revision = revision;
         }
-        let encoded = encode_delta_record(wal3::LogPosition::from_offset(7), &deltas);
+        let encoded = encode_delta_record(s3wal::LogPosition::from_offset(7), &deltas);
         let (base, decoded) = decode_delta_record(&encoded).unwrap();
 
         assert_eq!(base.offset(), 7);
@@ -3483,11 +3414,8 @@ mod tests {
             validated: vec![missing],
             payload_catalog: None,
         };
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let shards = ObjectShardStorage::new(storage, "state".to_owned(), 1024);
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let shards = ObjectShardStorage::new(storage, "state".into(), 1024);
         assert!(matches!(
             apply_delta(&shards, &mut state, &delta).await,
             Err(MetadataError::Corruption(_))
@@ -3496,11 +3424,8 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_rewrites_only_the_object_shard_touched_by_an_insert() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let writer = ObjectShardStorage::new(storage.clone(), "state".to_owned(), 0);
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let writer = ObjectShardStorage::new(storage.clone(), "state".into(), 0);
         let groups = [
             (0..10).map(|index| index * 2).collect::<Vec<_>>(),
             (10..20).map(|index| index * 2).collect::<Vec<_>>(),
@@ -3524,7 +3449,7 @@ mod tests {
         state.births.insert(inserted_key.clone(), state.generation);
         state.objects.insert(inserted_key.clone(), inserted);
 
-        let compactor = ObjectShardStorage::new(storage, "state".to_owned(), 0);
+        let compactor = ObjectShardStorage::new(storage, "state".into(), 0);
         let compacted = compact_state_objects(&compactor, &state).await.unwrap();
         let stats = compactor.stats();
         assert_eq!(stats.get_requests, 1);
@@ -3545,11 +3470,8 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_rewrites_only_the_root_shard_touched_by_a_change() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let writer = ObjectShardStorage::new(storage.clone(), "state".to_owned(), 0);
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let writer = ObjectShardStorage::new(storage.clone(), "state".into(), 0);
         let mut map = StateShardMap::default();
         for group in 0..3_u32 {
             let roots = (0..10_u32)
@@ -3575,7 +3497,7 @@ mod tests {
             .roots
             .insert(changed_name.clone(), Some(changed_target.clone()));
 
-        let compactor = ObjectShardStorage::new(storage, "state".to_owned(), 0);
+        let compactor = ObjectShardStorage::new(storage, "state".into(), 0);
         let compacted = compact_state_objects(&compactor, &state).await.unwrap();
         let stats = compactor.stats();
         assert_eq!(stats.get_requests, 1);
@@ -3596,17 +3518,14 @@ mod tests {
 
     #[tokio::test]
     async fn simulated_500_tb_clean_checkpoint_performs_zero_shard_io() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let shards = ObjectShardStorage::new(storage, "state".to_owned(), 0);
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let shards = ObjectShardStorage::new(storage, "state".into(), 0);
         let mut map = StateShardMap::default();
         for index in 0..50_000_u32 {
             let key = logical_record(index).key().clone();
             append_object_shard_reference(
                 &mut map,
-                crate::metadata::wal3_shard::ObjectShardRef {
+                crate::metadata::s3wal_shard::ObjectShardRef {
                     first: key.clone(),
                     last: key,
                     digest: crate::Digest::from(*blake3::hash(&index.to_le_bytes()).as_bytes()),
@@ -3628,11 +3547,8 @@ mod tests {
 
     #[tokio::test]
     async fn no_op_collection_validates_but_reuses_every_object_shard() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let writer = ObjectShardStorage::new(storage.clone(), "state".to_owned(), 0);
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let writer = ObjectShardStorage::new(storage.clone(), "state".into(), 0);
         let mut map = StateShardMap::default();
         let mut retained = BTreeSet::new();
         let mut total_bytes = 0_usize;
@@ -3654,7 +3570,7 @@ mod tests {
         let original = state.base_objects.clone();
         let mutation = MetadataMutation::install_retained_objects(retained);
         let retained_source = mutation.retained_objects().unwrap().clone();
-        let reader = ObjectShardStorage::new(storage, "state".to_owned(), total_bytes * 2);
+        let reader = ObjectShardStorage::new(storage, "state".into(), total_bytes * 2);
 
         let (collected, result) =
             apply_mutation(&reader, state, mutation, Some(retained_source), None)
@@ -3669,11 +3585,8 @@ mod tests {
 
     #[tokio::test]
     async fn dense_collection_puts_only_the_shard_containing_a_deletion() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let writer = ObjectShardStorage::new(storage.clone(), "state".to_owned(), 0);
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let writer = ObjectShardStorage::new(storage.clone(), "state".into(), 0);
         let mut map = StateShardMap::default();
         let mut retained = BTreeSet::new();
         let mut total_bytes = 0_usize;
@@ -3696,7 +3609,7 @@ mod tests {
         state.base_objects = Arc::new(map);
         let mutation = MetadataMutation::install_retained_objects(retained);
         let retained_source = mutation.retained_objects().unwrap().clone();
-        let reader = ObjectShardStorage::new(storage, "state".to_owned(), total_bytes * 2);
+        let reader = ObjectShardStorage::new(storage, "state".into(), total_bytes * 2);
 
         let (collected, result) =
             apply_mutation(&reader, state, mutation, Some(retained_source), None)
@@ -3727,14 +3640,14 @@ mod tests {
         }
         assert!(matches!(
             decode_state(&bytes[..bytes.len() - 1]),
-            Err(MetadataError::Corruption(message)) if message == "truncated wal3 state record"
+            Err(MetadataError::Corruption(message)) if message == "truncated s3wal state record"
         ));
 
         let mut trailing = bytes;
         trailing.push(0);
         assert!(matches!(
             decode_state(&trailing),
-            Err(MetadataError::Corruption(message)) if message == "trailing bytes in wal3 state record"
+            Err(MetadataError::Corruption(message)) if message == "trailing bytes in s3wal state record"
         ));
     }
 
@@ -3750,12 +3663,8 @@ mod tests {
 
     #[tokio::test]
     async fn separate_handles_recover_the_shared_state_and_detect_staleness() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().to_str().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(root),
-        ));
-        let first = Wal3MetadataStore::open(storage.clone(), "casita/state", "first")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let first = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
             .await
             .unwrap();
         let initial = first.snapshot().await.unwrap().revision();
@@ -3764,7 +3673,7 @@ mod tests {
             .await
             .unwrap();
 
-        let second = Wal3MetadataStore::open(storage, "casita/state", "second")
+        let second = S3WalMetadataStore::open(storage, "casita/state", "second")
             .await
             .unwrap();
         assert_eq!(
@@ -3779,11 +3688,8 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_idempotent_objects_produce_a_canonical_reopenable_delta() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage.clone(), "casita/state", "first")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
             .await
             .unwrap();
         let object = verified_blob(b"idempotent delta object").await;
@@ -3794,7 +3700,7 @@ mod tests {
         let committed = store.commit(&revision, mutation).await.unwrap();
         drop(store);
 
-        let reopened = Wal3MetadataStore::open(storage, "casita/state", "second")
+        let reopened = S3WalMetadataStore::open(storage, "casita/state", "second")
             .await
             .unwrap();
         let snapshot = reopened.opened_snapshot();
@@ -3804,11 +3710,8 @@ mod tests {
 
     #[tokio::test]
     async fn republished_objects_and_witnesses_add_nothing_to_the_delta() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage.clone(), "casita/state", "first")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
             .await
             .unwrap();
         let object = verified_blob(b"republished delta object").await;
@@ -3840,7 +3743,7 @@ mod tests {
         assert_eq!(second.roots.len(), 1);
         drop(store);
 
-        let reopened = Wal3MetadataStore::open(storage, "casita/state", "second")
+        let reopened = S3WalMetadataStore::open(storage, "casita/state", "second")
             .await
             .unwrap();
         let snapshot = reopened.opened_snapshot();
@@ -3858,11 +3761,8 @@ mod tests {
     #[tokio::test]
     async fn witness_only_deltas_replay_against_earlier_deltas_and_checkpoints() {
         for checkpointed in [false, true] {
-            let directory = tempfile::tempdir().unwrap();
-            let storage = Arc::new(chroma_storage::Storage::Local(
-                chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-            ));
-            let store = Wal3MetadataStore::open(storage.clone(), "casita/state", "first")
+            let storage = Arc::new(object_store::memory::InMemory::new());
+            let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
                 .await
                 .unwrap();
             let object = verified_blob(b"witnessed by a later delta").await;
@@ -3897,7 +3797,7 @@ mod tests {
             assert_eq!(witnessed.validated, vec![key.clone()]);
             drop(store);
 
-            let reopened = Wal3MetadataStore::open(storage, "casita/state", "second")
+            let reopened = S3WalMetadataStore::open(storage, "casita/state", "second")
                 .await
                 .unwrap();
             let snapshot = reopened.opened_snapshot();
@@ -3913,11 +3813,8 @@ mod tests {
 
     #[tokio::test]
     async fn reopen_replays_at_most_eight_deltas_then_ninth_commit_checkpoints() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage.clone(), "casita/state", "first")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
             .await
             .unwrap();
         let mut revision = store.opened_snapshot().revision();
@@ -3932,7 +3829,7 @@ mod tests {
         assert_eq!(loaded.tail_deltas.len(), MAX_TAIL_DELTAS);
         assert_eq!(loaded.state.as_ref().unwrap().revision, revision);
 
-        let reopened = Wal3MetadataStore::open(storage, "casita/state", "second")
+        let reopened = S3WalMetadataStore::open(storage, "casita/state", "second")
             .await
             .unwrap();
         assert_eq!(reopened.opened_snapshot().revision(), revision);
@@ -3954,11 +3851,8 @@ mod tests {
 
     #[tokio::test]
     async fn ninth_commit_shards_objects_and_reopen_loads_them_lazily() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage.clone(), "casita/state", "first")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
             .await
             .unwrap();
         let object = verified_blob(b"sharded checkpoint object").await;
@@ -3985,7 +3879,7 @@ mod tests {
         assert!(loaded.checkpoint_bytes < 1_024);
         drop(store);
 
-        let reopened = Wal3MetadataStore::open(storage, "casita/state", "second")
+        let reopened = S3WalMetadataStore::open(storage, "casita/state", "second")
             .await
             .unwrap();
         reopened.reset_read_stats();
@@ -4001,11 +3895,8 @@ mod tests {
 
     #[tokio::test]
     async fn wal_snapshot_replay_and_commit_read_shards_through_a_logical_prune_fence() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage, "fenced/state", "writer")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage, "fenced/state", "writer")
             .await
             .unwrap();
         let object = verified_blob(b"fenced metadata read").await;
@@ -4071,7 +3962,7 @@ mod tests {
     async fn metadata_deletion_recovery_keeps_claims_through_cancelled_io() {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
-        let store = Wal3MetadataStore::open(
+        let store = S3WalMetadataStore::open(
             rustfs_storage(&rustfs).await,
             "recover-wal/state",
             "recoverer",
@@ -4153,7 +4044,7 @@ mod tests {
     async fn coordination_metadata_deletion_recovery_uses_its_own_ledger() {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
-        let parent = Wal3MetadataStore::open(
+        let parent = S3WalMetadataStore::open(
             rustfs_storage(&rustfs).await,
             "recover-coordination/state",
             "recoverer",
@@ -4218,7 +4109,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let store = Wal3MetadataStore::open(storage, "cancel-metadata/state", "collector")
+        let store = S3WalMetadataStore::open(storage, "cancel-metadata/state", "collector")
             .await
             .unwrap();
         let orphan = encode_object_shard(&[(
@@ -4324,7 +4215,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let store = Wal3MetadataStore::open(storage.clone(), "casita/state", "collector")
+        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "collector")
             .await
             .unwrap();
         let object = verified_blob(b"old lazy snapshot").await;
@@ -4347,7 +4238,7 @@ mod tests {
                 .revision;
         }
         // A separate handle has not cached the object or root shard contents.
-        let reader = Wal3MetadataStore::open(storage, "casita/state", "reader")
+        let reader = S3WalMetadataStore::open(storage, "casita/state", "reader")
             .await
             .unwrap();
         let (snapshot, pin) = super::super::read_snapshot(&reader).await.unwrap();
@@ -4432,7 +4323,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let store = Wal3MetadataStore::open(storage.clone(), "casita/state", "collector")
+        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "collector")
             .await
             .unwrap();
         let live_object = verified_blob(b"live logical shard object").await;
@@ -4505,7 +4396,7 @@ mod tests {
         );
         drop(store);
 
-        let reopened = Wal3MetadataStore::open(storage, "casita/state", "reopened")
+        let reopened = S3WalMetadataStore::open(storage, "casita/state", "reopened")
             .await
             .unwrap();
         assert_eq!(reopened.opened_snapshot().revision(), revision);
@@ -4524,7 +4415,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let mut writer = Wal3MetadataStore::open(storage.clone(), "casita/state", "delayed")
+        let mut writer = S3WalMetadataStore::open(storage.clone(), "casita/state", "delayed")
             .await
             .unwrap();
         let mut expected = writer.opened_snapshot().revision();
@@ -4535,7 +4426,7 @@ mod tests {
                 .unwrap()
                 .revision;
         }
-        let collector = Wal3MetadataStore::open(storage, "casita/state", "collector")
+        let collector = S3WalMetadataStore::open(storage, "casita/state", "collector")
             .await
             .unwrap();
         let object = verified_blob(b"checkpoint publication race").await;
@@ -4618,7 +4509,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let mut writer = Wal3MetadataStore::open(storage.clone(), "casita/state", "collector")
+        let mut writer = S3WalMetadataStore::open(storage.clone(), "casita/state", "collector")
             .await
             .unwrap();
         let keep = verified_blob(b"retained across collection race").await;
@@ -4639,7 +4530,7 @@ mod tests {
                 .unwrap()
                 .revision;
         }
-        let maintenance = Wal3MetadataStore::open(storage, "casita/state", "maintenance")
+        let maintenance = S3WalMetadataStore::open(storage, "casita/state", "maintenance")
             .await
             .unwrap();
         // Collection preserves the retained object's original first-commit birth.
@@ -4725,10 +4616,10 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let first = Wal3MetadataStore::open(storage.clone(), "casita/state", "first-gc")
+        let first = S3WalMetadataStore::open(storage.clone(), "casita/state", "first-gc")
             .await
             .unwrap();
-        let second = Wal3MetadataStore::open(storage, "casita/state", "second-gc")
+        let second = S3WalMetadataStore::open(storage, "casita/state", "second-gc")
             .await
             .unwrap();
 
@@ -4750,7 +4641,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let store = Wal3MetadataStore::open(storage.clone(), "retry/state", "checkpoint-writer")
+        let store = S3WalMetadataStore::open(storage.clone(), "retry/state", "checkpoint-writer")
             .await
             .unwrap();
         let mut revision = store.opened_snapshot().revision();
@@ -4803,7 +4694,7 @@ mod tests {
             .unwrap();
         let key = publishing.await.unwrap();
         crate::flush_repository_leases().await.unwrap();
-        let reopened = Wal3MetadataStore::open(storage, "retry/state", "fresh-reader")
+        let reopened = S3WalMetadataStore::open(storage, "retry/state", "fresh-reader")
             .await
             .unwrap();
         assert_eq!(
@@ -4830,7 +4721,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let store = Wal3MetadataStore::open(storage, "casita/state", "request-counter")
+        let store = S3WalMetadataStore::open(storage, "casita/state", "request-counter")
             .await
             .unwrap();
         let mut revision = store.opened_snapshot().revision();
@@ -4871,11 +4762,8 @@ mod tests {
 
     #[tokio::test]
     async fn collection_pages_retained_state_without_materializing_a_global_set() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage, "casita/state", "collector")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage, "casita/state", "collector")
             .await
             .unwrap();
         let mut objects = Vec::new();
@@ -4932,11 +4820,8 @@ mod tests {
 
     #[tokio::test]
     async fn root_shard_tombstones_survive_checkpoint_and_reopen() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage.clone(), "casita/state", "first")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
             .await
             .unwrap();
         let object = verified_blob(b"root shard target").await;
@@ -4960,7 +4845,7 @@ mod tests {
         }
         drop(store);
 
-        let reopened = Wal3MetadataStore::open(storage.clone(), "casita/state", "second")
+        let reopened = S3WalMetadataStore::open(storage.clone(), "casita/state", "second")
             .await
             .unwrap();
         reopened.reset_read_stats();
@@ -4982,7 +4867,7 @@ mod tests {
         }
         drop(reopened);
 
-        let final_store = Wal3MetadataStore::open(storage, "casita/state", "third")
+        let final_store = S3WalMetadataStore::open(storage, "casita/state", "third")
             .await
             .unwrap();
         let state = final_store
@@ -5008,8 +4893,8 @@ mod tests {
         let storage = rustfs_storage(&rustfs).await;
 
         let (first, second) = tokio::join!(
-            Wal3MetadataStore::open(storage.clone(), "casita/state", "first"),
-            Wal3MetadataStore::open(storage, "casita/state", "second")
+            S3WalMetadataStore::open(storage.clone(), "casita/state", "first"),
+            S3WalMetadataStore::open(storage, "casita/state", "second")
         );
         let first = first.unwrap();
         let second = second.unwrap();
@@ -5034,7 +4919,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let store = Wal3MetadataStore::open(storage, "casita/state", "reader")
+        let store = S3WalMetadataStore::open(storage, "casita/state", "reader")
             .await
             .unwrap();
         let cached_before = store
@@ -5097,10 +4982,10 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let reader = Wal3MetadataStore::open(storage.clone(), "casita/state", "reader")
+        let reader = S3WalMetadataStore::open(storage.clone(), "casita/state", "reader")
             .await
             .unwrap();
-        let writer = Wal3MetadataStore::open(storage, "casita/state", "writer")
+        let writer = S3WalMetadataStore::open(storage, "casita/state", "writer")
             .await
             .unwrap();
         let expected = reader.snapshot().await.unwrap().revision();
@@ -5147,11 +5032,8 @@ mod tests {
 
     #[tokio::test]
     async fn cloned_handle_serializes_same_revision_commits() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage, "casita/state", "writer")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage, "casita/state", "writer")
             .await
             .unwrap();
         let clone = store.clone();
@@ -5172,11 +5054,8 @@ mod tests {
 
     #[tokio::test]
     async fn high_fanout_cloned_commits_have_one_durable_winner() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let store = Wal3MetadataStore::open(storage, "casita/state", "writer")
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage, "casita/state", "writer")
             .await
             .unwrap();
         let expected = store.snapshot().await.unwrap().revision();
@@ -5210,7 +5089,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let store = Wal3MetadataStore::open(storage, "casita/state", "writer")
+        let store = S3WalMetadataStore::open(storage, "casita/state", "writer")
             .await
             .unwrap();
         let loaded = store.load_state_at_manifest().await.unwrap();
@@ -5224,7 +5103,7 @@ mod tests {
                     encode_state(&second).unwrap(),
                 ],
                 Some(
-                    wal3::AppendOptions::default()
+                    s3wal::AppendOptions::default()
                         .with_required_fragment_start(loaded.next_write_position),
                 ),
                 None,
@@ -5248,10 +5127,10 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let delayed = Wal3MetadataStore::open(storage.clone(), "casita/state", "delayed")
+        let delayed = S3WalMetadataStore::open(storage.clone(), "casita/state", "delayed")
             .await
             .unwrap();
-        let winner = Wal3MetadataStore::open(storage, "casita/state", "winner")
+        let winner = S3WalMetadataStore::open(storage, "casita/state", "winner")
             .await
             .unwrap();
         let expected = delayed.snapshot().await.unwrap().revision();
@@ -5278,7 +5157,7 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let store = Wal3MetadataStore::open(storage, "casita/state", "maintenance")
+        let store = S3WalMetadataStore::open(storage, "casita/state", "maintenance")
             .await
             .unwrap();
         let mut expected = store.snapshot().await.unwrap().revision();
@@ -5323,7 +5202,7 @@ mod tests {
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
         let prefix = "casita/state";
-        let store = Wal3MetadataStore::open(storage.clone(), prefix, "maintenance")
+        let store = S3WalMetadataStore::open(storage.clone(), prefix, "maintenance")
             .await
             .unwrap();
         let old_object = verified_blob(b"state retained only by an older cursor").await;
@@ -5367,16 +5246,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let cursor_store = wal3::CursorStore::new(
-            wal3::CursorStoreOptions::default(),
-            storage,
+        let cursor_store = s3wal::CursorStore::new(
+            s3wal::CursorStoreOptions::default(),
+            Arc::new(s3wal::Storage::new(storage)),
             prefix.to_owned(),
             "emergency".to_owned(),
         );
-        let cursor_name = wal3::CursorName::new("emergency").unwrap();
-        let cursor = wal3::Cursor {
+        let cursor_name = s3wal::CursorName::new("emergency").unwrap();
+        let cursor = s3wal::Cursor {
             position: pinned_position,
-            epoch_us: wal3::now_micros(),
+            epoch_us: s3wal::now_micros(),
             writer: String::new(),
         };
         boxed_wal_future(cursor_store.init(&cursor_name, cursor))
@@ -5403,26 +5282,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_rejects_valid_fragment_with_the_wrong_setsum() {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
+    async fn open_rejects_unversioned_manifest_without_overwriting_it() {
+        use object_store::{ObjectStoreExt, path::Path};
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let path = Path::from("legacy/manifest/MANIFEST");
+        let legacy = br#"{"fragments":[],"snapshots":[]}"#;
+        storage.put(&path, legacy.as_slice().into()).await.unwrap();
+        assert!(matches!(
+            S3WalMetadataStore::open(storage.clone(), "legacy", "writer").await,
+            Err(MetadataError::Corruption(_))
         ));
-        let target = Wal3MetadataStore::open(storage.clone(), "target", "target")
-            .await
-            .unwrap();
-        let _source = Wal3MetadataStore::open(storage, "source", "source")
-            .await
-            .unwrap();
-        let first_fragment = wal3::unprefixed_fragment_path(wal3::FragmentSeqNo::BEGIN.into());
-        std::fs::copy(
-            directory.path().join("source").join(&first_fragment),
-            directory.path().join("target").join(&first_fragment),
-        )
-        .unwrap();
+        assert_eq!(
+            storage
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            legacy
+        );
+    }
+
+    #[tokio::test]
+    async fn reopen_rejects_valid_fragment_with_the_wrong_setsum() {
+        use object_store::{ObjectStoreExt, path::Path};
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        for prefix in ["target", "source"] {
+            S3WalMetadataStore::open(storage.clone(), prefix, prefix)
+                .await
+                .unwrap();
+        }
+        let fragment = s3wal::unprefixed_fragment_path(s3wal::FragmentSeqNo::BEGIN);
+        let source = Path::from(format!("source/{fragment}"));
+        let target = Path::from(format!("target/{fragment}"));
+        storage.copy(&source, &target).await.unwrap();
 
         assert!(matches!(
-            target.snapshot().await,
+            S3WalMetadataStore::open(storage, "target", "reader").await,
             Err(MetadataError::Corruption(message)) if message.contains("mismatched setsum")
         ));
     }
@@ -5432,10 +5330,10 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let first = Wal3MetadataStore::open(storage.clone(), "pin-identity/state", "first")
+        let first = S3WalMetadataStore::open(storage.clone(), "pin-identity/state", "first")
             .await
             .unwrap();
-        let second = Wal3MetadataStore::open(storage, "pin-identity/state", "second")
+        let second = S3WalMetadataStore::open(storage, "pin-identity/state", "second")
             .await
             .unwrap();
         let revision = first.snapshot().await.unwrap().revision();
@@ -5469,10 +5367,10 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let first = Wal3MetadataStore::open(storage.clone(), "casita/state", "first")
+        let first = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
             .await
             .unwrap();
-        let second = Wal3MetadataStore::open(storage, "casita/state", "second")
+        let second = S3WalMetadataStore::open(storage, "casita/state", "second")
             .await
             .unwrap();
         let expected = first.snapshot().await.unwrap().revision();
@@ -5497,24 +5395,9 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let endpoint = rustfs.endpoint();
-        let bucket = storage.bucket_name().unwrap().to_owned();
-        let source = rustfs_repository(
-            storage.clone(),
-            &bucket,
-            &endpoint,
-            "source",
-            "source-runner",
-        )
-        .await;
-        let destination = rustfs_repository(
-            storage.clone(),
-            &bucket,
-            &endpoint,
-            "destination",
-            "destination-runner",
-        )
-        .await;
+        let source = rustfs_repository(storage.clone(), "source", "source-runner").await;
+        let destination =
+            rustfs_repository(storage.clone(), "destination", "destination-runner").await;
         let input = tempfile::tempdir().unwrap();
         source.payloads().reset_pack_read_stats();
         let mut payload = vec![0; 1024 * 1024];
@@ -5545,8 +5428,7 @@ mod tests {
                 .payload_catalog()
                 .is_some()
         );
-        let source_reader =
-            rustfs_repository(storage, &bucket, &endpoint, "source", "source-reader").await;
+        let source_reader = rustfs_repository(storage.clone(), "source", "source-reader").await;
         source_reader.payloads().reset_pack_read_stats();
 
         let result = crate::transfer(
@@ -5599,16 +5481,7 @@ mod tests {
             crate::ClosureStatus::Complete { .. }
         ));
 
-        let objects = crate::object_store::aws::AmazonS3Builder::new()
-            .with_bucket_name(&bucket)
-            .with_access_key_id("minio")
-            .with_secret_access_key("minio123")
-            .with_region("us-east-1")
-            .with_endpoint(&endpoint)
-            .with_allow_http(true)
-            .with_checksum_algorithm(crate::object_store::aws::Checksum::SHA256)
-            .build()
-            .unwrap();
+        let objects = storage;
         for prefix in ["source", "destination"] {
             let packs = objects
                 .list(Some(&crate::object_store::path::Path::from(format!(
@@ -5634,24 +5507,8 @@ mod tests {
         let _lock = rustfs_test_lock().lock().await;
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
-        let endpoint = rustfs.endpoint();
-        let bucket = storage.bucket_name().unwrap().to_owned();
-        let first = rustfs_repository(
-            storage.clone(),
-            &bucket,
-            &endpoint,
-            "racing",
-            "first-runner",
-        )
-        .await;
-        let second = rustfs_repository(
-            storage.clone(),
-            &bucket,
-            &endpoint,
-            "racing",
-            "second-runner",
-        )
-        .await;
+        let first = rustfs_repository(storage.clone(), "racing", "first-runner").await;
+        let second = rustfs_repository(storage.clone(), "racing", "second-runner").await;
         first
             .payloads()
             .set_pack_catalog_rebase_run_bytes_for_test(1);
@@ -5697,14 +5554,7 @@ mod tests {
         // Open a fresh handle on the winning WAL root. A normal commit starts
         // the shard rewrite; draining waits for its independent atomic catalog
         // publication without requiring another user write.
-        let installer = rustfs_repository(
-            storage.clone(),
-            &bucket,
-            &endpoint,
-            "racing",
-            "installer-runner",
-        )
-        .await;
+        let installer = rustfs_repository(storage.clone(), "racing", "installer-runner").await;
         installer
             .payloads()
             .set_pack_catalog_rebase_run_bytes_for_test(1);
@@ -5737,7 +5587,7 @@ mod tests {
             .unwrap();
         crate::flush_repository_leases().await.unwrap();
 
-        let reader = rustfs_repository(storage, &bucket, &endpoint, "racing", "reader").await;
+        let reader = rustfs_repository(storage, "racing", "reader").await;
         let reader_stats = reader.payloads().pack_read_stats().unwrap();
         assert!(reader_stats.index_sharded_base);
         assert!(!reader_stats.index_checkpoint_base);
@@ -5771,13 +5621,13 @@ mod tests {
     // is used without re-reading the manifest, which makes the miss certain.
 
     async fn assert_a_fresh_handle_reads(
-        storage: Arc<chroma_storage::Storage>,
+        storage: Arc<dyn object_store::ObjectStore>,
         prefix: &str,
         revision: RepositoryRevision,
         present: &[ObjectKey],
         absent: &[ObjectKey],
     ) {
-        let reader = Wal3MetadataStore::open(storage, prefix, "reader")
+        let reader = S3WalMetadataStore::open(storage, prefix, "reader")
             .await
             .unwrap();
         let snapshot = reader.snapshot().await.unwrap();
@@ -5796,10 +5646,10 @@ mod tests {
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
         let prefix = "retried-delta/state";
-        let writer = Wal3MetadataStore::open(storage.clone(), prefix, "writer")
+        let writer = S3WalMetadataStore::open(storage.clone(), prefix, "writer")
             .await
             .unwrap();
-        let collector = Wal3MetadataStore::open(storage.clone(), prefix, "collector")
+        let collector = S3WalMetadataStore::open(storage.clone(), prefix, "collector")
             .await
             .unwrap();
         let objects = [
@@ -5837,10 +5687,10 @@ mod tests {
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
         let prefix = "retried-checkpoint/state";
-        let writer = Wal3MetadataStore::open(storage.clone(), prefix, "writer")
+        let writer = S3WalMetadataStore::open(storage.clone(), prefix, "writer")
             .await
             .unwrap();
-        let collector = Wal3MetadataStore::open(storage.clone(), prefix, "collector")
+        let collector = S3WalMetadataStore::open(storage.clone(), prefix, "collector")
             .await
             .unwrap();
         let mut expected = writer.opened_snapshot().revision();
@@ -5873,10 +5723,10 @@ mod tests {
         let rustfs = Rustfs::start();
         let storage = rustfs_storage(&rustfs).await;
         let prefix = "retried-collection/state";
-        let writer = Wal3MetadataStore::open(storage.clone(), prefix, "writer")
+        let writer = S3WalMetadataStore::open(storage.clone(), prefix, "writer")
             .await
             .unwrap();
-        let collector = Wal3MetadataStore::open(storage.clone(), prefix, "collector")
+        let collector = S3WalMetadataStore::open(storage.clone(), prefix, "collector")
             .await
             .unwrap();
         let kept = verified_blob(b"kept by the logical collection").await;

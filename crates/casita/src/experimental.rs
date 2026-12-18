@@ -156,7 +156,7 @@ pub use crate::metadata::{
     flush_repository_leases,
 };
 #[cfg(feature = "s3")]
-pub use crate::metadata::{Wal3MetadataStore, Wal3ReadStats, Wal3RepositoryHold};
+pub use crate::metadata::{S3WalMetadataStore, S3WalReadStats, S3WalRepositoryHold};
 #[cfg(feature = "oci")]
 pub use crate::oci::{OciImportError, OciImportLimits, OciImportReport, OciRootfsLimits};
 pub use crate::path::{PathComponent, PathComponentError, SymlinkTarget, SymlinkTargetError};
@@ -201,10 +201,6 @@ pub use crate::tar::{TarImportError, TarImportLimits, TarImportReport};
 pub use crate::wire::{ChunkMeta, MAX_CHUNK_SIZE};
 pub use async_trait::async_trait;
 pub use blake3;
-#[cfg(feature = "s3")]
-pub use chroma_config as wal3_config;
-#[cfg(feature = "s3")]
-pub use chroma_storage as wal3_storage;
 #[cfg(feature = "native")]
 pub use object_store;
 

@@ -24,11 +24,8 @@ async fn checkpoint_window_amplification() {
     let entries: u32 = 1024;
     let generations: u32 = 128;
     for interval in [9u32, 64, 128] {
-        let directory = tempfile::tempdir().unwrap();
-        let storage = Arc::new(chroma_storage::Storage::Local(
-            chroma_storage::local::LocalStorage::new(directory.path().to_str().unwrap()),
-        ));
-        let shards = ObjectShardStorage::new(storage, "experiment".to_owned(), 0);
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let shards = ObjectShardStorage::new(storage, "experiment".into(), 0);
         let mut map = StateShardMap::default();
         for group in 0..groups {
             let objects = (0..entries)

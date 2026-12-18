@@ -294,7 +294,7 @@ closures before constructing metadata mutations. `repository.metadata()`
 accesses the backend; `repository.payloads()` accesses the separate blob store.
 
 Built-in implementations are `MemoryMetadataStore`, `TursoMetadataStore`, and,
-with `s3`, `Wal3MetadataStore`. Custom backends must provide a durable `PinStore`,
+with `s3`, `S3WalMetadataStore`. Custom backends must provide a durable `PinStore`,
 `MetadataSnapshot::generation()` and `objects_created_through(generation)` for
 online retention. A successful commit advances the generation atomically;
 idempotent object inserts preserve their creation generation. Unsupported

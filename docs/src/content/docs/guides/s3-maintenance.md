@@ -3,10 +3,19 @@ title: Maintain an S3 Repository
 description: Inspect holds, shut down cleanly, and recover interrupted collection.
 ---
 
-Every runner sharing an S3 repository must use the same bucket and prefix and
-support its WAL3 admission protocol. Stop older binaries before upgrading
-because they do not observe the current holds. The S3 profile requires the
-`s3` feature. Recovery APIs below are in `casita::experimental`.
+Build every runner with the `s3` feature and use the same bucket and prefix.
+Casita stores metadata and collector holds in separate [s3wal](https://github.com/cachix/s3wal)
+logs. The store must support conditional creation, ETag updates and
+read-after-write consistency. Recovery APIs are in `casita::experimental`.
+
+## Upgrading from wal3
+
+The s3wal v2 manifest and binary fragments are incompatible with wal3.
+Casita rejects an old manifest and leaves it in place. There is no in-place
+upgrade. Stop writes and collection, export the roots you need with the old
+binary, then use the new binary to import them under a fresh repository
+prefix. Verify the new roots and payloads before switching runners. Keep the
+original prefix until you have checked that all required data is present.
 
 ## Routine checks
 
@@ -27,7 +36,7 @@ For shared root ownership, see [Share an S3 Repository Across Owners](../s3-mult
 
 Mutation sessions and retained reads create durable pins. They protect
 staging data, selected payloads, snapshots, and metadata files while collection
-runs. Keep a retention hold until its payload stream closes. A WAL3 cursor
+runs. Keep a retention hold until its payload stream closes. An s3wal cursor
 alone does not protect physical payloads.
 
 Only one collector runs at a time. `collect` waits for ownership;
@@ -107,7 +116,7 @@ before retrying because the current tokens may have changed.
 
 ## Maintain the WALs
 
-`Wal3MetadataStore::collect_wal(reader_grace_period)` collects obsolete
+`S3WalMetadataStore::collect_wal(reader_grace_period)` collects obsolete
 state-log shards. `collect_repository_coordination(reader_grace_period)`
 compacts the separate admission log without expiring holds. Both acquire
 collector ownership and can run alongside ordinary readers and writers.

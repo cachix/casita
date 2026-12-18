@@ -32,7 +32,7 @@ class NativeProbeTests(unittest.TestCase):
             build.assert_not_called()
             self.assertFalse(output.exists())
 
-    def test_raw_blob_closures_requires_wal3_cases(self):
+    def test_raw_blob_closures_requires_s3wal_cases(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             output = root / "report.json"
@@ -41,10 +41,10 @@ class NativeProbeTests(unittest.TestCase):
             without = fake_probe(root, "raw_blob_blobs 4096 memory_b512_constructed_publish_nanos 7")
             with self.assertRaisesRegex(suite.common.BenchmarkError, "lacks the s3 feature"):
                 suite.main(arguments + [str(without)])
-            with_wal3 = fake_probe(root, "raw_blob_blobs 4096 wal3_b512_constructed_fragment_puts 3")
-            self.assertEqual(suite.main(arguments + [str(with_wal3)]), 0)
+            with_s3wal = fake_probe(root, "raw_blob_blobs 4096 s3wal_b512_constructed_fragment_puts 3")
+            self.assertEqual(suite.main(arguments + [str(with_s3wal)]), 0)
             report = json.loads(output.read_text())
-            self.assertEqual(report["samples"][0]["metrics"]["wal3_b512_constructed_fragment_puts"], 3)
+            self.assertEqual(report["samples"][0]["metrics"]["s3wal_b512_constructed_fragment_puts"], 3)
 
 
 if __name__ == "__main__":

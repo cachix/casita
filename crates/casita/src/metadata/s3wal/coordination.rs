@@ -1,4 +1,4 @@
-//! Repository admission serialized by a separate WAL3 state log.
+//! Repository admission serialized by a separate s3wal state log.
 //!
 //! Each newly acquired root is a non-expiring collector token covering mark,
 //! prune, sweep and catalog publication. Readers and writers use online pins. Admission and release are exact-revision CAS mutations. The
@@ -9,11 +9,11 @@ use crate::metadata::RepositoryLease;
 
 const MAX_HOLDS: usize = 4096;
 const MAX_WRITER_BYTES: usize = 120;
-const ANCHOR: &[u8] = b"casita WAL3 repository admission v1";
+const ANCHOR: &[u8] = b"casita s3wal repository admission v1";
 
 /// One durable repository hold, for diagnosis and offline crash recovery.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Wal3RepositoryHold {
+pub struct S3WalRepositoryHold {
     /// Exact, unique token to supply to offline recovery.
     pub token: RootName,
     /// Diagnostic runner name; never used to establish ownership.
@@ -24,7 +24,7 @@ pub struct Wal3RepositoryHold {
 }
 
 pub(super) struct Coordination {
-    store: Wal3MetadataStore,
+    store: S3WalMetadataStore,
     anchor: crate::VerifiedObject,
     parent_commits: Arc<tokio::sync::Mutex<()>>,
     last_blocker_report: std::sync::Mutex<Option<Instant>>,
@@ -33,13 +33,13 @@ pub(super) struct Coordination {
 }
 
 impl Coordination {
-    pub(super) async fn open(parent: &Wal3MetadataStore) -> Result<Arc<Self>, MetadataError> {
+    pub(super) async fn open(parent: &S3WalMetadataStore) -> Result<Arc<Self>, MetadataError> {
         if parent.writer_name.len() > MAX_WRITER_BYTES {
             return Err(MetadataError::Backend(
-                "WAL3 runner name exceeds 120 bytes".to_owned(),
+                "s3wal runner name exceeds 120 bytes".to_owned(),
             ));
         }
-        let mut store = Wal3MetadataStore::open(
+        let mut store = S3WalMetadataStore::open(
             parent.storage.clone(),
             format!("{}/repository-holds-v1", parent.prefix),
             parent.writer_name.clone(),
@@ -65,7 +65,7 @@ impl Coordination {
     async fn holds_at(
         &self,
         snapshot: &dyn MetadataSnapshot,
-    ) -> Result<Vec<Wal3RepositoryHold>, MetadataError> {
+    ) -> Result<Vec<S3WalRepositoryHold>, MetadataError> {
         let mut roots = snapshot.roots();
         let mut holds = Vec::new();
         while let Some(root) = roots.try_next().await? {
@@ -84,7 +84,7 @@ impl Coordination {
         Ok(holds)
     }
 
-    pub(super) async fn holds(&self) -> Result<Vec<Wal3RepositoryHold>, MetadataError> {
+    pub(super) async fn holds(&self) -> Result<Vec<S3WalRepositoryHold>, MetadataError> {
         let (snapshot, _pin) = self.pinned_snapshot().await?;
         self.holds_at(snapshot.as_ref()).await
     }
@@ -212,7 +212,7 @@ impl Coordination {
     }
 
     #[cfg(test)]
-    pub(super) fn metadata_store(&self) -> &Wal3MetadataStore {
+    pub(super) fn metadata_store(&self) -> &S3WalMetadataStore {
         &self.store
     }
 
@@ -221,7 +221,7 @@ impl Coordination {
         *self.admission_pause.lock().unwrap() = Some(pause);
     }
 
-    fn report_blockers(&self, holds: &[Wal3RepositoryHold]) {
+    fn report_blockers(&self, holds: &[S3WalRepositoryHold]) {
         let mut last = self.last_blocker_report.lock().unwrap();
         if last.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
             return;
@@ -236,8 +236,8 @@ impl Coordination {
     }
 }
 
-fn decode_hold(token: &RootName) -> Result<Wal3RepositoryHold, MetadataError> {
-    let invalid = || MetadataError::Corruption("invalid WAL3 repository hold token".to_owned());
+fn decode_hold(token: &RootName) -> Result<S3WalRepositoryHold, MetadataError> {
+    let invalid = || MetadataError::Corruption("invalid s3wal repository hold token".to_owned());
     let parts = token.as_str().split('/').collect::<Vec<_>>();
     if parts.len() != 3
         || parts[1].len() != 64
@@ -260,14 +260,14 @@ fn decode_hold(token: &RootName) -> Result<Wal3RepositoryHold, MetadataError> {
             .map_err(|_| invalid())?,
     )
     .map_err(|_| invalid())?;
-    Ok(Wal3RepositoryHold {
+    Ok(S3WalRepositoryHold {
         token: token.clone(),
         writer,
         exclusive,
     })
 }
 
-impl Wal3MetadataStore {
+impl S3WalMetadataStore {
     pub(super) async fn repository_coordination(
         &self,
     ) -> Result<&Arc<Coordination>, MetadataError> {
@@ -277,7 +277,7 @@ impl Wal3MetadataStore {
     }
 
     /// List collector ownership and legacy shared tokens for recovery.
-    pub async fn repository_holds(&self) -> Result<Vec<Wal3RepositoryHold>, MetadataError> {
+    pub async fn repository_holds(&self) -> Result<Vec<S3WalRepositoryHold>, MetadataError> {
         self.repository_coordination().await?.holds().await
     }
 

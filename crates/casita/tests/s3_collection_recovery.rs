@@ -4,7 +4,7 @@
 mod rustfs;
 
 use casita::experimental::{
-    MetadataStore, PinResource, Repository, Wal3MetadataStore, flush_repository_leases,
+    MetadataStore, PinResource, Repository, S3WalMetadataStore, flush_repository_leases,
 };
 use std::{collections::BTreeSet, process::Command, time::Duration};
 
@@ -54,7 +54,7 @@ fn s3_recovery_runner() {
             .is_err()
         );
         let state =
-            Wal3MetadataStore::open_s3("casita-application-test", "recovery/state", "recoverer")
+            S3WalMetadataStore::open_s3("casita-application-test", "recovery/state", "recoverer")
                 .await
                 .unwrap();
         let operational = tokens["operational"].as_str().unwrap().parse().unwrap();

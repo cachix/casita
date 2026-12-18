@@ -16,8 +16,8 @@ PROBES = {
     "deletion-ordering": "repository::collection_benchmark::benchmark_collection_deletion_ordering",
     "catalog-maintenance": "blob::pack::benchmarks::benchmark_catalog_reclaim_marker_probe",
     "catalog-durability": "blob::pack::benchmarks::benchmark_local_catalog_durable_publication",
-    "logical-state": "metadata::wal3_shard::tests::benchmark_logical_state_shards_scale",
-    "wal3-commit-preparation": "metadata::wal3::commit_benchmarks::benchmark_commit_preparation",
+    "logical-state": "metadata::s3wal_shard::tests::benchmark_logical_state_shards_scale",
+    "s3wal-commit-preparation": "metadata::s3wal::commit_benchmarks::benchmark_commit_preparation",
     "raw-blob-closures": "repository::closure_benchmarks::benchmark_raw_blob_closures",
     "concurrent-publication": "repository::closure_benchmarks::benchmark_concurrent_publication",
 }
@@ -72,10 +72,10 @@ def main(argv=None):
             metrics = {key: int(value) for key, value in re.findall(r"(?:^|\s)([a-z][a-z0-9_]+) (\d+)(?=\s|$)", output)}
             if not metrics:
                 raise common.BenchmarkError("probe emitted no metrics")
-            # The WAL3 cases, where the tail limits live, need the s3 feature.
-            if args.probe == "raw-blob-closures" and not any(key.startswith("wal3_") for key in metrics):
+            # The s3wal cases, where the tail limits live, need the s3 feature.
+            if args.probe == "raw-blob-closures" and not any(key.startswith("s3wal_") for key in metrics):
                 raise common.BenchmarkError("raw-blob-closures probe binary lacks the s3 feature: "
-                                            "no WAL3 case ran")
+                                            "no s3wal case ran")
             samples.append({"status": "ok", "implementation": "casita", "operation": args.probe,
                 "repetition": repetition, **timing, "metrics": metrics, "stdout": output})
     common.write_atomic(args.output, json.dumps({"schema_version": 1,

@@ -1728,7 +1728,7 @@
     {
       "id": "s3-pack-index",
       "suite_id": "blob-backends",
-      "title": "RustFS/wal3 persistent catalog reopen",
+      "title": "RustFS/s3wal persistent catalog reopen",
       "kind": "module",
       "target": "benchmarks.suites.pack.s3_index",
       "profiles": [
@@ -1896,14 +1896,14 @@
       ]
     },
     {
-      "id": "wal3-commit-preparation",
+      "id": "s3wal-commit-preparation",
       "suite_id": "state-and-publication",
-      "title": "WAL3 commit tail preparation at checkpoint count and byte limits",
+      "title": "s3wal commit tail preparation at checkpoint count and byte limits",
       "kind": "module",
       "target": "benchmarks.suites.native_probes",
       "default_arguments": [
         "--probe",
-        "wal3-commit-preparation"
+        "s3wal-commit-preparation"
       ],
       "profiles": [
         "custom"
