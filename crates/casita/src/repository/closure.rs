@@ -1,7 +1,10 @@
 //! Bounded graph verification and format relation views.
 
+mod targets;
+
 use super::*;
 use crate::metadata::check_batch_length;
+use targets::TargetGroup;
 
 /// Semantic result of checking one object's complete forward graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +41,15 @@ pub enum ClosureStatus {
     },
 }
 
+/// Logical ownership counts, excluding temporary backend and wide-slice
+/// buffers. Only tests that install a collector record these peaks.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TraversalPeaks {
+    pub(super) queued: usize,
+    pub(super) target_slots: usize,
+}
+
 impl<PS, SS> Repository<PS, SS> {
     /// What one closure verification needs from this repository.
     pub(super) fn closure_verifier(&self) -> ClosureVerifier<'_, PS> {
@@ -47,6 +59,8 @@ impl<PS, SS> Repository<PS, SS> {
             limits: &self.limits,
             area: self.spill_area(),
             proven: None,
+            #[cfg(test)]
+            peaks: None,
         }
     }
 }
@@ -87,6 +101,14 @@ where
 /// resolved records stay a bounded working set beside the spilling queue.
 pub(super) const CLOSURE_FRONTIER: usize = 256;
 
+/// Direct targets a closure traversal resolves per state call.
+///
+/// The targets of consecutive frontier objects share a lookup up to this many
+/// keys, and their records stay available to each object's format. An object
+/// with more links has them checked a bounded slice at a time, and its format
+/// gets the first slice's records and looks the others up.
+pub(super) const CLOSURE_TARGETS: usize = 4096;
+
 /// What one closure verification needs from its repository.
 pub(super) struct ClosureVerifier<'a, PS> {
     pub(super) payloads: &'a PS,
@@ -98,6 +120,8 @@ pub(super) struct ClosureVerifier<'a, PS> {
     /// object it verifies. A walk that does not complete may leave partial
     /// proofs behind, so callers must discard the set after any such status.
     pub(super) proven: Option<&'a mut SpillSet<ObjectKey>>,
+    #[cfg(test)]
+    pub(super) peaks: Option<&'a mut TraversalPeaks>,
 }
 
 impl<'a, PS> ClosureVerifier<'a, PS> {
@@ -160,162 +184,20 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
     snapshot: &dyn MetadataSnapshot,
     overlay: &BTreeMap<ObjectKey, ObjectRecord>,
     root: &ObjectKey,
-    mut union: Option<&mut SpillSet<ObjectKey>>,
+    union: Option<&mut SpillSet<ObjectKey>>,
     audit: ClosureAudit,
-    mut newly_verified: Option<&mut Vec<ObjectKey>>,
+    newly_verified: Option<&mut Vec<ObjectKey>>,
 ) -> Result<ClosureStatus, RepositoryError> {
-    let ClosureVerifier {
-        payloads,
-        formats,
-        limits,
-        area,
-        mut proven,
-    } = verifier;
-    // An incremental walk stops at verified objects, so it cannot also produce
-    // the complete union a transfer or archive plan needs.
-    debug_assert!(
-        !(matches!(audit, ClosureAudit::Incremental) && union.is_some()),
-        "an incremental closure walk cannot collect a complete union"
-    );
-    // Shared proofs are shortcuts; an exhaustive audit must reread everything.
-    debug_assert!(
-        !(matches!(audit, ClosureAudit::Exhaustive) && proven.is_some()),
-        "an exhaustive closure audit cannot trust earlier walks"
-    );
-    // Objects read in the current frontier, published to `proven` after it.
-    let mut proved = Vec::new();
-    let mut reachable = SpillSet::new(area.clone(), "closure");
-    let mut queue = TraversalQueue::new(area.clone());
-    queue.push((None, root.clone())).await?;
-    loop {
-        // Resolve a whole frontier per state call. Asking for one record at a
-        // time cost a blocking-task handoff and a connection lock per object,
-        // which dominated the walk; the queue is breadth-first, so draining a
-        // prefix of it visits exactly the same objects in exactly the same
-        // order as popping one at a time.
-        let mut frontier = Vec::new();
-        while frontier.len() < CLOSURE_FRONTIER {
-            let Some(step) = queue.pop().await? else {
-                break;
-            };
-            frontier.push(step);
-        }
-        if frontier.is_empty() {
-            break;
-        }
-        let keys: Vec<_> = frontier.iter().map(|(_, key)| key.clone()).collect();
-        let found = resolve_frontier(snapshot, overlay, &keys, audit).await?;
-        // An already-verified object stands in for everything beneath it, so
-        // the walk neither reads it nor descends into it.
-        let mut settled: Vec<_> = found
-            .iter()
-            .map(|found| {
-                found
-                    .as_ref()
-                    .is_some_and(|found| found.witness().is_recorded())
-            })
-            .collect();
-        if let Some(proven) = proven.as_deref() {
-            for (settled, proven) in settled.iter_mut().zip(proven.contains_batch(&keys).await?) {
-                *settled |= proven;
-            }
-        }
-
-        for (((from, key), found), settled) in frontier.into_iter().zip(found).zip(settled) {
-            let record = found.map(WitnessedClosureRecord::into_record);
-            if !reachable.insert(key.clone()).await? {
-                continue;
-            }
-            if reachable.len() > limits.max_traversal_objects {
-                return Err(RepositoryError::LimitExceeded(format!(
-                    "closure traversal exceeded {} objects",
-                    limits.max_traversal_objects
-                )));
-            }
-            if let Some(union) = union.as_deref_mut() {
-                union.insert(key.clone()).await?;
-            }
-            let Some(record) = record else {
-                return Ok(ClosureStatus::Missing { from, missing: key });
-            };
-            // Only after the record is known to be present: collection prunes
-            // these marks with the objects they vouch for, and a walk that
-            // trusted a mark without looking would be unable to notice if one
-            // ever outlived its object.
-            // A built-in blob's record is its own completeness proof.
-            if settled
-                || (matches!(audit, ClosureAudit::Incremental)
-                    && formats.intrinsically_complete(&record))
-            {
-                continue;
-            }
-            let Some(format) = formats.get(key.namespace()) else {
-                return Ok(ClosureStatus::Unsupported { object: key });
-            };
-            let Some(mut payload) = payloads.open_read(&record.payload()).await? else {
-                return Ok(ClosureStatus::Invalid {
-                    object: key,
-                    reason: format!("physical payload {} is absent", record.payload()),
-                });
-            };
-            let mut payload = BlobPayloadReader::new(payload.as_mut(), record.payload_size());
-
-            let targets = record.links();
-            let linked = overlay_records(snapshot, overlay, targets).await?;
-            for (target, found) in targets.iter().zip(&linked) {
-                if found.is_none() {
-                    return Ok(ClosureStatus::Missing {
-                        from: Some(key.clone()),
-                        missing: target.clone(),
-                    });
-                }
-            }
-
-            let view = RepositoryDirectLinkView {
-                payloads,
-                snapshot,
-                overlay,
-                links: targets,
-                records: TargetRecords::Leading(&linked),
-            };
-            if let Err(error) = format
-                .verify_links(
-                    VerificationContext::new(&key, &mut payload),
-                    &record,
-                    &view,
-                    limits,
-                )
-                .await
-            {
-                return Ok(ClosureStatus::Invalid {
-                    object: key,
-                    reason: error.to_string(),
-                });
-            }
-            for target in record.links() {
-                queue
-                    .push((Some(record.key().clone()), target.clone()))
-                    .await?;
-            }
-            if proven.is_some() {
-                proved.push(key.clone());
-            }
-            if let Some(newly_verified) = newly_verified.as_deref_mut() {
-                newly_verified.push(key);
-            }
-        }
-        // Once this walk completes, every object it read has a complete
-        // closure: each link was queued and then verified, settled, or already
-        // proven. Publishing per frontier keeps memory bounded; this walk never
-        // revisits a key, and a failing walk's caller discards the set.
-        if let Some(proven) = proven.as_deref_mut() {
-            proven.insert_batch(&proved).await?;
-            proved.clear();
-        }
-    }
-    Ok(ClosureStatus::Complete {
-        objects: reachable.len(),
-    })
+    walk_closures(
+        verifier,
+        snapshot,
+        overlay,
+        std::slice::from_ref(root),
+        union,
+        audit,
+        newly_verified,
+    )
+    .await
 }
 
 /// Both indexed lookup and ordered iteration require one slot per key.
@@ -405,6 +287,251 @@ async fn resolve_frontier(
                 .collect())
         }
     }
+}
+
+/// Walk the closures of `roots` breadth-first as one graph, in root order.
+async fn walk_closures<PS: BlobStore>(
+    verifier: ClosureVerifier<'_, PS>,
+    snapshot: &dyn MetadataSnapshot,
+    overlay: &BTreeMap<ObjectKey, ObjectRecord>,
+    roots: &[ObjectKey],
+    mut union: Option<&mut SpillSet<ObjectKey>>,
+    audit: ClosureAudit,
+    mut newly_verified: Option<&mut Vec<ObjectKey>>,
+) -> Result<ClosureStatus, RepositoryError> {
+    let ClosureVerifier {
+        payloads,
+        formats,
+        limits,
+        area,
+        mut proven,
+        #[cfg(test)]
+        mut peaks,
+    } = verifier;
+    // An incremental walk stops at verified objects, so it cannot also produce
+    // the complete union a transfer or archive plan needs.
+    debug_assert!(
+        !(matches!(audit, ClosureAudit::Incremental) && union.is_some()),
+        "an incremental closure walk cannot collect a complete union"
+    );
+    // Shared proofs are shortcuts; an exhaustive audit must reread everything.
+    debug_assert!(
+        !(matches!(audit, ClosureAudit::Exhaustive) && proven.is_some()),
+        "an exhaustive closure audit cannot trust earlier walks"
+    );
+    // Objects read in the current frontier, published to `proven` after it.
+    let mut proved = Vec::new();
+    let mut reachable = SpillSet::new(area.clone(), "closure");
+    let mut queue = TraversalQueue::new(area.clone());
+    for root in roots {
+        queue.push((None, root.clone())).await?;
+    }
+    loop {
+        // The walk pops before enqueuing, so both structures are at
+        // their largest between frontiers.
+        #[cfg(test)]
+        if let Some(peaks) = peaks.as_deref_mut() {
+            peaks.queued = peaks.queued.max(queue.len());
+        }
+        // Resolve a whole frontier per state call. Asking for one record at a
+        // time cost a blocking-task handoff and a connection lock per object,
+        // which dominated the walk; the queue is breadth-first, so draining a
+        // prefix of it visits exactly the same objects in exactly the same
+        // order as popping one at a time.
+        let mut frontier = Vec::new();
+        while frontier.len() < CLOSURE_FRONTIER {
+            let Some(step) = queue.pop().await? else {
+                break;
+            };
+            frontier.push(step);
+        }
+        if frontier.is_empty() {
+            break;
+        }
+        let keys: Vec<_> = frontier.iter().map(|(_, key)| key.clone()).collect();
+        let unread = &keys;
+        // A failed read may belong to a later sibling. Keep the successful
+        // batch path intact and isolate the failing slot only on error.
+        let mut resolution = Ok(());
+        let mut read = match resolve_frontier(snapshot, overlay, unread, audit).await {
+            Ok(records) => records,
+            Err(error) if unread.len() == 1 => {
+                resolution = Err(RepositoryError::from(error));
+                Vec::new()
+            }
+            Err(_) => {
+                let mut prefix = Vec::new();
+                for key in unread {
+                    match resolve_frontier(snapshot, overlay, std::slice::from_ref(key), audit)
+                        .await
+                    {
+                        Ok(mut record) => prefix.append(&mut record),
+                        Err(error) => {
+                            resolution = Err(RepositoryError::from(error));
+                            break;
+                        }
+                    }
+                }
+                prefix
+            }
+        }
+        .into_iter();
+        // Failed proof reads are retried in frontier order. Even a local
+        // spill error may belong to a later sibling.
+        let mut proofs = if let Some(proven) = proven.as_deref() {
+            proven.contains_batch(&keys).await.ok().map(Vec::into_iter)
+        } else {
+            None
+        };
+        let mut records = Vec::with_capacity(keys.len());
+        let mut settled = Vec::with_capacity(keys.len());
+        for key in &keys {
+            let Some(found) = read.next() else {
+                debug_assert!(resolution.is_err());
+                break;
+            };
+            let proved = match (&mut proofs, proven.as_deref()) {
+                (Some(proofs), _) => proofs.next().expect("one proof per fresh key"),
+                (None, Some(proven)) if found.is_some() => match proven.contains(key).await {
+                    Ok(proved) => proved,
+                    Err(error) => {
+                        resolution = Err(RepositoryError::from(error));
+                        break;
+                    }
+                },
+                _ => false,
+            };
+            // A present, verified record settles its entire subtree.
+            settled.push(
+                proved
+                    || found
+                        .as_ref()
+                        .is_some_and(|found| found.witness().is_recorded()),
+            );
+            records.push(found.map(WitnessedClosureRecord::into_record));
+        }
+        frontier.truncate(records.len());
+        // Whether the walk stops at a present record without verifying it.
+        // Only after the record is known to be present: collection prunes
+        // these marks with the objects they vouch for, and a walk that
+        // trusted a mark without looking would be unable to notice if one
+        // ever outlived its object.
+        // A built-in blob's record is its own completeness proof.
+        let stops_at = |position: usize, record: &ObjectRecord| {
+            settled[position]
+                || (matches!(audit, ClosureAudit::Incremental)
+                    && formats.intrinsically_complete(record))
+        };
+        let mut targets = TargetGroup::default();
+
+        for (position, (from, key)) in frontier.into_iter().enumerate() {
+            if !reachable.insert(key.clone()).await? {
+                continue;
+            }
+            if reachable.len() > limits.max_traversal_objects {
+                return Err(RepositoryError::LimitExceeded(format!(
+                    "closure traversal exceeded {} objects",
+                    limits.max_traversal_objects
+                )));
+            }
+            if let Some(union) = union.as_deref_mut() {
+                union.insert(key.clone()).await?;
+            }
+            let Some(record) = &records[position] else {
+                return Ok(ClosureStatus::Missing { from, missing: key });
+            };
+            if stops_at(position, record) {
+                records[position] = None;
+                continue;
+            }
+            let Some(format) = formats.get(key.namespace()) else {
+                return Ok(ClosureStatus::Unsupported { object: key });
+            };
+            let Some(mut payload) = payloads.open_read(&record.payload()).await? else {
+                return Ok(ClosureStatus::Invalid {
+                    object: key,
+                    reason: format!("physical payload {} is absent", record.payload()),
+                });
+            };
+            let mut payload = BlobPayloadReader::new(payload.as_mut(), record.payload_size());
+
+            if !targets.covers(position) {
+                // Assignment would retain the old group's decoded links
+                // throughout the next lookup.
+                drop(targets);
+                // Which frontier objects will have their direct targets read, so that
+                // consecutive ones share a lookup. A position the walk ends up
+                // skipping costs only its keys in one bounded read.
+                let reads_targets = |position: usize| {
+                    records[position].as_ref().is_some_and(|record| {
+                        !stops_at(position, record)
+                            && formats.get(record.key().namespace()).is_some()
+                    })
+                };
+                targets =
+                    TargetGroup::read(snapshot, overlay, &records, position, reads_targets).await?;
+                #[cfg(test)]
+                if let Some(peaks) = peaks.as_deref_mut() {
+                    peaks.target_slots = peaks.target_slots.max(targets.slots());
+                }
+            }
+            let leading = match targets.leading(position) {
+                Ok(leading) => leading,
+                Err(missing) => {
+                    return Ok(ClosureStatus::Missing {
+                        from: Some(key),
+                        missing: missing.clone(),
+                    });
+                }
+            };
+            let view = RepositoryDirectLinkView {
+                payloads,
+                snapshot,
+                overlay,
+                links: record.links(),
+                records: TargetRecords::Leading(leading.records),
+            };
+            if let Err(error) = format
+                .verify_links(
+                    VerificationContext::new(&key, &mut payload),
+                    record,
+                    &view,
+                    limits,
+                )
+                .await
+            {
+                return Ok(ClosureStatus::Invalid {
+                    object: key,
+                    reason: error.to_string(),
+                });
+            }
+            for target in record.links() {
+                queue
+                    .push((Some(record.key().clone()), target.clone()))
+                    .await?;
+            }
+            // Later lookups only inspect the unprocessed suffix.
+            records[position] = None;
+            if proven.is_some() {
+                proved.push(key.clone());
+            }
+            if let Some(newly_verified) = newly_verified.as_deref_mut() {
+                newly_verified.push(key);
+            }
+        }
+        resolution?;
+        // Once this walk completes, every object it read has a complete
+        // closure: each link was queued and then verified, settled, or already
+        // proven. Publishing per frontier keeps memory bounded; this walk never
+        // revisits a key, and a failing walk's caller discards the set.
+        if let Some(proven) = proven.as_deref_mut() {
+            proven.insert_batch(&proved).await?;
+            proved.clear();
+        }
+    }
+    Ok(ClosureStatus::Complete {
+        objects: reachable.len(),
+    })
 }
 
 pub(super) struct RepositoryDirectLinkView<'a, PS> {

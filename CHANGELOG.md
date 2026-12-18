@@ -176,6 +176,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   `WitnessedClosureRecord`. Its default combines `object_batch` and
   `validated_closures`; the memory, SQLite and s3wal backends answer it
   directly.
+- Closure walks read direct links in groups of up to 4,096 keys.
+  Format checks reuse the first slice and look up any links beyond it.
+  Failed batches retry in link order so a later read error cannot mask
+  an earlier missing link.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
