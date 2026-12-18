@@ -25,6 +25,8 @@ use crate::metadata::MetadataError;
 use crate::object::{BorrowedObjectKey, ObjectKey, ObjectRecord, RootName, RootRecord};
 
 #[cfg(test)]
+mod concurrent_reads;
+#[cfg(test)]
 pub(super) mod decoded_records;
 #[cfg(test)]
 use decoded_records::DecodedRecordTracker;
@@ -164,6 +166,8 @@ pub(super) struct ObjectShardStorage {
     #[cfg(test)]
     deletion_pause: Arc<Mutex<Option<Arc<MetadataDeletionPause>>>>,
     #[cfg(test)]
+    fetch_control: Option<Arc<concurrent_reads::FetchControl>>,
+    #[cfg(test)]
     fetch_delay: Option<FetchDelay>,
 }
 
@@ -247,6 +251,8 @@ impl ObjectShardStorage {
             write_pin: None,
             #[cfg(test)]
             deletion_pause: Arc::default(),
+            #[cfg(test)]
+            fetch_control: None,
             #[cfg(test)]
             fetch_delay: None,
         }
@@ -596,6 +602,11 @@ impl ObjectShardStorage {
             }
             false
         });
+        if requests.len() > 1 {
+            self.read_concurrently(keys, requests.into_values(), &mut batch)
+                .await;
+            return batch;
+        }
         for mut request in requests.into_values() {
             request.prune(&batch);
             if !request.slots.is_empty() {
@@ -631,6 +642,10 @@ impl ObjectShardStorage {
             self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some(entries));
         }
+        #[cfg(test)]
+        if let Some(control) = &self.fetch_control {
+            control.before_eviction(self, reference);
+        }
         self.cache
             .lock()
             .map_err(|_| MetadataError::Poisoned)?
@@ -648,6 +663,54 @@ impl ObjectShardStorage {
             return Ok(entries);
         }
         decode(&self.fetch(reference).await?).map_err(|error| shard_corruption(reference, error))
+    }
+
+    /// Refill each available slot with a miss or refresh. The byte budget
+    /// applies to declared transfer sizes, with one oversized shard allowed
+    /// when idle. Dropping this lookup drops all unfinished reads.
+    async fn read_concurrently<'a, P: Projection>(
+        &self,
+        keys: &[&ObjectKey],
+        requests: impl Iterator<Item = ShardRequest<'a, P>>,
+        batch: &mut LookupBatch<P>,
+    ) {
+        use futures::stream::{FuturesUnordered, StreamExt};
+
+        const MAX_READS: usize = 4;
+        const MAX_BYTES: u64 = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES;
+
+        let mut queued = requests.peekable();
+        let mut active = FuturesUnordered::new();
+        let mut bytes = 0_u64;
+        loop {
+            while active.len() < MAX_READS {
+                let Some(next) = queued.peek() else { break };
+                if next.slots[0] >= batch.entries.len() {
+                    queued.next();
+                    continue;
+                }
+                let size = next.reference.encoded_bytes;
+                if !active.is_empty() && bytes.saturating_add(size) > MAX_BYTES {
+                    break;
+                }
+                let mut request = queued.next().expect("peeked request");
+                request.prune(batch);
+                bytes += size;
+                active.push(async move {
+                    let found = self.fetch_request(keys, &mut request).await;
+                    (request, found)
+                });
+            }
+            let Some((request, found)) = active.next().await else {
+                break;
+            };
+            bytes -= request.reference.encoded_bytes;
+            request.scatter(found, batch);
+            if batch.entries.is_empty() {
+                // No earlier slot can supersede the error.
+                break;
+            }
+        }
     }
 
     pub(super) async fn lookup_root(
@@ -783,6 +846,11 @@ impl ObjectShardStorage {
     ) -> Result<VerifiedObjectShard, MetadataError> {
         let path = self.path(reference.digest);
         self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        let _transfer = match &self.fetch_control {
+            Some(control) => Some(control.begin(self, reference).await),
+            None => None,
+        };
         #[cfg(test)]
         if let Some(FetchDelay { digest, delay }) = self.fetch_delay
             && digest == reference.digest
@@ -2348,7 +2416,7 @@ mod tests {
         ));
     }
 
-    fn record(index: u32) -> ObjectRecord {
+    pub(super) fn record(index: u32) -> ObjectRecord {
         let key = ObjectKey::new(
             NamespaceId::try_from("bench.logical.v1").unwrap(),
             index.to_be_bytes().to_vec(),
