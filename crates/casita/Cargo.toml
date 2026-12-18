@@ -42,7 +42,7 @@ tokio = { version = "1.53.3", features = [
 ], optional = true }
 object_store = { version = "0.14", optional = true }
 # Pin the manifest and fragment format used by the experimental S3 profile.
-s3wal = { version = "=0.1.0", git = "https://github.com/cachix/s3wal", rev = "a861537d7366bd1a275d072ec11d8c1b761bf4cd", optional = true }
+s3wal = { version = "=0.1.0", git = "https://github.com/cachix/s3wal", rev = "8ee12d30e42748c1e6620d596c8a7e368be1c7ea", optional = true }
 # Creates disposable RustFS buckets for S3 tests and examples.
 aws-sdk-s3 = { version = "=1.165.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"], optional = true }
 # Security floors for independently resolved S3 and OCI consumers. The lockfile

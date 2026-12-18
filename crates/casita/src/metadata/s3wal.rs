@@ -5152,6 +5152,60 @@ mod tests {
         );
     }
 
+    // A GC split can leave a shallower snapshot after a full run. Rolling
+    // the middle pair must preserve both neighbours in log order.
+    #[test]
+    fn snapshot_rollover_preserves_retained_ranges_after_collection() {
+        use s3wal::{
+            FragmentSeqNo, LogPosition, Manifest, Setsum, SnapshotOptions, SnapshotPointer,
+        };
+
+        let mut manifest = Manifest::new_empty("rollover");
+        for (offset, depth) in (1_u8..).zip([3, 2, 2, 1]) {
+            let start = LogPosition::from_offset(u64::from(offset));
+            let mut setsum = Setsum::default();
+            setsum.insert(&[offset]);
+            manifest.setsum += setsum;
+            manifest.acc_bytes += 1;
+            manifest.snapshots.push(SnapshotPointer {
+                path_to_snapshot: s3wal::unprefixed_snapshot_path(setsum),
+                depth,
+                setsum,
+                start,
+                limit: start + 1usize,
+                num_bytes: 1,
+            });
+        }
+        let seq_no = FragmentSeqNo::from_u64(5);
+        manifest.apply_fragment(s3wal::Fragment {
+            path: s3wal::unprefixed_fragment_path(seq_no),
+            seq_no,
+            start: LogPosition::from_offset(5),
+            limit: LogPosition::from_offset(6),
+            num_bytes: 1,
+            setsum: Setsum::default(),
+        });
+        manifest.scrub().unwrap();
+        let before = manifest.clone();
+        let options = SnapshotOptions {
+            snapshot_rollover_threshold: 2,
+            fragment_rollover_threshold: 2,
+        };
+        let parent = manifest.generate_snapshot(options, "rollover").unwrap();
+        assert_eq!(parent.snapshots, before.snapshots[1..3]);
+        manifest.apply_snapshot(&parent).unwrap();
+        assert_eq!(
+            manifest.snapshots,
+            [
+                before.snapshots[0].clone(),
+                parent.to_pointer(),
+                before.snapshots[3].clone()
+            ]
+        );
+        assert_eq!(manifest.fragments, before.fragments);
+        manifest.scrub().unwrap();
+    }
+
     #[tokio::test]
     async fn collect_wal_replaces_the_delta_tail_with_a_latest_fence() {
         let _lock = rustfs_test_lock().lock().await;
