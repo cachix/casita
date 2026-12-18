@@ -7,7 +7,67 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::MetadataError;
-use crate::object::ObjectKey;
+use crate::object::{ObjectKey, ObjectRecord};
+
+/// Evidence that a present object's entire closure was validated.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ClosureWitness {
+    Absent,
+    Recorded,
+}
+
+impl ClosureWitness {
+    pub(super) fn is_recorded(self) -> bool {
+        self == Self::Recorded
+    }
+
+    #[cfg(feature = "s3")]
+    pub(super) fn merge(self, other: Self) -> Self {
+        match self {
+            Self::Recorded => Self::Recorded,
+            Self::Absent => other,
+        }
+    }
+}
+
+impl TryFrom<i64> for ClosureWitness {
+    type Error = MetadataError;
+
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Absent),
+            1 => Ok(Self::Recorded),
+            _ => Err(MetadataError::Corruption(format!(
+                "invalid closure witness {value}"
+            ))),
+        }
+    }
+}
+
+impl From<ClosureWitness> for i64 {
+    fn from(witness: ClosureWitness) -> Self {
+        match witness {
+            ClosureWitness::Absent => 0,
+            ClosureWitness::Recorded => 1,
+        }
+    }
+}
+
+/// The fields needed to decide whether to follow a record's links.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct WitnessedClosureRecord {
+    pub(super) record: ObjectRecord,
+    pub(super) witness: ClosureWitness,
+}
+
+impl WitnessedClosureRecord {
+    pub(super) fn visit(&self) -> ClosureVisit<'_> {
+        ClosureVisit {
+            links: self.record.links(),
+            witness: self.witness,
+        }
+    }
+}
 
 /// Breadth-first validation of the closures of newly named targets.
 ///
@@ -20,6 +80,14 @@ pub(crate) struct ClosureWalk<'a> {
     seen: BTreeSet<ObjectKey>,
     newly_validated: &'a BTreeSet<ObjectKey>,
     current: Option<(Option<ObjectKey>, ObjectKey)>,
+}
+
+/// What the lookup of a walked key found.
+pub(crate) struct ClosureVisit<'a> {
+    /// The record's links, in order.
+    pub(crate) links: &'a [ObjectKey],
+    /// A stored witness already validated the record's closure.
+    pub(super) witness: ClosureWitness,
 }
 
 impl<'a> ClosureWalk<'a> {
@@ -44,23 +112,20 @@ impl<'a> ClosureWalk<'a> {
         None
     }
 
-    /// Record the lookup of the key last returned by [`Self::next_key`]: its
-    /// ordered links and whether a stored witness already validated it.
-    pub(crate) fn visit(
-        &mut self,
-        found: Option<(&[ObjectKey], bool)>,
-    ) -> Result<(), MetadataError> {
+    /// Record the lookup of the key last returned by [`Self::next_key`], or
+    /// `None` when its record is missing.
+    pub(crate) fn visit(&mut self, found: Option<ClosureVisit<'_>>) -> Result<(), MetadataError> {
         let (from, key) = self
             .current
             .take()
             .expect("visit follows a key returned by next_key");
-        let Some((links, validated)) = found else {
+        let Some(ClosureVisit { links, witness }) = found else {
             return Err(MetadataError::MissingObject { missing: key, from });
         };
         // A validation witness is meaningful only beside a present record;
         // collection removes both together, so no deeper traversal can prove
         // more than the witness already does.
-        if validated || self.newly_validated.contains(&key) {
+        if witness.is_recorded() || self.newly_validated.contains(&key) {
             return Ok(());
         }
         self.queue.extend(
@@ -79,12 +144,29 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    #[test]
+    fn closure_witness_accepts_only_zero_and_one() {
+        for (value, witness) in [
+            (0_i64, ClosureWitness::Absent),
+            (1, ClosureWitness::Recorded),
+        ] {
+            assert_eq!(ClosureWitness::try_from(value).unwrap(), witness);
+            assert_eq!(i64::from(witness), value);
+        }
+        for value in [-1_i64, 2] {
+            assert!(matches!(
+                ClosureWitness::try_from(value),
+                Err(MetadataError::Corruption(_))
+            ));
+        }
+    }
+
     fn key(name: &str) -> ObjectKey {
         ObjectKey::blob(crate::BlobId::new(blake3::hash(name.as_bytes()).into()))
     }
 
     fn walk(
-        graph: &BTreeMap<ObjectKey, (Vec<ObjectKey>, bool)>,
+        graph: &BTreeMap<ObjectKey, (Vec<ObjectKey>, ClosureWitness)>,
         named: &[ObjectKey],
         newly_validated: &BTreeSet<ObjectKey>,
     ) -> Result<Vec<ObjectKey>, MetadataError> {
@@ -92,11 +174,10 @@ mod tests {
         let mut visited = Vec::new();
         while let Some(key) = walk.next_key() {
             visited.push(key.clone());
-            walk.visit(
-                graph
-                    .get(&key)
-                    .map(|(links, validated)| (links.as_slice(), *validated)),
-            )?;
+            walk.visit(graph.get(&key).map(|(links, witness)| ClosureVisit {
+                links,
+                witness: *witness,
+            }))?;
         }
         Ok(visited)
     }
@@ -105,8 +186,11 @@ mod tests {
     fn reports_the_missing_link_and_its_parent() {
         let (root, child, missing) = (key("root"), key("child"), key("missing"));
         let graph = BTreeMap::from([
-            (root.clone(), (vec![child.clone()], false)),
-            (child.clone(), (vec![missing.clone()], false)),
+            (root.clone(), (vec![child.clone()], ClosureWitness::Absent)),
+            (
+                child.clone(),
+                (vec![missing.clone()], ClosureWitness::Absent),
+            ),
         ]);
         match walk(&graph, &[root], &BTreeSet::new()) {
             Err(MetadataError::MissingObject {
@@ -141,9 +225,15 @@ mod tests {
         let (root, stored, fresh, missing) =
             (key("root"), key("stored"), key("fresh"), key("missing"));
         let graph = BTreeMap::from([
-            (root.clone(), (vec![stored.clone(), fresh.clone()], false)),
-            (stored.clone(), (vec![missing.clone()], true)),
-            (fresh.clone(), (vec![missing], false)),
+            (
+                root.clone(),
+                (vec![stored.clone(), fresh.clone()], ClosureWitness::Absent),
+            ),
+            (
+                stored.clone(),
+                (vec![missing.clone()], ClosureWitness::Recorded),
+            ),
+            (fresh.clone(), (vec![missing], ClosureWitness::Absent)),
         ]);
         let newly_validated = BTreeSet::from([fresh.clone()]);
         let visited = walk(&graph, std::slice::from_ref(&root), &newly_validated).unwrap();
@@ -154,9 +244,9 @@ mod tests {
     fn shared_descendants_are_visited_once() {
         let (a, b, shared) = (key("a"), key("b"), key("shared"));
         let graph = BTreeMap::from([
-            (a.clone(), (vec![shared.clone()], false)),
-            (b.clone(), (vec![shared.clone()], false)),
-            (shared.clone(), (vec![], false)),
+            (a.clone(), (vec![shared.clone()], ClosureWitness::Absent)),
+            (b.clone(), (vec![shared.clone()], ClosureWitness::Absent)),
+            (shared.clone(), (vec![], ClosureWitness::Absent)),
         ]);
         let visited = walk(&graph, &[a.clone(), b.clone(), a.clone()], &BTreeSet::new()).unwrap();
         assert_eq!(visited, vec![a, b, shared]);

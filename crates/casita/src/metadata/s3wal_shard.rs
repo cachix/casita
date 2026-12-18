@@ -17,6 +17,7 @@ use object_store::{
     Error as StorageError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path,
 };
 
+use super::closure::ClosureWitness;
 use crate::Digest;
 use crate::metadata::MetadataError;
 use crate::object::{ObjectKey, ObjectRecord, RootName, RootRecord};
@@ -449,7 +450,7 @@ impl ObjectShardStorage {
         &self,
         map: &StateShardMap,
         key: &ObjectKey,
-    ) -> Result<Option<(ObjectRecord, bool, u64)>, MetadataError> {
+    ) -> Result<Option<StoredObject>, MetadataError> {
         let Some(reference) = map.object_shard(key) else {
             return Ok(None);
         };
@@ -461,7 +462,7 @@ impl ObjectShardStorage {
     pub(super) async fn read(
         &self,
         reference: &ObjectShardRef,
-    ) -> Result<Vec<(ObjectRecord, bool, u64)>, MetadataError> {
+    ) -> Result<Vec<StoredObject>, MetadataError> {
         let bytes = self.get(reference).await?;
         decode_verified_object_shard(bytes.as_slice(), reference)
             .map_err(|error| shard_corruption(reference, error))
@@ -1087,16 +1088,57 @@ pub(super) fn decode_state_shard_map(bytes: &[u8]) -> io::Result<StateShardMap> 
     Ok(map)
 }
 
-pub(super) fn encode_object_shard(
-    entries: &[(ObjectRecord, bool, u64)],
-) -> io::Result<EncodedObjectShard> {
+/// An object record as a s3wal checkpoint shard or state stores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StoredObject {
+    pub(super) record: ObjectRecord,
+    /// The object's closure has a stored validation witness.
+    pub(super) witness: ClosureWitness,
+    /// The generation that first committed this object in its current
+    /// lifetime. Republishing the same record leaves it unchanged, and
+    /// checkpoints, compaction and collection preserve it.
+    pub(super) birth_generation: u64,
+}
+
+impl StoredObject {
+    /// Add a validation witness recorded after this object was stored.
+    pub(super) fn with_witness(mut self, witness: ClosureWitness) -> Self {
+        self.witness = self.witness.merge(witness);
+        self
+    }
+}
+
+#[cfg(test)]
+impl StoredObject {
+    /// An object without a validation witness, born at generation 0.
+    pub(super) fn unvalidated(record: ObjectRecord) -> Self {
+        Self {
+            record,
+            witness: ClosureWitness::Absent,
+            birth_generation: 0,
+        }
+    }
+
+    /// This object, first committed at `birth_generation`.
+    pub(super) fn born_at(mut self, birth_generation: u64) -> Self {
+        self.birth_generation = birth_generation;
+        self
+    }
+
+    /// This object with a validation witness.
+    pub(super) fn witnessed(self) -> Self {
+        self.with_witness(ClosureWitness::Recorded)
+    }
+}
+
+pub(super) fn encode_object_shard(entries: &[StoredObject]) -> io::Result<EncodedObjectShard> {
     if entries.is_empty() {
         return Err(io::Error::other(
             "refusing to encode an empty logical object shard",
         ));
     }
     for pair in entries.windows(2) {
-        if pair[0].0.key() >= pair[1].0.key() {
+        if pair[0].record.key() >= pair[1].record.key() {
             return Err(io::Error::other(
                 "logical object shard records are not strictly ordered",
             ));
@@ -1109,8 +1151,8 @@ pub(super) fn encode_object_shard(
         let block = encode_object_block(chunk);
         let digest = Digest::from(blake3::hash(&block));
         blocks.push(ObjectBlockRef {
-            first: chunk.first().expect("nonempty block").0.key().clone(),
-            last: chunk.last().expect("nonempty block").0.key().clone(),
+            first: chunk.first().expect("nonempty block").record.key().clone(),
+            last: chunk.last().expect("nonempty block").record.key().clone(),
             offset,
             encoded_bytes: block.len() as u64,
             digest,
@@ -1138,12 +1180,17 @@ pub(super) fn encode_object_shard(
     let digest = Digest::from(blake3::hash(&encoded));
     let validated = entries
         .iter()
-        .filter(|(_, validated, _)| *validated)
+        .filter(|entry| entry.witness.is_recorded())
         .count() as u64;
     Ok(EncodedObjectShard {
         reference: ObjectShardRef {
-            first: entries.first().expect("nonempty shard").0.key().clone(),
-            last: entries.last().expect("nonempty shard").0.key().clone(),
+            first: entries
+                .first()
+                .expect("nonempty shard")
+                .record
+                .key()
+                .clone(),
+            last: entries.last().expect("nonempty shard").record.key().clone(),
             digest,
             entries: entries.len() as u64,
             validated,
@@ -1284,7 +1331,7 @@ pub(super) fn lookup_object_shard(
     bytes: &[u8],
     reference: &ObjectShardRef,
     key: &ObjectKey,
-) -> io::Result<Option<(ObjectRecord, bool, u64)>> {
+) -> io::Result<Option<StoredObject>> {
     verify_object_shard(bytes, reference)?;
     lookup_verified_object_shard(bytes, reference, key)
 }
@@ -1293,7 +1340,7 @@ fn lookup_verified_object_shard(
     bytes: &[u8],
     reference: &ObjectShardRef,
     key: &ObjectKey,
-) -> io::Result<Option<(ObjectRecord, bool, u64)>> {
+) -> io::Result<Option<StoredObject>> {
     if key < &reference.first || key > &reference.last {
         return Ok(None);
     }
@@ -1313,7 +1360,7 @@ fn lookup_verified_object_shard(
 pub(super) fn decode_object_shard(
     bytes: &[u8],
     reference: &ObjectShardRef,
-) -> io::Result<Vec<(ObjectRecord, bool, u64)>> {
+) -> io::Result<Vec<StoredObject>> {
     verify_object_shard(bytes, reference)?;
     decode_verified_object_shard(bytes, reference)
 }
@@ -1321,7 +1368,7 @@ pub(super) fn decode_object_shard(
 fn decode_verified_object_shard(
     bytes: &[u8],
     reference: &ObjectShardRef,
-) -> io::Result<Vec<(ObjectRecord, bool, u64)>> {
+) -> io::Result<Vec<StoredObject>> {
     let blocks = decode_block_directory(bytes)?;
     let capacity = usize::try_from(reference.entries)
         .map_err(|_| io::Error::other("logical object count overflows usize"))?;
@@ -1336,11 +1383,11 @@ fn decode_verified_object_shard(
     if entries.len() as u64 != reference.entries
         || entries
             .iter()
-            .filter(|(_, validated, _)| *validated)
+            .filter(|entry| entry.witness.is_recorded())
             .count() as u64
             != reference.validated
-        || entries.first().map(|entry| entry.0.key()) != Some(&reference.first)
-        || entries.last().map(|entry| entry.0.key()) != Some(&reference.last)
+        || entries.first().map(|entry| entry.record.key()) != Some(&reference.first)
+        || entries.last().map(|entry| entry.record.key()) != Some(&reference.last)
     {
         return Err(io::Error::other("logical object shard metadata mismatch"));
     }
@@ -1363,41 +1410,38 @@ fn verify_object_shard(bytes: &[u8], reference: &ObjectShardRef) -> io::Result<(
     Ok(())
 }
 
-fn encode_object_block(entries: &[(ObjectRecord, bool, u64)]) -> Vec<u8> {
+fn encode_object_block(entries: &[StoredObject]) -> Vec<u8> {
     let mut encoded = Vec::new();
     encoded.extend_from_slice(BLOCK_MAGIC_V2);
     encoded.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    for (record, _, _) in entries {
-        put_bytes(&mut encoded, &record.encode());
+    for entry in entries {
+        put_bytes(&mut encoded, &entry.record.encode());
     }
     let mut validated = vec![0_u8; entries.len().div_ceil(8)];
-    for (index, (_, is_validated, _)) in entries.iter().enumerate() {
-        if *is_validated {
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.witness.is_recorded() {
             validated[index / 8] |= 1 << (index % 8);
         }
     }
     encoded.extend_from_slice(&validated);
-    for (_, _, generation) in entries {
-        encoded.extend_from_slice(&generation.to_le_bytes());
+    for entry in entries {
+        encoded.extend_from_slice(&entry.birth_generation.to_le_bytes());
     }
     encoded
 }
 
-fn lookup_object_block(
-    bytes: &[u8],
-    key: &ObjectKey,
-) -> io::Result<Option<(ObjectRecord, bool, u64)>> {
-    for (record, validated, generation) in decode_object_block(bytes)? {
-        match record.key().cmp(key) {
+fn lookup_object_block(bytes: &[u8], key: &ObjectKey) -> io::Result<Option<StoredObject>> {
+    for entry in decode_object_block(bytes)? {
+        match entry.record.key().cmp(key) {
             std::cmp::Ordering::Less => {}
-            std::cmp::Ordering::Equal => return Ok(Some((record, validated, generation))),
+            std::cmp::Ordering::Equal => return Ok(Some(entry)),
             std::cmp::Ordering::Greater => return Ok(None),
         }
     }
     Ok(None)
 }
 
-fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<(ObjectRecord, bool, u64)>> {
+fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<StoredObject>> {
     let mut input = Input::new(bytes);
     let magic = input.take(8)?;
     if magic != BLOCK_MAGIC_V1 && magic != BLOCK_MAGIC_V2 {
@@ -1427,7 +1471,7 @@ fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<(ObjectRecord, bool, u64)
             "logical validation bitset has nonzero padding bits",
         ));
     }
-    let generations = if magic == BLOCK_MAGIC_V2 {
+    let birth_generations = if magic == BLOCK_MAGIC_V2 {
         (0..count)
             .map(|_| input.u64())
             .collect::<io::Result<Vec<_>>>()?
@@ -1438,12 +1482,14 @@ fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<(ObjectRecord, bool, u64)
     Ok(entries
         .into_iter()
         .enumerate()
-        .map(|(index, record)| {
-            (
-                record,
-                validated[index / 8] & (1 << (index % 8)) != 0,
-                generations[index],
-            )
+        .map(|(index, record)| StoredObject {
+            record,
+            witness: if validated[index / 8] & (1 << (index % 8)) != 0 {
+                ClosureWitness::Recorded
+            } else {
+                ClosureWitness::Absent
+            },
+            birth_generation: birth_generations[index],
         })
         .collect())
 }
@@ -1649,14 +1695,36 @@ mod tests {
         )
     }
 
+    /// Mixed shard fixture with a witness on every third entry.
+    fn sample_entry(record: ObjectRecord, index: u64) -> StoredObject {
+        StoredObject {
+            record,
+            witness: if index.is_multiple_of(3) {
+                ClosureWitness::Recorded
+            } else {
+                ClosureWitness::Absent
+            },
+            birth_generation: index,
+        }
+    }
+
     #[test]
     fn legacy_object_blocks_receive_generation_zero() {
-        let entries = vec![(record(1), true, 17), (record(2), false, 29)];
+        let entries = vec![
+            StoredObject::unvalidated(record(1)).witnessed().born_at(17),
+            StoredObject::unvalidated(record(2)).born_at(29),
+        ];
         let mut bytes = encode_object_block(&entries);
         bytes[..8].copy_from_slice(BLOCK_MAGIC_V1);
         bytes.truncate(bytes.len() - entries.len() * 8);
         let decoded = decode_object_block(&bytes).unwrap();
-        assert_eq!(decoded, vec![(record(1), true, 0), (record(2), false, 0)]);
+        assert_eq!(
+            decoded,
+            vec![
+                StoredObject::unvalidated(record(1)).witnessed(),
+                StoredObject::unvalidated(record(2))
+            ]
+        );
         let current = encode_object_block(&decoded);
         assert_eq!(decode_object_block(&current).unwrap(), decoded);
     }
@@ -1665,7 +1733,9 @@ mod tests {
     async fn listed_shard_keys_match_pins_and_survive_repeated_deletion() {
         let storage = Arc::new(object_store::memory::InMemory::new());
         let shards = ObjectShardStorage::new(storage, Path::parse("test%23/state").unwrap(), 0);
-        let object = encode_object_shard(&[(record(1), true, 1)]).unwrap();
+        let object =
+            encode_object_shard(&[StoredObject::unvalidated(record(1)).witnessed().born_at(1)])
+                .unwrap();
         shards.put(&object).await.unwrap();
         let paths = shards.list_paths().await.unwrap();
         assert_eq!(paths, [shards.path(object.reference.digest)]);
@@ -1698,7 +1768,9 @@ mod tests {
             storage,
             "claimed-writes/online-pins-v1".into(),
         ));
-        let object = encode_object_shard(&[(record(1), true, 1)]).unwrap();
+        let object =
+            encode_object_shard(&[StoredObject::unvalidated(record(1)).witnessed().born_at(1)])
+                .unwrap();
         let root = encode_root_shard(&[root(1)]).unwrap();
         let object_path = shards.path(object.reference.digest);
         let root_path = shards.root_path(root.reference.digest);
@@ -1811,19 +1883,30 @@ mod tests {
     #[test]
     fn object_shard_routes_blocks_and_round_trips_in_key_order() {
         let entries = (0..1_100)
-            .map(|index| (record(index), index % 3 == 0, u64::from(index)))
+            .map(|index| sample_entry(record(index), index.into()))
             .collect::<Vec<_>>();
         let encoded = encode_object_shard(&entries).unwrap();
         let map = StateShardMap {
             objects: vec![encoded.reference.clone()],
             object_count: entries.len() as u64,
-            validated_count: entries.iter().filter(|entry| entry.1).count() as u64,
+            validated_count: entries
+                .iter()
+                .filter(|entry| entry.witness.is_recorded())
+                .count() as u64,
             ..StateShardMap::default()
         };
         let map = decode_state_shard_map(&encode_state_shard_map(&map).unwrap()).unwrap();
-        assert_eq!(map.object_shard(entries[777].0.key()), map.objects.first());
         assert_eq!(
-            lookup_object_shard(&encoded.bytes, &encoded.reference, entries[777].0.key()).unwrap(),
+            map.object_shard(entries[777].record.key()),
+            map.objects.first()
+        );
+        assert_eq!(
+            lookup_object_shard(
+                &encoded.bytes,
+                &encoded.reference,
+                entries[777].record.key()
+            )
+            .unwrap(),
             Some(entries[777].clone())
         );
         assert_eq!(
@@ -1834,7 +1917,8 @@ mod tests {
 
     #[test]
     fn object_blocks_reject_truncation_and_trailing_bytes() {
-        let bytes = encode_object_block(&[(record(1), true, 17)]);
+        let bytes =
+            encode_object_block(&[StoredObject::unvalidated(record(1)).witnessed().born_at(17)]);
         for end in 0..bytes.len() {
             assert!(
                 decode_object_block(&bytes[..end]).is_err(),
@@ -1858,7 +1942,9 @@ mod tests {
 
     #[test]
     fn shard_and_map_corruption_are_rejected() {
-        let encoded = encode_object_shard(&[(record(1), true, 17)]).unwrap();
+        let encoded =
+            encode_object_shard(&[StoredObject::unvalidated(record(1)).witnessed().born_at(17)])
+                .unwrap();
         let mut corrupt = encoded.bytes.to_vec();
         let at = corrupt.len() / 2;
         corrupt[at] ^= 1;
@@ -1940,7 +2026,7 @@ mod tests {
     async fn immutable_storage_uses_one_cold_get_then_the_bounded_cache() {
         let storage = Arc::new(object_store::memory::InMemory::new());
         let entries = (0..1_100)
-            .map(|index| (record(index), index % 3 == 0, u64::from(index)))
+            .map(|index| sample_entry(record(index), index.into()))
             .collect::<Vec<_>>();
         let encoded = encode_object_shard(&entries).unwrap();
         let map = StateShardMap {
@@ -1955,11 +2041,17 @@ mod tests {
 
         let reader = ObjectShardStorage::new(storage, "repo/state".into(), encoded.bytes.len() * 2);
         assert_eq!(
-            reader.lookup(&map, entries[700].0.key()).await.unwrap(),
+            reader
+                .lookup(&map, entries[700].record.key())
+                .await
+                .unwrap(),
             Some(entries[700].clone())
         );
         assert_eq!(
-            reader.lookup(&map, entries[701].0.key()).await.unwrap(),
+            reader
+                .lookup(&map, entries[701].record.key())
+                .await
+                .unwrap(),
             Some(entries[701].clone())
         );
         assert_eq!(reader.stats().get_requests, 1);
@@ -1982,8 +2074,8 @@ mod tests {
         let mut max_shard_bytes = 0_usize;
         let mut last_shard = None;
         for index in 0..entries {
-            let entry = (record(index), index % 3 == 0, u64::from(index));
-            let encoded_bytes = entry.0.encode().len() as u64 + 9;
+            let entry = sample_entry(record(index), index.into());
+            let encoded_bytes = entry.record.encode().len() as u64 + 9;
             if !pending.is_empty()
                 && pending_bytes.saturating_add(encoded_bytes) > DEFAULT_OBJECT_SHARD_TARGET_BYTES
             {

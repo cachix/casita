@@ -24,12 +24,13 @@ async fn checkpoint_window_amplification() {
     let entries: u32 = 1024;
     let generations: u32 = 128;
     for interval in [9u32, 64, 128] {
-        let storage = Arc::new(object_store::memory::InMemory::new());
+        let storage: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
         let shards = ObjectShardStorage::new(storage, "experiment".into(), 0);
         let mut map = StateShardMap::default();
         for group in 0..groups {
             let objects = (0..entries)
-                .map(|n| (record(group * 1_000_000 + n * 512), false, 0))
+                .map(|n| StoredObject::unvalidated(record(group * 1_000_000 + n * 512)))
                 .collect::<Vec<_>>();
             let encoded = encode_object_shard(&objects).unwrap();
             shards.put(&encoded).await.unwrap();
@@ -46,7 +47,7 @@ async fn checkpoint_window_amplification() {
             for group in 0..groups {
                 let object = record(group * 1_000_000 + generation * 2 + 1);
                 state
-                    .births
+                    .birth_generations
                     .insert(object.key().clone(), u64::from(generation) + 1);
                 state.generation = u64::from(generation) + 1;
                 state.objects.insert(object.key().clone(), object);
@@ -90,7 +91,7 @@ async fn checkpoint_window_amplification() {
                         .await
                         .unwrap()
                         .unwrap()
-                        .0,
+                        .record,
                     expected
                 );
             }
