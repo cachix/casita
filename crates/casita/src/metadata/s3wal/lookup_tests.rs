@@ -27,7 +27,7 @@ async fn batch_state_lookup_matches_point_lookup_with_overlay_and_births() {
         state.objects.insert(record.key().clone(), record);
     }
     let keys = [3, 0, 2, 1, 1, 4].map(|index| logical_record(index).key().clone());
-    let batch = lookup_state_objects(&shards, &state, &keys.each_ref())
+    let batch = lookup_state_objects::<StoredObject>(&shards, &state, &keys.each_ref())
         .await
         .unwrap();
     for (key, found) in keys.iter().zip(&batch) {

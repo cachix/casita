@@ -50,6 +50,10 @@ pub enum NamespaceIdError {
 }
 
 impl NamespaceId {
+    fn from_encoded(bytes: &[u8]) -> Result<Self, NamespaceIdError> {
+        Ok(Self(Self::validate_encoded(bytes)?.to_owned()))
+    }
+
     fn validate(value: &str) -> Result<(), NamespaceIdError> {
         if value.is_empty() {
             return Err(NamespaceIdError::Empty);
@@ -88,6 +92,13 @@ impl NamespaceId {
         }
 
         Err(NamespaceIdError::InvalidSyntax)
+    }
+
+    /// Check a namespace borrowed from an encoded key without allocating.
+    pub(crate) fn validate_encoded(bytes: &[u8]) -> Result<&str, NamespaceIdError> {
+        let value = std::str::from_utf8(bytes).map_err(|_| NamespaceIdError::NonAscii)?;
+        Self::validate(value)?;
+        Ok(value)
     }
 
     /// The exact ASCII namespace bytes.
@@ -240,10 +251,7 @@ impl ObjectKey {
     }
 
     fn decode_from(reader: &mut EncodingReader<'_>) -> Result<Self, LogicalEncodingError> {
-        let namespace = reader.read_bounded_bytes(MAX_NAMESPACE_LEN)?;
-        let namespace = std::str::from_utf8(namespace)
-            .map_err(|_| LogicalEncodingError::Namespace(NamespaceIdError::NonAscii))?;
-        let namespace = NamespaceId::try_from(namespace)?;
+        let namespace = NamespaceId::from_encoded(reader.read_bounded_bytes(MAX_NAMESPACE_LEN)?)?;
         let native_id = Bytes::copy_from_slice(reader.read_bounded_bytes(MAX_NATIVE_ID_LEN)?);
         Ok(Self::new(namespace, native_id)?)
     }

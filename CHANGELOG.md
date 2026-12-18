@@ -158,6 +158,8 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - s3wal batches checkpoint lookups for publication, replay and snapshots
   in groups of up to 512 keys. Closure walks queue each reachable key once.
   Sparse collection reads pages of up to 1,024 keys.
+- s3wal decodes only requested checkpoint records. Read-only witness lookups
+  read the validation bits without decoding records or their links.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;

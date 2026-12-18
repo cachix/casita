@@ -87,7 +87,7 @@ async fn checkpoint_window_amplification() {
                 let expected = record(group * 1_000_000 + generation * 2 + 1);
                 assert_eq!(
                     shards
-                        .lookup(state.base_objects.as_ref(), expected.key())
+                        .lookup::<StoredObject>(state.base_objects.as_ref(), expected.key())
                         .await
                         .unwrap()
                         .unwrap()

@@ -2,9 +2,9 @@
 //!
 //! Object and named-root shards preserve canonical order so complete
 //! inventories can concatenate them without a global merge. Object shards
-//! contain authenticated blocks and a compact trailing directory; a point
-//! lookup routes map -> shard -> block and decodes at most
-//! [`OBJECT_BLOCK_ENTRIES`] records.
+//! contain authenticated blocks and a compact trailing directory; a lookup
+//! routes map -> shard -> block, checks that block's framing and key order,
+//! and decodes only the record it selects.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -17,10 +17,13 @@ use object_store::{
     Error as StorageError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path,
 };
 
-use super::closure::ClosureWitness;
+use super::closure::{ClosureWitness, WitnessedClosureRecord};
 use crate::Digest;
 use crate::metadata::MetadataError;
-use crate::object::{ObjectKey, ObjectRecord, RootName, RootRecord};
+use crate::object::{
+    MAX_NAMESPACE_LEN, MAX_NATIVE_ID_LEN, NamespaceId, ObjectKey, ObjectRecord, RootName,
+    RootRecord,
+};
 
 #[cfg(test)]
 pub(super) mod decoded_records;
@@ -451,11 +454,11 @@ impl ObjectShardStorage {
         }
     }
 
-    pub(super) async fn lookup(
+    pub(super) async fn lookup<P: Projection>(
         &self,
         map: &StateShardMap,
         key: &ObjectKey,
-    ) -> Result<Option<StoredObject>, MetadataError> {
+    ) -> Result<Option<P>, MetadataError> {
         let Some(reference) = map.object_shard(key) else {
             return Ok(None);
         };
@@ -466,14 +469,14 @@ impl ObjectShardStorage {
 
     /// Return one result per key, in input order, reading each routed shard
     /// once and decoding each selected block once.
-    pub(super) async fn lookup_batch(
+    pub(super) async fn lookup_batch<P: Projection>(
         &self,
         map: &StateShardMap,
         keys: &[&ObjectKey],
-    ) -> Result<Vec<Option<StoredObject>>, MetadataError> {
+    ) -> Result<Vec<Option<P>>, MetadataError> {
         // Closure verification often requests just one record.
         if let [key] = keys {
-            return Ok(vec![self.lookup(map, key).await?]);
+            return Ok(vec![self.lookup::<P>(map, key).await?]);
         }
         let mut found = vec![None; keys.len()];
         // Keyed by each shard's first key, so shards are read in key order.
@@ -493,7 +496,7 @@ impl ObjectShardStorage {
         for ShardRequest { reference, slots } in requests.into_values() {
             let bytes = self.get(reference).await?;
             let requested = slots.iter().map(|slot| keys[*slot]).collect::<Vec<_>>();
-            let stored = lookup_verified_object_shard_batch(&bytes, reference, &requested)
+            let stored = lookup_verified_object_shard_batch::<P>(&bytes, reference, &requested)
                 .map_err(|error| shard_corruption(reference, error))?;
             debug_assert_eq!(stored.len(), slots.len());
             for (slot, stored) in slots.into_iter().zip(stored) {
@@ -1146,6 +1149,38 @@ pub(super) fn decode_state_shard_map(bytes: &[u8]) -> io::Result<StateShardMap> 
     Ok(map)
 }
 
+/// Decode only the fields requested by this lookup.
+pub(super) trait Projection: Clone {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self>;
+}
+
+impl Projection for ObjectRecord {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        block.record(at)
+    }
+}
+
+impl Projection for ClosureWitness {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        Ok(block.witness(at))
+    }
+}
+
+impl Projection for WitnessedClosureRecord {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        Ok(Self {
+            record: block.record(at)?,
+            witness: block.witness(at),
+        })
+    }
+}
+
+impl Projection for StoredObject {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        block.entry(at)
+    }
+}
+
 /// An object record as a s3wal checkpoint shard or state stores it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StoredObject {
@@ -1394,11 +1429,11 @@ pub(super) fn lookup_object_shard(
     lookup_verified_object_shard(bytes, reference, key)
 }
 
-fn lookup_verified_object_shard(
+fn lookup_verified_object_shard<P: Projection>(
     bytes: &[u8],
     reference: &ObjectShardRef,
     key: &ObjectKey,
-) -> io::Result<Option<StoredObject>> {
+) -> io::Result<Option<P>> {
     if key < &reference.first || key > &reference.last {
         return Ok(None);
     }
@@ -1411,7 +1446,10 @@ fn lookup_verified_object_shard(
     if Digest::from(blake3::hash(encoded)) != block.digest {
         return Err(io::Error::other("logical object block checksum mismatch"));
     }
-    lookup_object_block(encoded, key)
+    let view = ObjectBlockView::parse(encoded)?;
+    view.find(key)
+        .map(|at| P::from_block(&view, at))
+        .transpose()
 }
 
 /// The requests one routed object shard answers in a batch lookup.
@@ -1421,11 +1459,19 @@ struct ShardRequest<'a> {
     slots: Vec<usize>,
 }
 
-fn lookup_verified_object_shard_batch(
+/// A requested key found in an object block.
+struct BlockHit {
+    /// The index of its record in the block.
+    record: usize,
+    /// The result slot it fills.
+    slot: usize,
+}
+
+fn lookup_verified_object_shard_batch<P: Projection>(
     bytes: &[u8],
     reference: &ObjectShardRef,
     keys: &[&ObjectKey],
-) -> io::Result<Vec<Option<StoredObject>>> {
+) -> io::Result<Vec<Option<P>>> {
     let mut found = vec![None; keys.len()];
     let blocks = decode_block_directory(bytes)?;
     // One bucket per directory entry. Only touched blocks allocate slots.
@@ -1451,13 +1497,26 @@ fn lookup_verified_object_shard_batch(
         if Digest::from(blake3::hash(encoded)) != block.digest {
             return Err(io::Error::other("logical object block checksum mismatch"));
         }
-        // Decode the entire authenticated block, retaining all point-lookup
-        // validation even when only its first record was requested.
-        let records = decode_object_block(encoded)?;
-        for slot in slots {
-            if let Ok(at) = records.binary_search_by(|entry| entry.record.key().cmp(keys[slot])) {
-                found[slot] = Some(records[at].clone());
+        // Publications look up mostly absent keys, each usually in its own
+        // block: check the whole block, but decode only requested records.
+        let block = ObjectBlockView::parse(encoded)?;
+        let mut hits = slots
+            .into_iter()
+            .filter_map(|slot| {
+                block
+                    .find(keys[slot])
+                    .map(|record| BlockHit { record, slot })
+            })
+            .collect::<Vec<_>>();
+        // Decode each found record once; a key requested more than once
+        // shares its decoding.
+        hits.sort_unstable_by_key(|hit| hit.record);
+        for same_record in hits.chunk_by(|left, right| left.record == right.record) {
+            let stored = P::from_block(&block, same_record[0].record)?;
+            for hit in &same_record[1..] {
+                found[hit.slot] = Some(stored.clone());
             }
+            found[same_record[0].slot] = Some(stored);
         }
     }
     Ok(found)
@@ -1537,72 +1596,158 @@ fn encode_object_block(entries: &[StoredObject]) -> Vec<u8> {
     encoded
 }
 
+#[cfg(test)]
 fn lookup_object_block(bytes: &[u8], key: &ObjectKey) -> io::Result<Option<StoredObject>> {
-    for entry in decode_object_block(bytes)? {
-        match entry.record.key().cmp(key) {
-            std::cmp::Ordering::Less => {}
-            std::cmp::Ordering::Equal => return Ok(Some(entry)),
-            std::cmp::Ordering::Greater => return Ok(None),
-        }
-    }
-    Ok(None)
+    let block = ObjectBlockView::parse(bytes)?;
+    block.find(key).map(|at| block.entry(at)).transpose()
 }
 
 fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<StoredObject>> {
-    #[cfg(test)]
-    DecodedRecordTracker::start_block();
-    let mut input = Input::new(bytes);
-    let magic = input.take(8)?;
-    if magic != BLOCK_MAGIC_V1 && magic != BLOCK_MAGIC_V2 {
-        return Err(io::Error::other("invalid logical object block"));
+    let block = ObjectBlockView::parse(bytes)?;
+    (0..block.records.len()).map(|at| block.entry(at)).collect()
+}
+
+/// An object block whose framing, key order and trailing columns are checked,
+/// with every record left encoded until [`Self::entry`] decodes it.
+pub(super) struct ObjectBlockView<'a> {
+    /// The block's records, in key order.
+    records: Vec<EncodedRecord<'a>>,
+    validated: &'a [u8],
+    /// Absent from v1 blocks, whose records all have birth generation zero.
+    birth_generations: Option<&'a [u8]>,
+}
+
+/// The namespace and native identifier that begin an encoded object record.
+/// The derived order compares the namespace first, then the native
+/// identifier, exactly as [`ObjectKey`] orders decoded keys.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct EncodedKey<'a> {
+    namespace: &'a [u8],
+    native_id: &'a [u8],
+}
+
+impl<'a> EncodedKey<'a> {
+    /// The encoded form of a decoded key, for comparison with stored keys.
+    fn from_key(key: &'a ObjectKey) -> Self {
+        Self {
+            namespace: key.namespace().as_bytes(),
+            native_id: key.native_id(),
+        }
     }
-    let count = input.count(OBJECT_BLOCK_ENTRIES, 8)?;
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let record = ObjectRecord::decode(input.bytes()?).map_err(io::Error::other)?;
+
+    /// Borrow the key that begins encoded object record `record`, within the
+    /// limits its decoding enforces. The rest of the record is left unread.
+    fn from_record(record: &'a [u8]) -> io::Result<Self> {
+        let mut input = Input::new(record);
+        let namespace = input.bytes()?;
+        let native_id = input.bytes()?;
+        if namespace.len() > MAX_NAMESPACE_LEN || native_id.len() > MAX_NATIVE_ID_LEN {
+            return Err(io::Error::other("logical object key exceeds its limits"));
+        }
+        Ok(Self {
+            namespace,
+            native_id,
+        })
+    }
+}
+
+/// An object record left encoded, with its key borrowed from the encoding.
+struct EncodedRecord<'a> {
+    key: EncodedKey<'a>,
+    /// The record's complete encoding, key included.
+    bytes: &'a [u8],
+}
+
+impl<'a> ObjectBlockView<'a> {
+    fn parse(bytes: &'a [u8]) -> io::Result<Self> {
         #[cfg(test)]
-        DecodedRecordTracker::track(&record);
-        if entries
-            .last()
-            .is_some_and(|previous: &ObjectRecord| previous.key() >= record.key())
+        DecodedRecordTracker::start_block();
+        let mut input = Input::new(bytes);
+        let magic = input.take(8)?;
+        if magic != BLOCK_MAGIC_V1 && magic != BLOCK_MAGIC_V2 {
+            return Err(io::Error::other("invalid logical object block"));
+        }
+        let count = input.count(OBJECT_BLOCK_ENTRIES, 8)?;
+        let mut records = Vec::<EncodedRecord<'a>>::with_capacity(count);
+        for _ in 0..count {
+            let bytes = input.bytes()?;
+            let key = EncodedKey::from_record(bytes)?;
+            // Equal namespaces are contiguous in key order.
+            if records
+                .last()
+                .is_none_or(|previous| previous.key.namespace != key.namespace)
+            {
+                NamespaceId::validate_encoded(key.namespace).map_err(io::Error::other)?;
+            }
+            if records.last().is_some_and(|previous| previous.key >= key) {
+                return Err(io::Error::other(
+                    "logical object block records are not strictly ordered",
+                ));
+            }
+            records.push(EncodedRecord { key, bytes });
+        }
+        let validated = input.take(count.div_ceil(8))?;
+        if !count.is_multiple_of(8)
+            && validated
+                .last()
+                .is_some_and(|last| last >> (count % 8) != 0)
         {
             return Err(io::Error::other(
-                "logical object block records are not strictly ordered",
+                "logical validation bitset has nonzero padding bits",
             ));
         }
-        entries.push(record);
-    }
-    let validated = input.take(count.div_ceil(8))?;
-    if !count.is_multiple_of(8)
-        && validated
-            .last()
-            .is_some_and(|last| last >> (count % 8) != 0)
-    {
-        return Err(io::Error::other(
-            "logical validation bitset has nonzero padding bits",
-        ));
-    }
-    let birth_generations = if magic == BLOCK_MAGIC_V2 {
-        (0..count)
-            .map(|_| input.u64())
-            .collect::<io::Result<Vec<_>>>()?
-    } else {
-        vec![0; count]
-    };
-    input.finish()?;
-    Ok(entries
-        .into_iter()
-        .enumerate()
-        .map(|(index, record)| StoredObject {
-            record,
-            witness: if validated[index / 8] & (1 << (index % 8)) != 0 {
-                ClosureWitness::Recorded
-            } else {
-                ClosureWitness::Absent
-            },
-            birth_generation: birth_generations[index],
+        let birth_generations = if magic == BLOCK_MAGIC_V2 {
+            Some(input.take(count * 8)?)
+        } else {
+            None
+        };
+        input.finish()?;
+        Ok(Self {
+            records,
+            validated,
+            birth_generations,
         })
-        .collect())
+    }
+
+    /// The index of the record whose key is `key`, without decoding records.
+    fn find(&self, key: &ObjectKey) -> Option<usize> {
+        let key = EncodedKey::from_key(key);
+        self.records
+            .binary_search_by(|candidate| candidate.key.cmp(&key))
+            .ok()
+    }
+
+    fn record(&self, at: usize) -> io::Result<ObjectRecord> {
+        let record = ObjectRecord::decode(self.records[at].bytes).map_err(io::Error::other)?;
+        #[cfg(test)]
+        DecodedRecordTracker::track(&record);
+        Ok(record)
+    }
+
+    fn witness(&self, at: usize) -> ClosureWitness {
+        if self.validated[at / 8] & (1 << (at % 8)) != 0 {
+            ClosureWitness::Recorded
+        } else {
+            ClosureWitness::Absent
+        }
+    }
+
+    /// Decode the record at `at`, with its validation and birth generation.
+    fn entry(&self, at: usize) -> io::Result<StoredObject> {
+        let record = self.record(at)?;
+        let birth_generation = self.birth_generations.map_or(0, |birth_generations| {
+            u64::from_le_bytes(
+                birth_generations[at * 8..at * 8 + 8]
+                    .try_into()
+                    .expect("each birth generation is eight bytes"),
+            )
+        });
+        Ok(StoredObject {
+            record,
+            witness: self.witness(at),
+            birth_generation,
+        })
+    }
 }
 
 fn encode_block_directory(blocks: &[ObjectBlockRef]) -> Vec<u8> {
@@ -1787,7 +1932,7 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlobId, NamespaceId};
+    use crate::BlobId;
 
     fn record(index: u32) -> ObjectRecord {
         let key = ObjectKey::new(
@@ -1838,6 +1983,62 @@ mod tests {
         );
         let current = encode_object_block(&decoded);
         assert_eq!(decode_object_block(&current).unwrap(), decoded);
+        // Lookups read the same records from the legacy layout.
+        assert_eq!(
+            lookup_object_block(&bytes, record(2).key()).unwrap(),
+            Some(StoredObject::unvalidated(record(2)))
+        );
+        assert_eq!(lookup_object_block(&bytes, record(3).key()).unwrap(), None);
+        // A legacy block carries no generation column to trail its bitset.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(lookup_object_block(&trailing, record(1).key()).is_err());
+    }
+
+    #[test]
+    fn block_lookups_order_borrowed_keys_as_decoded_keys() {
+        // Namespaces that prefix one another or differ only after a shared
+        // prefix, each with native identifiers that do the same.
+        let namespaces = ["a.b.v1", "a.v1", "a.v10", "ab.v1"];
+        let native_ids: [&[u8]; 5] = [&[], &[0], &[0, 0], &[1], &[0xff]];
+        let key = |namespace: &str, native_id: &[u8]| {
+            ObjectKey::new(
+                NamespaceId::try_from(namespace).unwrap(),
+                native_id.to_vec(),
+            )
+            .unwrap()
+        };
+        let mut keys = namespaces
+            .iter()
+            .flat_map(|namespace| native_ids.iter().map(|native_id| key(namespace, native_id)))
+            .collect::<Vec<_>>();
+        keys.sort();
+        // Store every other key, so each absent key falls between two stored
+        // keys that share its namespace or native-identifier prefix.
+        let entries = keys
+            .iter()
+            .step_by(2)
+            .enumerate()
+            .map(|(index, key)| {
+                let payload = BlobId::new(Digest::from(*blake3::hash(key.native_id()).as_bytes()));
+                let record = ObjectRecord::new(key.clone(), payload, 1, Vec::new()).unwrap();
+                sample_entry(record, index as u64)
+            })
+            .collect::<Vec<_>>();
+        let bytes = encode_object_block(&entries);
+        let view = ObjectBlockView::parse(&bytes).unwrap();
+        assert_eq!(view.records.len(), entries.len());
+        for (at, key) in keys.iter().enumerate() {
+            let expected = (at % 2 == 0).then(|| entries[at / 2].clone());
+            assert_eq!(lookup_object_block(&bytes, key).unwrap(), expected, "{key}");
+        }
+        // Encoded order is decoded order, so a misordered pair is rejected.
+        let mut swapped = entries
+            .iter()
+            .map(|entry| entry.record.encode())
+            .collect::<Vec<_>>();
+        swapped.swap(3, 4);
+        assert!(ObjectBlockView::parse(&raw_object_block(&swapped)).is_err());
     }
 
     #[tokio::test]
@@ -2041,7 +2242,13 @@ mod tests {
             map.validated_count += encoded.reference.validated;
             map.objects.push(encoded.reference);
         }
-        assert!(shards.lookup_batch(&map, &[]).await.unwrap().is_empty());
+        assert!(
+            shards
+                .lookup_batch::<StoredObject>(&map, &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(shards.stats().get_requests, 0);
         let keys = [
             2053, 1024, 1022, 1026, 1025, 1027, 1028, 2048, 2050, 2052, 0, 3, 2, 1024,
@@ -2057,9 +2264,94 @@ mod tests {
                     .cloned()
             })
             .collect::<Vec<_>>();
-        assert_eq!(shards.lookup_batch(&map, &keys).await.unwrap(), expected);
+        assert_eq!(
+            shards
+                .lookup_batch::<StoredObject>(&map, &keys)
+                .await
+                .unwrap(),
+            expected
+        );
         // A disabled cache proves each routed shard is loaded only once per batch.
         assert_eq!(shards.stats().get_requests, 2);
+        assert_eq!(
+            shards
+                .lookup_batch::<ClosureWitness>(&map, &keys)
+                .await
+                .unwrap(),
+            expected
+                .iter()
+                .map(|entry| entry.as_ref().map(|entry| entry.witness))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            shards
+                .lookup_batch::<ObjectRecord>(&map, &keys)
+                .await
+                .unwrap(),
+            expected
+                .iter()
+                .map(|entry| entry.as_ref().map(|entry| entry.record.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            shards
+                .lookup_batch::<WitnessedClosureRecord>(&map, &keys)
+                .await
+                .unwrap(),
+            expected
+                .into_iter()
+                .map(|entry| entry.map(|entry| WitnessedClosureRecord {
+                    record: entry.record,
+                    witness: entry.witness
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn batch_lookup_decodes_a_repeated_record_once() {
+        let linked = record(2);
+        let links = (100..1_100)
+            .map(|index| record(index).key().clone())
+            .collect();
+        let linked = ObjectRecord::new(linked.key().clone(), linked.payload(), 7, links).unwrap();
+        let encoded = encode_object_shard(&[
+            StoredObject::unvalidated(record(1)).born_at(3),
+            StoredObject::unvalidated(linked.clone())
+                .witnessed()
+                .born_at(5),
+        ])
+        .unwrap();
+        let (key, absent, first) = (
+            linked.key().clone(),
+            record(4).key().clone(),
+            record(1).key().clone(),
+        );
+        let keys = [&key, &absent, &key, &first, &key];
+        let found = lookup_verified_object_shard_batch::<StoredObject>(
+            &encoded.bytes,
+            &encoded.reference,
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(found[1], None);
+        assert_eq!(
+            found[3],
+            Some(StoredObject::unvalidated(record(1)).born_at(3))
+        );
+        let repeated = [0, 2, 4].map(|at| found[at].clone().unwrap());
+        assert!(repeated.iter().all(|entry| {
+            *entry
+                == StoredObject::unvalidated(linked.clone())
+                    .witnessed()
+                    .born_at(5)
+        }));
+        // Every occurrence shares the one decoded link array.
+        assert!(
+            repeated
+                .iter()
+                .all(|entry| entry.record.links().as_ptr() == repeated[0].record.links().as_ptr())
+        );
     }
 
     #[test]
@@ -2072,23 +2364,105 @@ mod tests {
         let key = record(1).key().clone();
         let keys = [&key, &key];
         assert_eq!(
-            lookup_verified_object_shard_batch(&encoded.bytes, &encoded.reference, &keys).unwrap(),
+            lookup_verified_object_shard_batch::<StoredObject>(
+                &encoded.bytes,
+                &encoded.reference,
+                &keys
+            )
+            .unwrap(),
             vec![Some(StoredObject::unvalidated(record(1)).witnessed().born_at(17)); 2],
         );
         let blocks = decode_block_directory(&encoded.bytes).unwrap();
         let mut corrupt = encoded.bytes.to_vec();
         // Damage the final generation, beyond the requested first record.
         corrupt[(blocks[0].offset + blocks[0].encoded_bytes - 1) as usize] ^= 1;
-        assert!(lookup_verified_object_shard_batch(&corrupt, &encoded.reference, &keys).is_err());
+        assert!(
+            lookup_verified_object_shard_batch::<StoredObject>(&corrupt, &encoded.reference, &keys)
+                .is_err()
+        );
         for end in [0, 8, encoded.bytes.len() - 1] {
             assert!(
-                lookup_verified_object_shard_batch(
+                lookup_verified_object_shard_batch::<StoredObject>(
                     &encoded.bytes[..end],
                     &encoded.reference,
                     &keys
                 )
                 .is_err()
             );
+        }
+    }
+
+    /// A v2 object block of already encoded records, none validated.
+    fn raw_object_block(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut block = BLOCK_MAGIC_V2.to_vec();
+        block.extend_from_slice(&(records.len() as u64).to_le_bytes());
+        for record in records {
+            put_bytes(&mut block, record);
+        }
+        block.resize(block.len() + records.len().div_ceil(8), 0);
+        for generation in 0..records.len() as u64 {
+            block.extend_from_slice(&generation.to_le_bytes());
+        }
+        block
+    }
+
+    #[test]
+    fn block_lookups_decode_only_the_selected_record() {
+        // Repeated links are not canonical, so only decoding this record
+        // rejects it: its key frames, orders and fits like any other.
+        let link = record(9).key().clone();
+        let mut invalid = record(3).encode();
+        invalid.truncate(invalid.len() - 8);
+        invalid.extend_from_slice(&2_u64.to_le_bytes());
+        invalid.extend(link.encode());
+        invalid.extend(link.encode());
+        let bytes = raw_object_block(&[record(1).encode(), record(2).encode(), invalid]);
+        assert_eq!(
+            lookup_object_block(&bytes, record(2).key()).unwrap(),
+            Some(StoredObject::unvalidated(record(2)).born_at(1))
+        );
+        assert_eq!(lookup_object_block(&bytes, record(4).key()).unwrap(), None);
+        assert!(lookup_object_block(&bytes, record(3).key()).is_err());
+        let block = ObjectBlockView::parse(&bytes).unwrap();
+        let at = block.find(record(3).key()).unwrap();
+        assert_eq!(
+            ClosureWitness::from_block(&block, at).unwrap(),
+            ClosureWitness::Absent
+        );
+        assert!(ObjectRecord::from_block(&block, at).is_err());
+        assert!(WitnessedClosureRecord::from_block(&block, at).is_err());
+        assert!(decode_object_block(&bytes).is_err());
+    }
+
+    #[test]
+    fn block_lookups_check_every_key_without_decoding_records() {
+        let lookup = |records: &[Vec<u8>]| {
+            lookup_object_block(&raw_object_block(records), record(1).key())
+                .unwrap_err()
+                .to_string()
+        };
+        for records in [
+            [record(2).encode(), record(1).encode()],
+            [record(1).encode(), record(1).encode()],
+        ] {
+            assert_eq!(
+                lookup(&records),
+                "logical object block records are not strictly ordered"
+            );
+        }
+        let mut long_native_id = Vec::new();
+        put_bytes(&mut long_native_id, b"bench.logical.v1");
+        put_bytes(&mut long_native_id, &[0; MAX_NATIVE_ID_LEN + 1]);
+        assert_eq!(
+            lookup(&[record(1).encode(), long_native_id]),
+            "logical object key exceeds its limits"
+        );
+        for namespace in [b"invalid".as_slice(), b"invalid.v\xff"] {
+            let mut invalid = Vec::new();
+            put_bytes(&mut invalid, namespace);
+            put_bytes(&mut invalid, &[2]);
+            let error = NamespaceId::validate_encoded(namespace).unwrap_err();
+            assert_eq!(lookup(&[record(1).encode(), invalid]), error.to_string());
         }
     }
 
@@ -2219,14 +2593,14 @@ mod tests {
         let reader = ObjectShardStorage::new(storage, "repo/state".into(), encoded.bytes.len() * 2);
         assert_eq!(
             reader
-                .lookup(&map, entries[700].record.key())
+                .lookup::<StoredObject>(&map, entries[700].record.key())
                 .await
                 .unwrap(),
             Some(entries[700].clone())
         );
         assert_eq!(
             reader
-                .lookup(&map, entries[701].record.key())
+                .lookup::<StoredObject>(&map, entries[701].record.key())
                 .await
                 .unwrap(),
             Some(entries[701].clone())
