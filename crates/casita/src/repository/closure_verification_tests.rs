@@ -1,8 +1,96 @@
 //! Closure verification during publication: the records, witnesses and
 //! statuses a publication's walks read and report.
 
+use std::sync::Mutex;
+
+use futures::stream::BoxStream;
+
 use super::*;
-use crate::{Digest, MemoryBlobStore, MemoryMetadataStore};
+use crate::object::RootRecord;
+use crate::{Digest, MemoryBlobStore, MemoryMetadataStore, RepositoryRevision};
+
+type MemoryRepository = Repository<MemoryBlobStore, MemoryMetadataStore>;
+
+/// Record lookups a walk issued, by kind.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Lookups {
+    /// `object`: one record at a time.
+    single: usize,
+    /// `object_batch` calls.
+    records: usize,
+    /// `witnessed_object_batch` calls.
+    witnessed: usize,
+    /// `validated_closures` calls.
+    witnesses: usize,
+}
+
+/// Forwards to a snapshot, counting each kind of record lookup.
+struct CountingSnapshot {
+    inner: Arc<dyn MetadataSnapshot>,
+    lookups: Mutex<Lookups>,
+}
+
+impl CountingSnapshot {
+    fn new(inner: Arc<dyn MetadataSnapshot>) -> Self {
+        Self {
+            inner,
+            lookups: Mutex::default(),
+        }
+    }
+
+    fn count(&self, kind: impl FnOnce(&mut Lookups) -> &mut usize) {
+        *kind(&mut self.lookups.lock().unwrap()) += 1;
+    }
+
+    fn lookups(&self) -> Lookups {
+        *self.lookups.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl MetadataSnapshot for CountingSnapshot {
+    fn revision(&self) -> RepositoryRevision {
+        self.inner.revision()
+    }
+
+    async fn object(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, MetadataError> {
+        self.count(|lookups| &mut lookups.single);
+        self.inner.object(key).await
+    }
+
+    async fn object_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
+        self.count(|lookups| &mut lookups.records);
+        self.inner.object_batch(keys).await
+    }
+
+    async fn validated_closures(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, MetadataError> {
+        self.count(|lookups| &mut lookups.witnesses);
+        self.inner.validated_closures(keys).await
+    }
+
+    async fn root(&self, name: &RootName) -> Result<Option<ObjectKey>, MetadataError> {
+        self.inner.root(name).await
+    }
+
+    fn objects(&self) -> BoxStream<'static, Result<ObjectRecord, MetadataError>> {
+        self.inner.objects()
+    }
+
+    fn roots(&self) -> BoxStream<'static, Result<RootRecord, MetadataError>> {
+        self.inner.roots()
+    }
+
+    async fn witnessed_object_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+        self.count(|lookups| &mut lookups.witnessed);
+        self.inner.witnessed_object_batch(keys).await
+    }
+}
 
 fn blob_id(bytes: &[u8]) -> BlobId {
     BlobId::new(Digest::hash(bytes))
@@ -25,6 +113,10 @@ fn files(bodies: &[&[u8]]) -> Directory {
         )
     }))
     .unwrap()
+}
+
+fn memory_repository() -> MemoryRepository {
+    Repository::new(MemoryBlobStore::new(), MemoryMetadataStore::new().unwrap())
 }
 
 fn root(name: &str) -> RootName {
@@ -105,8 +197,72 @@ async fn damaged_cached_witness_cannot_name_an_incomplete_checkpointed_directory
 }
 
 #[tokio::test]
+async fn link_views_answer_only_for_links_and_look_up_past_their_prefix() {
+    let repository = memory_repository();
+    let session = repository.mutation_session().await.unwrap();
+    let mut committed = Vec::new();
+    for body in [b"first".as_slice(), b"second", b"unlinked"] {
+        committed.push(session.stage_blob(body).await.unwrap());
+    }
+    let records: Vec<_> = committed
+        .iter()
+        .map(|object| object.record().clone())
+        .collect();
+    session.publish_unrooted(committed).await.unwrap();
+    let staged = session.stage_blob(b"staged only").await.unwrap();
+    let overlay = BTreeMap::from([(staged.record().key().clone(), staged.record().clone())]);
+    let absent = ObjectKey::blob(blob_id(b"absent"));
+    let mut links = vec![
+        records[0].key().clone(),
+        records[1].key().clone(),
+        staged.record().key().clone(),
+        absent.clone(),
+    ];
+    links.sort();
+    let held = overlay_records(
+        repository.metadata().snapshot().await.unwrap().as_ref(),
+        &overlay,
+        &links[..1],
+    )
+    .await
+    .unwrap();
+
+    let snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    let view = RepositoryDirectLinkView {
+        payloads: &repository.payloads,
+        snapshot: &snapshot,
+        overlay: &overlay,
+        links: &links,
+        records: TargetRecords::Leading(&held),
+    };
+    let expected = |key: &ObjectKey| {
+        records
+            .iter()
+            .chain([staged.record()])
+            .find(|record| record.key() == key)
+            .cloned()
+    };
+    for key in &links {
+        assert_eq!(view.record(key).await.unwrap(), expected(key), "{key}");
+    }
+    assert_eq!(view.record(records[2].key()).await.unwrap(), None);
+    // The prefix answered one link and the overlay another; only links
+    // outside both reached the snapshot.
+    let looked_up = links[1..]
+        .iter()
+        .filter(|key| !overlay.contains_key(*key))
+        .count();
+    assert_eq!(
+        snapshot.lookups(),
+        Lookups {
+            single: looked_up,
+            ..Lookups::default()
+        }
+    );
+}
+#[tokio::test]
 async fn stored_witnesses_settle_named_directories_without_their_children() {
-    let repository = Repository::new(MemoryBlobStore::new(), MemoryMetadataStore::new().unwrap());
+    let repository = memory_repository();
     let session = repository.mutation_session().await.unwrap();
     let blob = session.stage_blob(b"child").await.unwrap();
     let directory = session.stage_directory(&files(&[b"child"])).await.unwrap();

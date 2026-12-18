@@ -1,6 +1,7 @@
 //! Bounded graph verification and format relation views.
 
 use super::*;
+use crate::metadata::check_batch_length;
 
 /// Semantic result of checking one object's complete forward graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,11 +260,9 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
             };
             let mut payload = BlobPayloadReader::new(payload.as_mut(), record.payload_size());
 
-            let targets: Vec<_> = record.links().to_vec();
-            for (target, found) in targets
-                .iter()
-                .zip(overlay_records(snapshot, overlay, &targets).await?)
-            {
+            let targets = record.links();
+            let linked = overlay_records(snapshot, overlay, targets).await?;
+            for (target, found) in targets.iter().zip(&linked) {
                 if found.is_none() {
                     return Ok(ClosureStatus::Missing {
                         from: Some(key.clone()),
@@ -272,13 +271,12 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
                 }
             }
 
-            let direct_links: BTreeSet<_> = record.links().iter().cloned().collect();
             let view = RepositoryDirectLinkView {
                 payloads,
                 snapshot,
                 overlay,
-                cached: None,
-                allowed: &direct_links,
+                links: targets,
+                records: TargetRecords::Leading(&linked),
             };
             if let Err(error) = format
                 .verify_links(
@@ -320,6 +318,16 @@ pub(super) async fn verify_closure_with<PS: BlobStore>(
     })
 }
 
+/// Both indexed lookup and ordered iteration require one slot per key.
+pub(super) async fn checked_object_batch(
+    snapshot: &dyn MetadataSnapshot,
+    keys: &[ObjectKey],
+) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
+    let records = snapshot.object_batch(keys).await?;
+    check_batch_length(keys.len(), records.len())?;
+    Ok(records)
+}
+
 async fn overlay_record(
     snapshot: &dyn MetadataSnapshot,
     overlay: &BTreeMap<ObjectKey, ObjectRecord>,
@@ -346,7 +354,8 @@ pub(super) async fn overlay_records(
             wanted.push(key.clone());
         }
     }
-    let mut committed = snapshot.object_batch(&wanted).await?.into_iter();
+    let committed = checked_object_batch(snapshot, &wanted).await?;
+    let mut committed = committed.into_iter();
     let mut resolved = Vec::with_capacity(keys.len());
     for key in keys {
         resolved.push(match overlay.get(key) {
@@ -370,6 +379,9 @@ async fn resolve_frontier(
     keys: &[ObjectKey],
     audit: ClosureAudit,
 ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
     let unwitnessed = |record| WitnessedClosureRecord::new(record, ClosureWitness::Absent);
     match audit {
         ClosureAudit::Exhaustive => Ok(overlay_records(snapshot, overlay, keys)
@@ -379,6 +391,7 @@ async fn resolve_frontier(
             .collect()),
         ClosureAudit::Incremental => {
             let committed = snapshot.witnessed_object_batch(keys).await?;
+            check_batch_length(keys.len(), committed.len())?;
             Ok(keys
                 .iter()
                 .zip(committed)
@@ -398,21 +411,40 @@ pub(super) struct RepositoryDirectLinkView<'a, PS> {
     pub(super) payloads: &'a PS,
     pub(super) snapshot: &'a dyn MetadataSnapshot,
     pub(super) overlay: &'a BTreeMap<ObjectKey, ObjectRecord>,
-    pub(super) cached: Option<&'a HashMap<ObjectKey, ObjectRecord>>,
-    pub(super) allowed: &'a BTreeSet<ObjectKey>,
+    /// The verified object's links, strictly ascending: the only keys the
+    /// view answers for.
+    pub(super) links: &'a [ObjectKey],
+    pub(super) records: TargetRecords<'a>,
+}
+
+/// Records a direct link view already holds for its object's targets.
+pub(super) enum TargetRecords<'a> {
+    /// Every committed record, keyed by object. Staged records still win.
+    All(&'a HashMap<ObjectKey, ObjectRecord>),
+    /// Records aligned with the object's leading links, already resolved
+    /// against the overlay. Links past the prefix are looked up when asked
+    /// for, so a short prefix never makes an existing target look absent;
+    /// an empty one looks every target up.
+    Leading(&'a [Option<ObjectRecord>]),
 }
 
 #[async_trait]
 impl<PS: BlobStore> DirectLinkView for RepositoryDirectLinkView<'_, PS> {
     async fn record(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, FormatError> {
-        if !self.allowed.contains(key) {
+        let Ok(position) = self.links.binary_search(key) else {
             return Ok(None);
-        }
-        if let Some(record) = self.overlay.get(key) {
-            return Ok(Some(record.clone()));
-        }
-        if let Some(cached) = self.cached {
-            return Ok(cached.get(key).cloned());
+        };
+        match self.records {
+            TargetRecords::All(records) => {
+                if !self.overlay.contains_key(key) {
+                    return Ok(records.get(key).cloned());
+                }
+            }
+            TargetRecords::Leading(leading) => {
+                if let Some(record) = leading.get(position) {
+                    return Ok(record.clone());
+                }
+            }
         }
         overlay_record(self.snapshot, self.overlay, key)
             .await
