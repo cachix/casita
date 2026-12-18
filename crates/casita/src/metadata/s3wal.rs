@@ -3197,6 +3197,101 @@ mod tests {
             .unwrap()
     }
 
+    async fn directory_with_missing_blob(missing: crate::BlobId) -> crate::VerifiedObject {
+        use crate::format::{FormatLimits, FormatRegistry};
+        use crate::{Directory, Node, PathComponent};
+
+        let directory = Directory::try_from_iter([(
+            PathComponent::try_from("missing").unwrap(),
+            Node::File {
+                digest: missing,
+                size: 4,
+                executable: false,
+            },
+        )])
+        .unwrap();
+        FormatRegistry::builtin()
+            .verify(
+                &ObjectKey::directory(directory.digest()),
+                &mut Cursor::new(directory.encode()) as &mut dyn crate::PayloadReader,
+                &FormatLimits::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn assert_damaged_witness_rejected(tail_len: usize) {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "writer")
+            .await
+            .unwrap();
+        let blob = crate::BlobId::new(crate::Digest::from([0x7a; 32]));
+        let directory = directory_with_missing_blob(blob).await;
+        let key = directory.record().key().clone();
+        let mut seed = MetadataMutation::new();
+        seed.add_object(directory);
+        let mut revision = store
+            .commit(&store.opened_snapshot().revision(), seed)
+            .await
+            .unwrap()
+            .revision;
+        // Checkpoint the directory, then position the next commit within the tail.
+        for _ in 0..MAX_TAIL_DELTAS + tail_len {
+            revision = store
+                .commit(&revision, MetadataMutation::new())
+                .await
+                .unwrap()
+                .revision;
+        }
+        let loaded = store.load_state_at_manifest().await.unwrap();
+        assert_eq!(loaded.tail_deltas.len(), tail_len);
+        let shard = &loaded.state.as_ref().unwrap().base_objects.objects[0];
+        let name = RootName::try_from("broken").unwrap();
+        let mut change = MetadataMutation::new();
+        change.set_root(name.clone(), key.clone());
+        let assert_missing_child = |result| {
+            assert!(matches!(
+                result,
+                Err(MetadataError::MissingObject { missing, from: Some(parent) })
+                    if missing == ObjectKey::blob(blob) && parent == key
+            ));
+        };
+        assert_missing_child(store.commit(&revision, change.clone()).await);
+
+        store.object_shards.damage_cached_validation(shard);
+        let snapshot = store.snapshot().await.unwrap();
+        assert_eq!(
+            snapshot
+                .validated_closures(std::slice::from_ref(&key))
+                .await
+                .unwrap(),
+            [false]
+        );
+        drop(snapshot);
+
+        // Damage the repaired cache again so the commit must detect the fault itself.
+        store.object_shards.damage_cached_validation(shard);
+        assert_missing_child(store.commit(&revision, change).await);
+        drop(store);
+
+        let reopened = S3WalMetadataStore::open(storage, "casita/state", "reader")
+            .await
+            .unwrap();
+        let snapshot = reopened.opened_snapshot();
+        assert_eq!(snapshot.revision(), revision);
+        assert_eq!(snapshot.root(&name).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn damaged_cached_witness_cannot_authorize_a_delta() {
+        assert_damaged_witness_rejected(0).await;
+    }
+
+    #[tokio::test]
+    async fn damaged_cached_witness_cannot_authorize_a_checkpoint() {
+        assert_damaged_witness_rejected(MAX_TAIL_DELTAS).await;
+    }
+
     fn logical_record(index: u32) -> ObjectRecord {
         let key = ObjectKey::new(
             crate::NamespaceId::try_from("test.logical.v1").unwrap(),
@@ -3780,6 +3875,51 @@ mod tests {
         assert_eq!(shards.stats().get_requests, 0);
         assert_eq!(shards.stats().put_requests, 0);
         assert!(encode_state(&compacted).unwrap().len() < MAX_STATE_MAP_BYTES);
+    }
+
+    #[tokio::test]
+    async fn sparse_collection_recovers_cached_birth_and_rejects_corrupt_storage() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let shards = ObjectShardStorage::new(storage.clone(), "state".into(), 1 << 20);
+        let entries = (0..3)
+            .map(|index| {
+                StoredObject::unvalidated(logical_record(index))
+                    .born_at(2)
+                    .witnessed()
+            })
+            .collect::<Vec<_>>();
+        let encoded = encode_object_shard(&entries).unwrap();
+        shards.put(&encoded).await.unwrap();
+        let damaged = shards.damage_cached_birth(&encoded);
+        let mut map = StateShardMap::default();
+        append_object_shard_reference(&mut map, encoded.reference);
+        let mut state = StateData::empty().unwrap();
+        state.generation = 4;
+        state.base_objects = Arc::new(map);
+        let collect = |source, state| {
+            let keys = BTreeSet::from([entries[2].record.key().clone()]);
+            let mutation = MetadataMutation::install_retained_objects(keys);
+            let retained = mutation.retained_objects().unwrap().clone();
+            apply_mutation(source, state, mutation, Some(retained), None)
+        };
+        let (collected, _) = collect(&shards, state.clone()).await.unwrap();
+        assert_eq!(shards.stats().get_requests, 1);
+        let reader = ObjectShardStorage::new(storage.clone(), "state".into(), 0);
+        let persisted = reader
+            .read(&collected.base_objects.objects[0])
+            .await
+            .unwrap();
+        assert_eq!(persisted, entries[2..]);
+
+        let corrupt = ObjectShardStorage::new(storage, "corrupt".into(), 0);
+        corrupt.put(&damaged).await.unwrap();
+        corrupt.reset_stats();
+        assert!(matches!(
+            collect(&corrupt, state).await,
+            Err(MetadataError::Corruption(_))
+        ));
+        assert_eq!(corrupt.stats().get_requests, 1);
+        assert_eq!(corrupt.stats().put_requests, 0);
     }
 
     #[tokio::test]
