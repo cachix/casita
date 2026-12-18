@@ -2589,6 +2589,20 @@ async fn lookup_scattered<P: StateProjection, T: Clone>(
     let mut slots = (0..keys.len()).collect::<Vec<_>>();
     if !keys.is_sorted() {
         slots.sort_unstable_by_key(|&slot| keys[slot]);
+        // A scattered window often ends on the same shard the next one
+        // would otherwise fetch last. Prefer that end only if the low
+        // end is cold. Reversing two warm ends can split an aligned batch.
+        if state.base_objects.objects.len() > 1
+            && let Some(&last) = slots.last()
+            && let Some(shard) = state.base_objects.object_shard(keys[last])
+            && shards.is_cached(shard)
+            && !state
+                .base_objects
+                .object_shard(keys[slots[0]])
+                .is_some_and(|first| shards.is_cached(first))
+        {
+            slots.reverse();
+        }
     }
     let mut remaining = slots.as_mut_slice();
     let mut result = LookupBatch::complete(vec![None; keys.len()]);

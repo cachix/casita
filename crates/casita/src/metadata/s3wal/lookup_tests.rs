@@ -372,6 +372,56 @@ async fn corrupt_fetch_precedes_a_gap_in_the_same_shard() {
 }
 
 #[tokio::test]
+async fn scattered_lookup_consumes_a_resident_high_key_before_lower_groups() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let mut state = StateData::empty().unwrap();
+    let high = encode_object_shard(&[StoredObject::unvalidated(logical_record(7))]).unwrap();
+    let shards = ObjectShardStorage::new(storage, "scattered".into(), high.bytes.len());
+    for index in [1, 3, 5] {
+        let shard =
+            encode_object_shard(&[StoredObject::unvalidated(logical_record(index))]).unwrap();
+        if index != 5 {
+            shards.put(&shard).await.unwrap();
+        }
+        append_object_shard_reference(Arc::make_mut(&mut state.base_objects), shard.reference);
+    }
+    // Only the high shard fits. A low-key fetch would evict it.
+    shards.put(&high).await.unwrap();
+    append_object_shard_reference(Arc::make_mut(&mut state.base_objects), high.reference);
+    LOOKUP_BUDGET_BYTES
+        .scope(1, async {
+            for indices in [[3, 7, 1], [2, 7, 5]] {
+                // Seed the last group before each interleaved lookup.
+                shards
+                    .lookup::<ObjectRecord>(&state.base_objects, &logical_key(7))
+                    .await
+                    .unwrap();
+                shards.reset_stats();
+                let keys = indices.map(logical_key);
+                let batch = lookup_scattered(
+                    &shards,
+                    &state,
+                    &keys.each_ref(),
+                    MissingKeyPolicy::Stop,
+                    |_, record: ObjectRecord| record,
+                )
+                .await;
+                let entries = batch.into_entries().unwrap();
+                if indices[0] == 2 {
+                    // The gap precedes the unavailable shard in input order.
+                    assert_eq!(entries, [None]);
+                    assert_eq!(shards.stats().get_requests, 1);
+                } else {
+                    assert_eq!(entries, indices.map(|index| Some(logical_record(index))));
+                    assert_eq!(shards.stats().get_requests, 2);
+                }
+                assert_eq!(shards.stats().cache_hits, 1);
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn scattered_walk_stops_at_a_gap_but_checks_earlier_fifo_slots() {
     let storage = Arc::new(object_store::memory::InMemory::new());
     let shards = ObjectShardStorage::new(storage, "gaps".into(), 0);
@@ -1057,12 +1107,16 @@ async fn wide_batches_read_each_shard_once_per_key_range() {
         let stats = shards.stats();
         stats.cache_hits + stats.get_requests
     };
-    let before = accesses();
-    assert_eq!(
-        snapshot.validated_closures(&keys).await.unwrap(),
-        vec![false; keys.len()]
-    );
-    assert_eq!(accesses() - before, 2);
+    // With both ends warm, keep the full low shard group intact even
+    // when the high group is one key short.
+    for count in [1023, 1024] {
+        let before = accesses();
+        assert_eq!(
+            snapshot.validated_closures(&keys[..count]).await.unwrap(),
+            vec![false; count]
+        );
+        assert_eq!(accesses() - before, 2);
+    }
     let before = accesses();
     let witnessed = snapshot.witnessed_object_batch(&keys).await.unwrap();
     assert_eq!(accesses() - before, 2);

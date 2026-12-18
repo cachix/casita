@@ -234,7 +234,9 @@ def checkpoint_order_counts(shards, count, order, phase):
     if order == "interleaved":
         windows, tail = divmod(count, 512)
         reads = windows * 4 + min(tail, 4) + leaf
-        return reads, reads, 384
+        # Alternate direction when the last shard is still resident.
+        hits = max(0, windows - 1) + int(windows == 2 and tail != 0)
+        return reads, reads - hits, 384
     # At 513 the first three shards hold 129 + 128 + 128 parents.
     # At 1,025 the first two windows both end inside a shard.
     peaks = {511: 384, 512: 384, 513: 385, 1024: 512, 1025: 512}
@@ -335,7 +337,7 @@ def validate_checkpoint_s3(metrics):
     for width in (1, 2, 3, 4, 5, 8):
         for phase in ("cold", "repeat"):
             check_checkpoint_reads(metrics, f"s3_off_{width}_{phase}", width, width)
-    for size, gets in (("half", 8), ("short", 8), ("full", 0)):
+    for size, gets in (("half", 4), ("short", 1), ("full", 0)):
         check_checkpoint_reads(metrics, f"s3_{size}_8_cold", 8, 8)
         check_checkpoint_reads(metrics, f"s3_{size}_8_repeat", 8, gets)
     for case in ("s3_uneven", "s3_slow_first", "s3_slow_last"):

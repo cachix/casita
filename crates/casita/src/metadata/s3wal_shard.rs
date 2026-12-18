@@ -507,6 +507,32 @@ impl ObjectShardStorage {
         }
     }
 
+    /// A failed refresh preserves the cached prefix. Once fresh bytes
+    /// authenticate, their decode supersedes the cached result entirely.
+    async fn fetch_request<P: Projection>(
+        &self,
+        keys: &[&ObjectKey],
+        request: &mut ShardRequest<'_, P>,
+    ) -> LookupBatch<P> {
+        let shard = match self.fetch(request.reference).await {
+            Ok(shard) => shard,
+            Err(error) => return request.failed(error),
+        };
+        let found = request.decode(keys, &shard);
+        LookupBatch {
+            entries: found.entries,
+            error: found
+                .error
+                .map(|error| shard_corruption(request.reference, error)),
+        }
+    }
+
+    pub(super) fn is_cached(&self, reference: &ObjectShardRef) -> bool {
+        self.cache
+            .lock()
+            .is_ok_and(|cache| cache.values.contains_key(&reference.digest))
+    }
+
     pub(super) async fn lookup<P: Projection>(
         &self,
         map: &StateShardMap,
@@ -535,7 +561,7 @@ impl ObjectShardStorage {
             };
         }
         let mut batch = LookupBatch::complete(vec![None; keys.len()]);
-        let mut requests = BTreeMap::<&ObjectKey, ShardRequest<'_>>::new();
+        let mut requests = BTreeMap::<&ObjectKey, ShardRequest<'_, P>>::new();
         for (slot, key) in keys.iter().enumerate() {
             if let Some(reference) = map.object_shard(key) {
                 requests
@@ -543,43 +569,38 @@ impl ObjectShardStorage {
                     .or_insert_with(|| ShardRequest {
                         reference,
                         slots: Vec::new(),
+                        prefix: Vec::new(),
                     })
                     .slots
                     .push(slot);
             }
         }
-        for ShardRequest { reference, slots } in requests.into_values() {
-            let slots = &slots[..slots.partition_point(|&slot| slot < batch.entries.len())];
-            if slots.is_empty() {
-                continue;
-            }
-            let requested = slots.iter().map(|slot| keys[*slot]).collect::<Vec<_>>();
-            // Keep the checked prefix if a refresh fails before decoding.
-            // A fresh decode supersedes the cached result in its entirety.
-            let mut prefix = Vec::new();
-            let stored = self
-                .read_checked(reference, |shard| {
-                    prefix = Vec::new();
-                    let decoded =
-                        lookup_verified_object_shard_batch::<P>(shard, reference, &requested);
-                    match decoded.error {
-                        Some(error) => {
-                            prefix = decoded.entries;
-                            Err(error)
-                        }
-                        None => Ok(decoded.entries),
-                    }
-                })
-                .await;
-            let entries = match stored {
-                Ok(entries) => entries,
-                Err(error) => {
-                    batch.fail_at(slots[prefix.len()], error);
-                    prefix
+        // Resolve every hit before a miss or refresh can evict another
+        // shard in this batch. Only unresolved requests need storage.
+        requests.retain(|_, request| {
+            let cached = self.read_cached(request.reference, |shard| {
+                let found = request.decode(keys, shard);
+                if let Some(error) = found.error {
+                    request.prefix = found.entries;
+                    return Err(error);
                 }
-            };
-            for (&slot, entry) in slots.iter().zip(entries) {
-                batch.entries[slot] = entry;
+                Ok(found.entries)
+            });
+            match cached {
+                Ok(None) => return true,
+                Ok(Some(entries)) => request.scatter(LookupBatch::complete(entries), &mut batch),
+                Err(error) => {
+                    let failed = request.failed(error);
+                    request.scatter(failed, &mut batch);
+                }
+            }
+            false
+        });
+        for mut request in requests.into_values() {
+            request.prune(&batch);
+            if !request.slots.is_empty() {
+                let found = self.fetch_request(keys, &mut request).await;
+                request.scatter(found, &mut batch);
             }
         }
         batch
@@ -595,23 +616,36 @@ impl ObjectShardStorage {
         .await
     }
 
+    /// Return a checked hit, or evict damaged bytes and request a fetch.
+    fn read_cached<T>(
+        &self,
+        reference: &ObjectShardRef,
+        decode: impl FnOnce(&VerifiedObjectShard) -> io::Result<T>,
+    ) -> Result<Option<T>, MetadataError> {
+        let Some(bytes) = self.cached(reference)? else {
+            return Ok(None);
+        };
+        if let Ok(entries) =
+            VerifiedObjectShard::cached(bytes.clone(), reference).and_then(|shard| decode(&shard))
+        {
+            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(entries));
+        }
+        self.cache
+            .lock()
+            .map_err(|_| MetadataError::Poisoned)?
+            .evict(reference.digest, &bytes);
+        Ok(None)
+    }
+
     /// Retry a failed cache read once against authenticated storage bytes.
     async fn read_checked<T>(
         &self,
         reference: &ObjectShardRef,
         mut decode: impl FnMut(&VerifiedObjectShard) -> io::Result<T>,
     ) -> Result<T, MetadataError> {
-        if let Some(bytes) = self.cached(reference)? {
-            if let Ok(entries) = VerifiedObjectShard::cached(bytes.clone(), reference)
-                .and_then(|shard| decode(&shard))
-            {
-                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(entries);
-            }
-            self.cache
-                .lock()
-                .map_err(|_| MetadataError::Poisoned)?
-                .evict(reference.digest, &bytes);
+        if let Some(entries) = self.read_cached(reference, &mut decode)? {
+            return Ok(entries);
         }
         decode(&self.fetch(reference).await?).map_err(|error| shard_corruption(reference, error))
     }
@@ -1675,10 +1709,55 @@ impl<P, E> LookupBatch<P, E> {
 }
 
 /// The requests one routed object shard answers in a batch lookup.
-struct ShardRequest<'a> {
+struct ShardRequest<'a, P> {
     reference: &'a ObjectShardRef,
     /// The result slots of the keys routed to this shard.
     slots: Vec<usize>,
+    /// Verified results preceding a damaged record, retained until refresh.
+    prefix: Vec<Option<P>>,
+}
+
+impl<P: Projection> ShardRequest<'_, P> {
+    fn decode(
+        &self,
+        keys: &[&ObjectKey],
+        shard: &VerifiedObjectShard,
+    ) -> LookupBatch<P, io::Error> {
+        let requested = self
+            .slots
+            .iter()
+            .map(|&slot| keys[slot])
+            .collect::<Vec<_>>();
+        lookup_verified_object_shard_batch(shard, self.reference, &requested)
+    }
+
+    fn failed(&mut self, error: MetadataError) -> LookupBatch<P> {
+        LookupBatch {
+            entries: std::mem::take(&mut self.prefix),
+            error: Some(error),
+        }
+    }
+
+    fn prune(&mut self, batch: &LookupBatch<P>) {
+        if batch.error.is_some() {
+            self.slots.truncate(
+                self.slots
+                    .partition_point(|&slot| slot < batch.entries.len()),
+            );
+        }
+    }
+
+    fn scatter(&self, found: LookupBatch<P>, batch: &mut LookupBatch<P>) {
+        for (&slot, result) in self.slots.iter().zip(found.into_results()) {
+            if slot >= batch.entries.len() {
+                break;
+            }
+            match result {
+                Ok(entry) => batch.entries[slot] = entry,
+                Err(error) => batch.fail_at(slot, error),
+            }
+        }
+    }
 }
 
 /// A requested key found in an object block.
@@ -2560,6 +2639,42 @@ mod tests {
             decode_object_shard(&encoded.bytes, &encoded.reference).unwrap(),
             entries
         );
+    }
+
+    #[tokio::test]
+    async fn batch_lookup_consumes_resident_shards_before_local_misses() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let writer = ObjectShardStorage::new(storage.clone(), "batch".into(), 0);
+        let mut map = StateShardMap::default();
+        let mut bytes = 0;
+        for index in 0..8 {
+            let shard = encode_object_shard(&[StoredObject::unvalidated(record(index))]).unwrap();
+            writer.put(&shard).await.unwrap();
+            bytes += shard.bytes.len();
+            map.object_count += shard.reference.entries;
+            map.objects.push(shard.reference);
+        }
+        let expected = [1, 6, 4, 0, 5, 3, 7, 2].map(record);
+        let keys = expected.each_ref().map(ObjectRecord::key);
+        for (capacity, repeat) in [(0, 8), (bytes / 2, 4), (bytes - 1, 1), (bytes, 0)] {
+            let reader = ObjectShardStorage::new(storage.clone(), "batch".into(), capacity);
+            for gets in [8, repeat] {
+                reader.reset_stats();
+                let found = reader
+                    .lookup_batch::<ObjectRecord>(&map, &keys)
+                    .await
+                    .into_entries()
+                    .unwrap();
+                assert!(
+                    found
+                        .iter()
+                        .map(Option::as_ref)
+                        .eq(expected.iter().map(Some))
+                );
+                assert_eq!(reader.stats().get_requests, gets, "capacity {capacity}");
+                assert_eq!(reader.stats().cache_hits, 8 - gets);
+            }
+        }
     }
 
     #[tokio::test]
