@@ -39,7 +39,7 @@ const SHARD_DOMAIN: &[u8] = b"casita logical object shard v1\0";
 const ROOT_SHARD_DOMAIN: &[u8] = b"casita logical root shard v1\0";
 const BARRIER_MAGIC_V1: &[u8; 8] = b"casigc01";
 const BARRIER_DOMAIN: &[u8] = b"casita logical shard publication barrier v1\0";
-const OBJECT_BLOCK_ENTRIES: usize = 512;
+pub(super) const OBJECT_BLOCK_ENTRIES: usize = 512;
 const DIGEST_BYTES: usize = 32;
 const TRAILER_BYTES: usize = 8 + 8 + 8 + DIGEST_BYTES;
 pub(super) const DEFAULT_OBJECT_SHARD_TARGET_BYTES: u64 = 8 * 1024 * 1024;
@@ -462,6 +462,45 @@ impl ObjectShardStorage {
         let bytes = self.get(reference).await?;
         lookup_verified_object_shard(bytes.as_slice(), reference, key)
             .map_err(|error| shard_corruption(reference, error))
+    }
+
+    /// Return one result per key, in input order, reading each routed shard
+    /// once and decoding each selected block once.
+    pub(super) async fn lookup_batch(
+        &self,
+        map: &StateShardMap,
+        keys: &[&ObjectKey],
+    ) -> Result<Vec<Option<StoredObject>>, MetadataError> {
+        // Closure verification often requests just one record.
+        if let [key] = keys {
+            return Ok(vec![self.lookup(map, key).await?]);
+        }
+        let mut found = vec![None; keys.len()];
+        // Keyed by each shard's first key, so shards are read in key order.
+        let mut requests = BTreeMap::<&ObjectKey, ShardRequest<'_>>::new();
+        for (slot, key) in keys.iter().enumerate() {
+            if let Some(reference) = map.object_shard(key) {
+                requests
+                    .entry(&reference.first)
+                    .or_insert_with(|| ShardRequest {
+                        reference,
+                        slots: Vec::new(),
+                    })
+                    .slots
+                    .push(slot);
+            }
+        }
+        for ShardRequest { reference, slots } in requests.into_values() {
+            let bytes = self.get(reference).await?;
+            let requested = slots.iter().map(|slot| keys[*slot]).collect::<Vec<_>>();
+            let stored = lookup_verified_object_shard_batch(&bytes, reference, &requested)
+                .map_err(|error| shard_corruption(reference, error))?;
+            debug_assert_eq!(stored.len(), slots.len());
+            for (slot, stored) in slots.into_iter().zip(stored) {
+                found[slot] = stored;
+            }
+        }
+        Ok(found)
     }
 
     pub(super) async fn read(
@@ -1375,6 +1414,55 @@ fn lookup_verified_object_shard(
     lookup_object_block(encoded, key)
 }
 
+/// The requests one routed object shard answers in a batch lookup.
+struct ShardRequest<'a> {
+    reference: &'a ObjectShardRef,
+    /// The result slots of the keys routed to this shard.
+    slots: Vec<usize>,
+}
+
+fn lookup_verified_object_shard_batch(
+    bytes: &[u8],
+    reference: &ObjectShardRef,
+    keys: &[&ObjectKey],
+) -> io::Result<Vec<Option<StoredObject>>> {
+    let mut found = vec![None; keys.len()];
+    let blocks = decode_block_directory(bytes)?;
+    // One bucket per directory entry. Only touched blocks allocate slots.
+    let mut slots_by_block = vec![Vec::new(); blocks.len()];
+    for (slot, key) in keys.iter().enumerate() {
+        if *key < &reference.first || *key > &reference.last {
+            continue;
+        }
+        let block_index = blocks.partition_point(|block| &block.last < *key);
+        if blocks
+            .get(block_index)
+            .is_some_and(|block| &block.first <= *key)
+        {
+            slots_by_block[block_index].push(slot);
+        }
+    }
+    for (block_index, slots) in slots_by_block.into_iter().enumerate() {
+        if slots.is_empty() {
+            continue;
+        }
+        let block = &blocks[block_index];
+        let encoded = exact_range(bytes, block.offset, block.encoded_bytes)?;
+        if Digest::from(blake3::hash(encoded)) != block.digest {
+            return Err(io::Error::other("logical object block checksum mismatch"));
+        }
+        // Decode the entire authenticated block, retaining all point-lookup
+        // validation even when only its first record was requested.
+        let records = decode_object_block(encoded)?;
+        for slot in slots {
+            if let Ok(at) = records.binary_search_by(|entry| entry.record.key().cmp(keys[slot])) {
+                found[slot] = Some(records[at].clone());
+            }
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 pub(super) fn decode_object_shard(
     bytes: &[u8],
@@ -1936,6 +2024,72 @@ mod tests {
             decode_object_shard(&encoded.bytes, &encoded.reference).unwrap(),
             entries
         );
+    }
+
+    #[tokio::test]
+    async fn batch_lookup_preserves_order_missing_duplicates_and_block_boundaries() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let shards = ObjectShardStorage::new(storage, "batch/state".into(), 0);
+        let mut map = StateShardMap::default();
+        let entries = (1..=1_026)
+            .map(|index| sample_entry(record(index * 2), index.into()))
+            .collect::<Vec<_>>();
+        for chunk in entries.chunks(513) {
+            let encoded = encode_object_shard(chunk).unwrap();
+            shards.put(&encoded).await.unwrap();
+            map.object_count += encoded.reference.entries;
+            map.validated_count += encoded.reference.validated;
+            map.objects.push(encoded.reference);
+        }
+        assert!(shards.lookup_batch(&map, &[]).await.unwrap().is_empty());
+        assert_eq!(shards.stats().get_requests, 0);
+        let keys = [
+            2053, 1024, 1022, 1026, 1025, 1027, 1028, 2048, 2050, 2052, 0, 3, 2, 1024,
+        ]
+        .map(|index| record(index).key().clone());
+        let keys = keys.iter().collect::<Vec<_>>();
+        let expected = keys
+            .iter()
+            .map(|key| {
+                entries
+                    .iter()
+                    .find(|entry| entry.record.key() == *key)
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(shards.lookup_batch(&map, &keys).await.unwrap(), expected);
+        // A disabled cache proves each routed shard is loaded only once per batch.
+        assert_eq!(shards.stats().get_requests, 2);
+    }
+
+    #[test]
+    fn batch_lookup_checks_the_entire_selected_block() {
+        let encoded = encode_object_shard(&[
+            StoredObject::unvalidated(record(1)).witnessed().born_at(17),
+            StoredObject::unvalidated(record(2)).born_at(19),
+        ])
+        .unwrap();
+        let key = record(1).key().clone();
+        let keys = [&key, &key];
+        assert_eq!(
+            lookup_verified_object_shard_batch(&encoded.bytes, &encoded.reference, &keys).unwrap(),
+            vec![Some(StoredObject::unvalidated(record(1)).witnessed().born_at(17)); 2],
+        );
+        let blocks = decode_block_directory(&encoded.bytes).unwrap();
+        let mut corrupt = encoded.bytes.to_vec();
+        // Damage the final generation, beyond the requested first record.
+        corrupt[(blocks[0].offset + blocks[0].encoded_bytes - 1) as usize] ^= 1;
+        assert!(lookup_verified_object_shard_batch(&corrupt, &encoded.reference, &keys).is_err());
+        for end in [0, 8, encoded.bytes.len() - 1] {
+            assert!(
+                lookup_verified_object_shard_batch(
+                    &encoded.bytes[..end],
+                    &encoded.reference,
+                    &keys
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

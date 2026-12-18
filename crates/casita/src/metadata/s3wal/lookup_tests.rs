@@ -1,0 +1,464 @@
+// Included in s3wal::tests to share the checkpoint fixtures.
+
+#[tokio::test]
+async fn batch_state_lookup_matches_point_lookup_with_overlay_and_births() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "batch-state".into(), 0);
+    let entries = vec![
+        StoredObject::unvalidated(logical_record(1)).born_at(7),
+        StoredObject::unvalidated(logical_record(2))
+            .witnessed()
+            .born_at(9),
+    ];
+    let encoded = encode_object_shard(&entries).unwrap();
+    shards.put(&encoded).await.unwrap();
+    let mut state = StateData::empty().unwrap();
+    state.base_objects = Arc::new(StateShardMap {
+        objects: vec![encoded.reference],
+        object_count: 2,
+        validated_count: 1,
+        ..StateShardMap::default()
+    });
+    state.validated.insert(logical_record(1).key().clone());
+    // Shadow a shard record, and include an overlay-only key.
+    for index in [2, 3] {
+        let record = logical_record(index);
+        state.birth_generations.insert(record.key().clone(), 13);
+        state.objects.insert(record.key().clone(), record);
+    }
+    let keys = [3, 0, 2, 1, 1, 4].map(|index| logical_record(index).key().clone());
+    let batch = lookup_state_objects(&shards, &state, &keys.each_ref())
+        .await
+        .unwrap();
+    for (key, found) in keys.iter().zip(&batch) {
+        assert_eq!(
+            *found,
+            lookup_state_object(&shards, &state, key).await.unwrap()
+        );
+    }
+    assert_eq!(
+        batch[2],
+        Some(StoredObject::unvalidated(logical_record(2)).born_at(13))
+    );
+    assert_eq!(
+        batch[3],
+        Some(
+            StoredObject::unvalidated(logical_record(1))
+                .witnessed()
+                .born_at(7)
+        )
+    );
+    assert_eq!(shards.stats().get_requests, 3); // One batch, two point reads.
+}
+
+#[tokio::test]
+async fn closure_batches_bound_checkpoint_reads_and_preserve_first_parent() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "wide".into(), 0);
+    let key = |index| logical_record(index).key().clone();
+    let limit = OBJECT_LOOKUP_BATCH as u32;
+    let entries = (0..=limit)
+        .map(|index| StoredObject::unvalidated(logical_record(index)))
+        .collect::<Vec<_>>();
+    let encoded = encode_object_shard(&entries).unwrap();
+    shards.put(&encoded).await.unwrap();
+    let mut state = StateData::empty().unwrap();
+    state.base_objects = Arc::new(StateShardMap {
+        objects: vec![encoded.reference],
+        object_count: entries.len() as u64,
+        ..StateShardMap::default()
+    });
+
+    for width in [limit - 1, limit, limit + 1] {
+        let mut named = (0..width).map(key).collect::<Vec<_>>();
+        named.push(key(0));
+        let reads = || shards.stats().get_requests;
+        let batches = u64::from(width.div_ceil(limit));
+        let snapshot = S3WalSnapshot {
+            state: Arc::new(state.clone()),
+            shards: shards.clone(),
+        };
+        let keys = &named[..width as usize];
+        let before = reads();
+        let records = snapshot.object_batch(keys).await.unwrap();
+        assert!(
+            records
+                .iter()
+                .zip(keys)
+                .all(|(record, key)| record.as_ref().unwrap().key() == key)
+        );
+        assert_eq!(records.len(), keys.len());
+        assert_eq!(reads() - before, batches);
+        let before = reads();
+        assert_eq!(
+            snapshot.validated_closures(keys).await.unwrap(),
+            vec![false; keys.len()]
+        );
+        assert_eq!(reads() - before, batches);
+        let before = reads();
+        validate_root_closures_sharded(&shards, &state, &named, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(reads() - before, batches);
+
+        let mut mutation = MetadataMutation::new();
+        mutation.mark_validated_closures(named);
+        let mut delta = StateDelta {
+            expected: state.revision,
+            revision: fresh_revision(Some(state.revision)).unwrap(),
+            objects: Vec::new(),
+            roots: Vec::new(),
+            validated: Vec::new(),
+            payload_catalog: None,
+        };
+        let before = reads();
+        let (committed, _) =
+            apply_mutation(&shards, state.clone(), mutation, None, Some(&mut delta))
+                .await
+                .unwrap();
+        assert_eq!(reads() - before, batches);
+        assert_eq!(delta.validated.len(), width as usize);
+        let mut replayed = state.clone();
+        let before = reads();
+        apply_delta(&shards, &mut replayed, &delta).await.unwrap();
+        assert_eq!(reads() - before, batches);
+        assert_eq!(replayed.validated, committed.validated);
+    }
+
+    // Parents on opposite sides of the batch boundary share a missing child.
+    let missing = key(limit + 3);
+    for index in [limit + 1, limit + 2] {
+        let record = ObjectRecord::new(
+            key(index),
+            logical_record(index).payload(),
+            4,
+            vec![missing.clone()],
+        )
+        .unwrap();
+        state.birth_generations.insert(key(index), 1);
+        state.objects.insert(key(index), record);
+    }
+    let mut named = (0..limit - 1).map(key).collect::<Vec<_>>();
+    named.extend([key(limit + 2), key(limit + 1)]);
+    assert!(matches!(
+        validate_root_closures_sharded(&shards, &state, &named, &BTreeSet::new()).await,
+        Err(MetadataError::MissingObject { missing: child, from: Some(parent) })
+            if child == missing && parent == key(limit + 2)
+    ));
+}
+
+#[tokio::test]
+async fn closure_witnesses_for_checkpointed_objects_read_each_shard_once() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let mut entries = (0..6)
+        .map(|index| StoredObject::unvalidated(logical_record(index)))
+        .collect::<Vec<_>>();
+    entries[2].witness = ClosureWitness::Recorded;
+    let encoded = encode_object_shard(&entries).unwrap();
+    let checkpointed = async |name: &str| {
+        // No shard cache, so every lookup of the shard is a storage read.
+        let shards = ObjectShardStorage::new(storage.clone(), name.into(), 0);
+        shards.put(&encoded).await.unwrap();
+        let mut state = StateData::empty().unwrap();
+        state.base_objects = Arc::new(StateShardMap {
+            objects: vec![encoded.reference.clone()],
+            object_count: 6,
+            validated_count: 1,
+            ..StateShardMap::default()
+        });
+        (shards, state)
+    };
+    let key = |index| logical_record(index).key().clone();
+    // Two unvalidated records, one already witnessed in the shard, and one
+    // witnessed only in the overlay.
+    let validated = [0, 1, 2, 4].map(key);
+    let expected = [0, 1, 4].map(key).into_iter().collect::<BTreeSet<_>>();
+
+    let (shards, mut state) = checkpointed("delta").await;
+    state.validated.insert(key(4));
+    let delta = StateDelta {
+        expected: state.revision,
+        revision: fresh_revision(Some(state.revision)).unwrap(),
+        objects: Vec::new(),
+        roots: Vec::new(),
+        validated: validated.to_vec(),
+        payload_catalog: None,
+    };
+    apply_delta(&shards, &mut state, &delta).await.unwrap();
+    assert_eq!(state.validated, expected);
+    assert_eq!(shards.stats().get_requests, 1);
+
+    let (shards, mut state) = checkpointed("mutation").await;
+    state.validated.insert(key(4));
+    let mut mutation = MetadataMutation::new();
+    mutation.mark_validated_closures(validated.clone());
+    let mut recorded = StateDelta {
+        expected: state.revision,
+        revision: fresh_revision(Some(state.revision)).unwrap(),
+        objects: Vec::new(),
+        roots: Vec::new(),
+        validated: Vec::new(),
+        payload_catalog: None,
+    };
+    let (state, _) = apply_mutation(&shards, state, mutation, None, Some(&mut recorded))
+        .await
+        .unwrap();
+    assert_eq!(state.validated, expected);
+    // Only witnesses that are new to the state enter its delta.
+    assert_eq!(recorded.validated, [0, 1].map(key));
+    assert_eq!(shards.stats().get_requests, 1);
+
+    // A witness for a key in neither the shard nor the overlay is rejected.
+    let (shards, mut state) = checkpointed("missing").await;
+    let mut mutation = MetadataMutation::new();
+    mutation.mark_validated_closures([key(0), key(1_000)]);
+    assert!(matches!(
+        apply_mutation(&shards, state.clone(), mutation, None, None).await,
+        Err(MetadataError::MissingObject { missing, .. }) if missing == key(1_000)
+    ));
+    let delta = StateDelta {
+        expected: state.revision,
+        revision: fresh_revision(Some(state.revision)).unwrap(),
+        objects: Vec::new(),
+        roots: Vec::new(),
+        validated: vec![key(0), key(1_000)],
+        payload_catalog: None,
+    };
+    assert!(matches!(
+        apply_delta(&shards, &mut state, &delta).await,
+        Err(MetadataError::Corruption(message)) if message.contains("validates missing")
+    ));
+}
+
+#[tokio::test]
+async fn delta_batch_preserves_duplicate_immutable_conflicts() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "duplicates".into(), 0);
+    let record = logical_record(1);
+    let conflicting =
+        ObjectRecord::new(record.key().clone(), record.payload(), 99, Vec::new()).unwrap();
+    for checkpointed in [false, true] {
+        for second in [record.clone(), conflicting.clone()] {
+            let mut state = StateData::empty().unwrap();
+            if checkpointed {
+                let encoded = encode_object_shard(&[
+                    StoredObject::unvalidated(logical_record(0)),
+                    StoredObject::unvalidated(logical_record(2)),
+                ])
+                .unwrap();
+                shards.put(&encoded).await.unwrap();
+                state.base_objects = Arc::new(StateShardMap {
+                    objects: vec![encoded.reference],
+                    object_count: 2,
+                    ..StateShardMap::default()
+                });
+            }
+            let delta = StateDelta {
+                expected: state.revision,
+                revision: fresh_revision(Some(state.revision)).unwrap(),
+                objects: vec![record.clone(), second.clone()],
+                roots: Vec::new(),
+                validated: Vec::new(),
+                payload_catalog: None,
+            };
+            let result = apply_delta(&shards, &mut state, &delta).await;
+            if second == record {
+                result.unwrap();
+                assert_eq!(state.objects.len(), 1);
+            } else {
+                assert!(matches!(result, Err(MetadataError::Corruption(message))
+                    if message.contains("changes immutable object")));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn mutation_and_replay_agree_on_root_changes_and_object_births() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "roots".into(), 0);
+    let mut state = StateData::empty().unwrap();
+    let first = verified_blob(b"first").await;
+    let second = verified_blob(b"second").await;
+    let name = RootName::try_from("current").unwrap();
+    let mut replayed = state.clone();
+    for (target, changed) in [
+        (Some(&first), 1),
+        (Some(&first), 0),
+        (Some(&second), 1),
+        (None, 1),
+        (None, 0),
+    ] {
+        let mut mutation = MetadataMutation::new();
+        if let Some(object) = target {
+            mutation
+                .add_object(object.clone())
+                .set_root(name.clone(), object.record().key().clone());
+        } else {
+            mutation.remove_root(name.clone());
+        }
+        let mut delta = StateDelta::for_mutation(state.revision, &mutation);
+        let (next, result) = apply_mutation(&shards, state, mutation, None, Some(&mut delta))
+            .await
+            .unwrap();
+        delta.revision = result.revision;
+        apply_delta(&shards, &mut replayed, &delta).await.unwrap();
+        assert_eq!(result.roots_changed, changed);
+        assert_eq!(next.root_count, u64::from(target.is_some()));
+        assert_eq!(next.root_count, replayed.root_count);
+        assert_eq!(next.roots, replayed.roots);
+        assert_eq!(next.birth_generations, replayed.birth_generations);
+        state = next;
+    }
+    assert_eq!(state.birth_generations[first.record().key()], 1);
+    assert_eq!(state.birth_generations[second.record().key()], 3);
+}
+
+#[tokio::test]
+async fn prefetched_shard_records_decide_immutable_conflicts() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let shards = ObjectShardStorage::new(storage, "shard-conflicts".into(), 0);
+    let checkpointed = async |records: &[ObjectRecord]| {
+        let entries = records
+            .iter()
+            .map(|record| StoredObject::unvalidated(record.clone()))
+            .collect::<Vec<_>>();
+        let encoded = encode_object_shard(&entries).unwrap();
+        shards.put(&encoded).await.unwrap();
+        let mut state = StateData::empty().unwrap();
+        state.base_objects = Arc::new(StateShardMap {
+            objects: vec![encoded.reference],
+            object_count: records.len() as u64,
+            ..StateShardMap::default()
+        });
+        state
+    };
+
+    // Deltas: a repeat of the stored record is idempotent, and a changed
+    // record conflicts whether or not a matching copy precedes it.
+    let stored = logical_record(1);
+    let changed =
+        ObjectRecord::new(stored.key().clone(), stored.payload(), 99, Vec::new()).unwrap();
+    for (objects, conflicts) in [
+        (vec![stored.clone()], false),
+        (vec![changed.clone()], true),
+        (vec![stored.clone(), changed.clone()], true),
+    ] {
+        let mut state = checkpointed(&[logical_record(0), stored.clone()]).await;
+        let delta = StateDelta {
+            expected: state.revision,
+            revision: fresh_revision(Some(state.revision)).unwrap(),
+            objects,
+            roots: Vec::new(),
+            validated: Vec::new(),
+            payload_catalog: None,
+        };
+        let result = apply_delta(&shards, &mut state, &delta).await;
+        if conflicts {
+            assert!(matches!(result, Err(MetadataError::Corruption(message))
+                if message.contains("changes immutable object")));
+        } else {
+            result.unwrap();
+            assert!(state.objects.is_empty());
+        }
+    }
+
+    // Mutations: the same object republished is a no-op, and one whose
+    // checkpointed record differs is rejected.
+    let object = verified_blob(b"checkpointed conflict object").await;
+    let record = object.record().clone();
+    let altered = ObjectRecord::new(
+        record.key().clone(),
+        record.payload(),
+        record.payload_size() + 1,
+        Vec::new(),
+    )
+    .unwrap();
+    for (stored, conflicts) in [(record.clone(), false), (altered, true)] {
+        let state = checkpointed(&[stored]).await;
+        let mut mutation = MetadataMutation::new();
+        mutation
+            .add_object(object.clone())
+            .add_object(object.clone());
+        let result = apply_mutation(&shards, state, mutation, None, None).await;
+        if conflicts {
+            assert!(matches!(result, Err(MetadataError::ImmutableConflict(key))
+                if key == *record.key()));
+        } else {
+            let (state, result) = result.unwrap();
+            assert_eq!(result.objects_inserted, 0);
+            assert!(state.objects.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn root_closure_walks_read_each_frontier_of_checkpointed_objects_once() {
+    let storage = Arc::new(object_store::memory::InMemory::new());
+    let linked = |index: u32, links: &[u32]| {
+        let record = logical_record(index);
+        let links = links
+            .iter()
+            .map(|link| logical_record(*link).key().clone())
+            .collect();
+        ObjectRecord::new(record.key().clone(), record.payload(), 4, links).unwrap()
+    };
+    // 10 links to 11 and 12, 11 to 13, and 14 to the absent 99; 15 is
+    // witnessed, so the walk never reads past it to the absent 98.
+    let entries = [
+        StoredObject::unvalidated(linked(10, &[11, 12])),
+        StoredObject::unvalidated(linked(11, &[13])),
+        StoredObject::unvalidated(linked(12, &[])),
+        StoredObject::unvalidated(linked(13, &[])),
+        StoredObject::unvalidated(linked(14, &[99])),
+        StoredObject::unvalidated(linked(15, &[98])).witnessed(),
+    ];
+    let encoded = encode_object_shard(&entries).unwrap();
+    let checkpointed = async |name: &str| {
+        let shards = ObjectShardStorage::new(storage.clone(), name.into(), 0);
+        shards.put(&encoded).await.unwrap();
+        let mut state = StateData::empty().unwrap();
+        state.base_objects = Arc::new(StateShardMap {
+            objects: vec![encoded.reference.clone()],
+            object_count: entries.len() as u64,
+            validated_count: 1,
+            ..StateShardMap::default()
+        });
+        (shards, state)
+    };
+    let key = |index| logical_record(index).key().clone();
+
+    // Frontiers {10, 15}, {11, 12}, {13}: one shard read each, where one
+    // read per key took five.
+    let (shards, state) = checkpointed("complete").await;
+    validate_root_closures_sharded(&shards, &state, &[key(10), key(15)], &BTreeSet::new())
+        .await
+        .unwrap();
+    assert_eq!(shards.stats().get_requests, 3);
+
+    // A key validated by this commit settles its subgraph unread.
+    let (shards, state) = checkpointed("settled").await;
+    validate_root_closures_sharded(&shards, &state, &[key(14)], &BTreeSet::from([key(14)]))
+        .await
+        .unwrap();
+    assert_eq!(shards.stats().get_requests, 1);
+
+    // The absent link is reported with its parent, and a named target
+    // missing from the state has none.
+    let (shards, state) = checkpointed("missing").await;
+    for (named, missing, from) in [
+        (vec![key(10), key(14)], key(99), Some(key(14))),
+        (vec![key(10), key(97)], key(97), None),
+    ] {
+        match validate_root_closures_sharded(&shards, &state, &named, &BTreeSet::new()).await {
+            Err(MetadataError::MissingObject {
+                missing: reported,
+                from: parent,
+            }) => {
+                assert_eq!(reported, missing);
+                assert_eq!(parent, from);
+            }
+            other => panic!("expected a missing object, got {other:?}"),
+        }
+    }
+}

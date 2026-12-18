@@ -4,7 +4,7 @@
 //! transaction, sharded object storage), so they drive this state machine
 //! with their own lookup instead of each carrying a copy of the traversal.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use super::MetadataError;
 use crate::object::{ObjectKey, ObjectRecord};
@@ -76,10 +76,14 @@ impl WitnessedClosureRecord {
 /// name that survives a commit unchanged is still complete. A key already
 /// validated, or validated by this commit, settles its whole subgraph.
 pub(crate) struct ClosureWalk<'a> {
-    queue: VecDeque<(Option<ObjectKey>, ObjectKey)>,
-    seen: BTreeSet<ObjectKey>,
+    queue: VecDeque<PendingClosureVisit>,
+    seen: HashSet<ObjectKey>,
     newly_validated: &'a BTreeSet<ObjectKey>,
-    current: Option<(Option<ObjectKey>, ObjectKey)>,
+}
+
+struct PendingClosureVisit {
+    from: Option<ObjectKey>,
+    key: ObjectKey,
 }
 
 /// What the lookup of a walked key found.
@@ -92,33 +96,45 @@ pub(crate) struct ClosureVisit<'a> {
 
 impl<'a> ClosureWalk<'a> {
     pub(crate) fn new(named: &[ObjectKey], newly_validated: &'a BTreeSet<ObjectKey>) -> Self {
-        Self {
-            queue: named.iter().cloned().map(|target| (None, target)).collect(),
-            seen: BTreeSet::new(),
+        let mut walk = Self {
+            queue: VecDeque::new(),
+            seen: HashSet::new(),
             newly_validated,
-            current: None,
+        };
+        walk.enqueue(None, named);
+        walk
+    }
+
+    fn enqueue(&mut self, from: Option<&ObjectKey>, targets: &[ObjectKey]) {
+        // The first occurrence in FIFO order determines the parent of a
+        // missing key. Deduplicate here so pending batches never overlap.
+        for target in targets {
+            if self.seen.contains(target) {
+                continue;
+            }
+            self.seen.insert(target.clone());
+            self.queue.push_back(PendingClosureVisit {
+                from: from.cloned(),
+                key: target.clone(),
+            });
         }
     }
 
     /// The next key to look up, or `None` once every closure is complete.
-    pub(crate) fn next_key(&mut self) -> Option<ObjectKey> {
-        while let Some((from, key)) = self.queue.pop_front() {
-            if self.seen.insert(key.clone()) {
-                self.current = Some((from, key.clone()));
-                return Some(key);
-            }
-        }
-        self.current = None;
-        None
+    pub(crate) fn next_key(&self) -> Option<ObjectKey> {
+        self.queue.front().map(|visit| visit.key.clone())
     }
 
-    /// Record the lookup of the key last returned by [`Self::next_key`], or
-    /// `None` when its record is missing.
+    /// Visiting a prefix in order can only append keys behind that prefix.
+    #[cfg(any(feature = "s3", test))]
+    pub(crate) fn queued(&self) -> impl Iterator<Item = &ObjectKey> {
+        self.queue.iter().map(|visit| &visit.key)
+    }
+
+    /// Consume the front key with its lookup result, or `None` if missing.
     pub(crate) fn visit(&mut self, found: Option<ClosureVisit<'_>>) -> Result<(), MetadataError> {
-        let (from, key) = self
-            .current
-            .take()
-            .expect("visit follows a key returned by next_key");
+        let PendingClosureVisit { from, key } =
+            self.queue.pop_front().expect("visit requires a queued key");
         let Some(ClosureVisit { links, witness }) = found else {
             return Err(MetadataError::MissingObject { missing: key, from });
         };
@@ -128,13 +144,7 @@ impl<'a> ClosureWalk<'a> {
         if witness.is_recorded() || self.newly_validated.contains(&key) {
             return Ok(());
         }
-        self.queue.extend(
-            links
-                .iter()
-                .filter(|target| !self.seen.contains(*target))
-                .cloned()
-                .map(|target| (Some(key.clone()), target)),
-        );
+        self.enqueue(Some(&key), links);
         Ok(())
     }
 }
@@ -238,6 +248,40 @@ mod tests {
         let newly_validated = BTreeSet::from([fresh.clone()]);
         let visited = walk(&graph, std::slice::from_ref(&root), &newly_validated).unwrap();
         assert_eq!(visited, vec![root, stored, fresh]);
+    }
+
+    #[test]
+    fn queued_keys_are_the_unvisited_keys_the_walk_reaches_next() {
+        let (a, b, c, d) = (key("a"), key("b"), key("c"), key("d"));
+        let newly_validated = BTreeSet::new();
+        let mut walk = ClosureWalk::new(&[a.clone(), b.clone(), a.clone()], &newly_validated);
+        assert_eq!(walk.next_key(), Some(a.clone()));
+        assert_eq!(walk.queued().collect::<Vec<_>>(), [&a, &b]);
+        walk.visit(Some(ClosureVisit {
+            links: &[c.clone(), d.clone()],
+            witness: ClosureWitness::Absent,
+        }))
+        .unwrap();
+        assert_eq!(walk.queued().collect::<Vec<_>>(), [&b, &c, &d]);
+        assert_eq!(walk.next_key(), Some(b.clone()));
+        // Links to visited or already queued keys stay in the queue once
+        // each; the walk visits every queued key exactly once.
+        walk.visit(Some(ClosureVisit {
+            links: &[a.clone(), c.clone()],
+            witness: ClosureWitness::Absent,
+        }))
+        .unwrap();
+        assert_eq!(walk.queued().collect::<Vec<_>>(), [&c, &d]);
+        let mut rest = Vec::new();
+        while let Some(key) = walk.next_key() {
+            walk.visit(Some(ClosureVisit {
+                links: &[],
+                witness: ClosureWitness::Absent,
+            }))
+            .unwrap();
+            rest.push(key);
+        }
+        assert_eq!(rest, [c, d]);
     }
 
     #[test]

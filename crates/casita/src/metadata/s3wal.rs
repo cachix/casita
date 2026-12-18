@@ -6,6 +6,8 @@
 //! checkpoint. s3wal's conditional manifest publication serializes competing
 //! writers. Collection and every ninth mutation install a fresh checkpoint.
 
+use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -52,6 +54,9 @@ const DELTA_MAGIC_V1: &[u8] = b"casita.wal3.delta.v1\0";
 const MAX_PAYLOAD_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_COMMIT_CONTENTION_ATTEMPTS: usize = 12;
 const MAX_TAIL_DELTAS: usize = 8;
+// Bound temporary lookup work, not the caller's result vector. This matches
+// block capacity, but a batch can span many blocks and shards.
+const OBJECT_LOOKUP_BATCH: usize = super::s3wal_shard::OBJECT_BLOCK_ENTRIES;
 const MAX_DELTA_RECORD_BYTES: usize = 1024 * 1024;
 
 type S3WalWriter = s3wal::S3LogWriter;
@@ -1231,6 +1236,11 @@ impl StateDelta {
     }
 }
 
+enum ObjectInsertion<'a> {
+    Inserted(&'a ObjectRecord),
+    Unchanged,
+}
+
 impl StateData {
     fn empty() -> Result<Self, MetadataError> {
         Ok(Self {
@@ -1246,6 +1256,32 @@ impl StateData {
                 MetadataError::Backend(format!("initialize empty payload catalog: {error}"))
             })?,
         })
+    }
+
+    /// A prefetched hit is immutable. On a miss, an earlier insertion in
+    /// the same batch may already have filled the overlay entry.
+    fn insert_object(
+        &mut self,
+        record: Cow<'_, ObjectRecord>,
+        prefetched: Option<&ObjectRecord>,
+        generation: u64,
+    ) -> Result<ObjectInsertion<'_>, ObjectKey> {
+        let previous = match prefetched {
+            Some(previous) => previous,
+            None => match self.objects.entry(record.key().clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    self.birth_generations
+                        .insert(entry.key().clone(), generation);
+                    return Ok(ObjectInsertion::Inserted(entry.insert(record.into_owned())));
+                }
+            },
+        };
+        if previous == record.as_ref() {
+            Ok(ObjectInsertion::Unchanged)
+        } else {
+            Err(record.key().clone())
+        }
     }
 
     fn object_birth_generation(&self, key: &ObjectKey) -> Result<u64, MetadataError> {
@@ -1346,26 +1382,35 @@ impl MetadataSnapshot for S3WalSnapshot {
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
         let mut records = Vec::with_capacity(keys.len());
-        for key in keys {
-            records.push(self.object(key).await?);
+        for chunk in keys.chunks(OBJECT_LOOKUP_BATCH) {
+            let keys = chunk.iter().collect::<Vec<_>>();
+            let found = lookup_state_objects(&self.shards, &self.state, &keys).await?;
+            records.extend(
+                found
+                    .into_iter()
+                    .map(|entry| entry.map(|stored| stored.record)),
+            );
         }
         Ok(records)
     }
 
     async fn validated_closures(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, MetadataError> {
-        let mut validated = Vec::with_capacity(keys.len());
-        for key in keys {
-            if self.state.witness(key).is_recorded() {
-                validated.push(true);
-            } else if self.state.objects.contains_key(key) {
-                validated.push(false);
-            } else {
-                validated.push(
-                    self.shards
-                        .lookup(self.state.base_objects.as_ref(), key)
-                        .await?
-                        .is_some_and(|stored| stored.witness.is_recorded()),
-                );
+        let mut validated = vec![false; keys.len()];
+        for (chunk, results) in keys
+            .chunks(OBJECT_LOOKUP_BATCH)
+            .zip(validated.chunks_mut(OBJECT_LOOKUP_BATCH))
+        {
+            let mut pending = Vec::new();
+            for (slot, key) in chunk.iter().enumerate() {
+                if self.state.witness(key).is_recorded() {
+                    results[slot] = true;
+                } else if !self.state.objects.contains_key(key) {
+                    pending.push(PendingLookup { slot, key });
+                }
+            }
+            let found = lookup_pending(&self.shards, &self.state.base_objects, &pending).await?;
+            for (lookup, stored) in pending.iter().zip(found) {
+                results[lookup.slot] = stored.is_some_and(|stored| stored.witness.is_recorded());
             }
         }
         Ok(validated)
@@ -1888,6 +1933,68 @@ fn next_generation(generation: u64) -> Result<u64, MetadataError> {
         .ok_or_else(|| MetadataError::Backend("metadata generation exhausted".into()))
 }
 
+async fn apply_delta(
+    shards: &ObjectShardStorage,
+    state: &mut StateData,
+    delta: &StateDelta,
+) -> Result<(), MetadataError> {
+    if state.revision != delta.expected || delta.revision == delta.expected {
+        return Err(MetadataError::Corruption(
+            "s3wal delta revision chain is invalid".to_owned(),
+        ));
+    }
+    let generation = next_generation(state.generation)?;
+    for records in delta.objects.chunks(OBJECT_LOOKUP_BATCH) {
+        let keys = records.iter().map(ObjectRecord::key).collect::<Vec<_>>();
+        let found = lookup_state_objects(shards, state, &keys).await?;
+        for (record, prefetched) in records.iter().zip(found) {
+            state
+                .insert_object(
+                    Cow::Borrowed(record),
+                    prefetched.as_ref().map(|stored| &stored.record),
+                    generation,
+                )
+                .map_err(|key| {
+                    MetadataError::Corruption(format!("s3wal delta changes immutable object {key}"))
+                })?;
+        }
+    }
+    let roots = apply_root_changes(shards, state, delta.roots.iter().cloned()).await?;
+
+    // Existing witnesses are visible to the walk through the state lookup.
+    let mut newly_validated = BTreeSet::new();
+    for keys in delta.validated.chunks(OBJECT_LOOKUP_BATCH) {
+        let witnesses = lookup_closure_witnesses(shards, state, keys).await?;
+        for (key, witness) in keys.iter().zip(witnesses) {
+            let Some(witness) = witness else {
+                return Err(MetadataError::Corruption(format!(
+                    "s3wal delta validates missing object {key}"
+                )));
+            };
+            if witness == ClosureWitness::Absent {
+                newly_validated.insert(key.clone());
+            }
+        }
+    }
+    validate_root_closures_sharded(shards, state, &roots.newly_named, &newly_validated)
+        .await
+        .map_err(|error| {
+            MetadataError::Corruption(format!("invalid s3wal delta closure: {error}"))
+        })?;
+    state.validated.extend(newly_validated);
+    if let Some(payload_catalog) = &delta.payload_catalog {
+        if payload_catalog.is_empty() || payload_catalog.len() > MAX_PAYLOAD_CATALOG_BYTES {
+            return Err(MetadataError::Corruption(
+                "s3wal delta has an invalid payload catalog".to_owned(),
+            ));
+        }
+        state.payload_catalog.clone_from(payload_catalog);
+    }
+    state.revision = delta.revision;
+    state.generation = generation;
+    Ok(())
+}
+
 async fn apply_mutation(
     shards: &ObjectShardStorage,
     mut state: StateData,
@@ -1904,150 +2011,19 @@ async fn apply_mutation(
         roots_changed: 0,
     };
     if let Some(retained) = retained {
-        let previous = state
-            .base_objects
-            .object_count
-            .saturating_add(state.objects.len() as u64);
-        let dense_retention =
-            state.base_objects.object_count > 0 && retained.len() as u64 >= previous.div_ceil(2);
-        if dense_retention {
-            state = compact_state_objects(shards, &state).await?;
-        }
-        let mut roots = S3WalSnapshot {
-            state: Arc::new(state.clone()),
-            shards: shards.clone(),
-        }
-        .roots();
-        while let Some(root) = roots.try_next().await? {
-            if !retained.contains(root.target()).await? {
-                return Err(MetadataError::InvalidRetainedSet(format!(
-                    "root target {} is not retained",
-                    root.target()
-                )));
-            }
-        }
-        if dense_retention {
-            state.base_objects =
-                Arc::new(collect_dense_retained_shards(shards, &state, retained.clone()).await?);
-        } else {
-            let mut map = StateShardMap::default();
-            let mut pending = Vec::new();
-            let mut pending_bytes = 0_u64;
-            let mut after = None;
-            let mut observed = 0_usize;
-            loop {
-                let page = retained.page(after.clone(), RETAINED_PAGE).await?;
-                validate_retained_page(after.as_ref(), &page)?;
-                let Some(last) = page.last().cloned() else {
-                    break;
-                };
-                for key in page {
-                    let stored = lookup_state_object(shards, &state, &key)
-                        .await?
-                        .ok_or_else(|| {
-                            MetadataError::InvalidRetainedSet(format!("unknown retained key {key}"))
-                        })?;
-                    validate_retained_links(retained.as_ref(), &stored.record).await?;
-                    push_object_shard_entry(
-                        shards,
-                        &mut map,
-                        &mut pending,
-                        &mut pending_bytes,
-                        stored,
-                    )
-                    .await?;
-                    observed = observed.saturating_add(1);
-                }
-                after = Some(last);
-            }
-            if observed != retained.len() {
-                return Err(MetadataError::InvalidRetainedSet(format!(
-                    "retained source declared {} keys but yielded {observed}",
-                    retained.len()
-                )));
-            }
-            flush_object_shard(shards, &mut map, &mut pending).await?;
-            map.roots.clone_from(&state.base_objects.roots);
-            map.root_count = state.base_objects.root_count;
-            state.base_objects = Arc::new(map);
-        }
-        state.objects.clear();
-        state.birth_generations.clear();
-        state.validated.clear();
         result.objects_removed =
-            usize::try_from(previous.saturating_sub(retained.len() as u64)).unwrap_or(usize::MAX);
+            collect_retained_objects(shards, &mut state, retained.as_ref()).await?;
     } else {
-        for verified in mutation.objects {
-            let record = verified.into_record();
-            match lookup_state_object(shards, &state, record.key()).await? {
-                Some(existing) if existing.record == record => {}
-                Some(_) => return Err(MetadataError::ImmutableConflict(record.key().clone())),
-                None => {
-                    if let Some(delta) = delta.as_deref_mut() {
-                        delta.objects.push(record.clone());
-                    }
-                    state
-                        .birth_generations
-                        .insert(record.key().clone(), state.generation);
-                    state.objects.insert(record.key().clone(), record);
-                    result.objects_inserted += 1;
-                }
-            }
-        }
-        if let Some(delta) = delta.as_deref_mut() {
-            delta
-                .objects
-                .sort_by(|left, right| left.key().cmp(right.key()));
-        }
-        let mut newly_named = Vec::new();
-        for change in mutation.roots.into_values() {
-            let name = change.name().clone();
-            match change {
-                RootChange::Set { target, .. } => {
-                    let previous = lookup_state_root(shards, &state, &name).await?;
-                    if previous != Some(target.clone()) {
-                        result.roots_changed += 1;
-                        if previous.is_none() {
-                            state.root_count = state.root_count.saturating_add(1);
-                        }
-                        state.roots.insert(name, Some(target.clone()));
-                    }
-                    newly_named.push(target.clone());
-                }
-                RootChange::Remove { .. } => {
-                    if lookup_state_root(shards, &state, &name).await?.is_some() {
-                        result.roots_changed += 1;
-                        state.root_count = state.root_count.saturating_sub(1);
-                        state.roots.insert(name, None);
-                    }
-                }
-            }
-        }
-        let newly_validated: BTreeSet<_> = mutation.validated_closures.into_iter().collect();
-        validate_root_closures_sharded(shards, &state, &newly_named, &newly_validated).await?;
-        for key in newly_validated {
-            match lookup_state_object(shards, &state, &key).await? {
-                Some(StoredObject {
-                    witness: ClosureWitness::Absent,
-                    ..
-                }) => {
-                    if let Some(delta) = delta.as_deref_mut() {
-                        delta.validated.push(key.clone());
-                    }
-                    state.validated.insert(key);
-                }
-                Some(StoredObject {
-                    witness: ClosureWitness::Recorded,
-                    ..
-                }) => {}
-                None => {
-                    return Err(MetadataError::MissingObject {
-                        missing: key,
-                        from: None,
-                    });
-                }
-            }
-        }
+        result.objects_inserted =
+            insert_mutation_objects(shards, &mut state, mutation.objects, delta.as_deref_mut())
+                .await?;
+        let roots = apply_root_changes(shards, &mut state, mutation.roots.into_values()).await?;
+        result.roots_changed = roots.changed;
+
+        let newly_validated = mutation.validated_closures.into_iter().collect();
+        validate_root_closures_sharded(shards, &state, &roots.newly_named, &newly_validated)
+            .await?;
+        record_closure_witnesses(shards, &mut state, newly_validated, delta).await?;
     }
     if let Some(payload_catalog) = mutation.payload_catalog {
         if payload_catalog.is_empty() {
@@ -2067,84 +2043,47 @@ async fn apply_mutation(
     Ok((state, result))
 }
 
-fn validate_retained_page(
-    after: Option<&ObjectKey>,
-    page: &[ObjectKey],
-) -> Result<(), MetadataError> {
-    if page.len() > RETAINED_PAGE
-        || page.windows(2).any(|pair| pair[0] >= pair[1])
-        || after.is_some_and(|previous| page.first().is_some_and(|first| first <= previous))
-    {
-        return Err(MetadataError::InvalidRetainedSet(
-            "retained source did not return a canonical ordered page".to_owned(),
-        ));
-    }
-    Ok(())
+#[derive(Default)]
+struct AppliedRootChanges {
+    changed: usize,
+    newly_named: Vec<ObjectKey>,
 }
 
-async fn validate_retained_links(
-    retained: &dyn RetainedObjects,
-    record: &ObjectRecord,
-) -> Result<(), MetadataError> {
-    for link in record.links() {
-        if !retained.contains(link).await? {
-            return Err(MetadataError::InvalidRetainedSet(format!(
-                "retained object {} links to omitted {link}",
-                record.key()
-            )));
+async fn apply_root_changes(
+    shards: &ObjectShardStorage,
+    state: &mut StateData,
+    changes: impl Iterator<Item = RootChange>,
+) -> Result<AppliedRootChanges, MetadataError> {
+    let mut applied = AppliedRootChanges::default();
+    for change in changes {
+        let previous = lookup_state_root(shards, state, change.name()).await?;
+        match change {
+            RootChange::Set { name, target } => {
+                if previous.as_ref() != Some(&target) {
+                    applied.changed += 1;
+                    if previous.is_none() {
+                        state.root_count = state.root_count.saturating_add(1);
+                    }
+                    state.roots.insert(name, Some(target.clone()));
+                }
+                applied.newly_named.push(target);
+            }
+            RootChange::Remove { name } => {
+                if previous.is_some() {
+                    applied.changed += 1;
+                    state.root_count = state.root_count.saturating_sub(1);
+                    state.roots.insert(name, None);
+                }
+            }
         }
     }
-    Ok(())
-}
-
-struct RetainedPager {
-    source: Arc<dyn RetainedObjects>,
-    page: Vec<ObjectKey>,
-    at: usize,
-    after: Option<ObjectKey>,
-    exhausted: bool,
-    yielded: usize,
-}
-
-impl RetainedPager {
-    fn new(source: Arc<dyn RetainedObjects>) -> Self {
-        Self {
-            source,
-            page: Vec::new(),
-            at: 0,
-            after: None,
-            exhausted: false,
-            yielded: 0,
-        }
-    }
-
-    async fn next(&mut self) -> Result<Option<ObjectKey>, MetadataError> {
-        loop {
-            if let Some(key) = self.page.get(self.at).cloned() {
-                self.at += 1;
-                self.yielded = self.yielded.saturating_add(1);
-                return Ok(Some(key));
-            }
-            if self.exhausted {
-                return Ok(None);
-            }
-            let page = self.source.page(self.after.clone(), RETAINED_PAGE).await?;
-            validate_retained_page(self.after.as_ref(), &page)?;
-            if page.is_empty() {
-                self.exhausted = true;
-                return Ok(None);
-            }
-            self.after = page.last().cloned();
-            self.page = page;
-            self.at = 0;
-        }
-    }
+    Ok(applied)
 }
 
 async fn collect_dense_retained_shards(
     shards: &ObjectShardStorage,
     state: &StateData,
-    retained: Arc<dyn RetainedObjects>,
+    retained: &dyn RetainedObjects,
 ) -> Result<StateShardMap, MetadataError> {
     debug_assert!(state.objects.is_empty());
     debug_assert!(state.validated.is_empty());
@@ -2153,7 +2092,7 @@ async fn collect_dense_retained_shards(
         root_count: state.base_objects.root_count,
         ..StateShardMap::default()
     };
-    let mut pager = RetainedPager::new(retained.clone());
+    let mut pager = RetainedPager::new(retained);
     let mut next_retained = pager.next().await?;
     for reference in &state.base_objects.objects {
         let entries = shards.read(reference).await?;
@@ -2170,7 +2109,7 @@ async fn collect_dense_retained_shards(
                 )));
             }
             if next_retained.as_ref() == Some(stored.record.key()) {
-                validate_retained_links(retained.as_ref(), &stored.record).await?;
+                validate_retained_links(retained, &stored.record).await?;
                 kept.push(stored);
                 next_retained = pager.next().await?;
             }
@@ -2190,105 +2129,244 @@ async fn collect_dense_retained_shards(
             "unknown retained key {key}"
         )));
     }
-    if pager.yielded != retained.len() {
-        return Err(MetadataError::InvalidRetainedSet(format!(
-            "retained source declared {} keys but yielded {}",
-            retained.len(),
-            pager.yielded
-        )));
-    }
+    pager.validate_count()?;
     Ok(map)
 }
 
-async fn apply_delta(
+async fn collect_retained_objects(
     shards: &ObjectShardStorage,
     state: &mut StateData,
-    delta: &StateDelta,
+    retained: &dyn RetainedObjects,
+) -> Result<usize, MetadataError> {
+    let previous = state
+        .base_objects
+        .object_count
+        .saturating_add(state.objects.len() as u64);
+    let retained_count = retained.len() as u64;
+    let dense = state.base_objects.object_count > 0 && retained_count >= previous.div_ceil(2);
+    if dense {
+        *state = compact_state_objects(shards, state).await?;
+    }
+
+    let mut roots = S3WalSnapshot {
+        state: Arc::new(state.clone()),
+        shards: shards.clone(),
+    }
+    .roots();
+    while let Some(root) = roots.try_next().await? {
+        if !retained.contains(root.target()).await? {
+            return Err(MetadataError::InvalidRetainedSet(format!(
+                "root target {} is not retained",
+                root.target()
+            )));
+        }
+    }
+    let map = if dense {
+        collect_dense_retained_shards(shards, state, retained).await?
+    } else {
+        collect_sparse_retained_shards(shards, state, retained).await?
+    };
+    state.base_objects = Arc::new(map);
+    state.objects.clear();
+    state.birth_generations.clear();
+    state.validated.clear();
+    Ok(usize::try_from(previous.saturating_sub(retained_count)).unwrap_or(usize::MAX))
+}
+
+async fn collect_sparse_retained_shards(
+    shards: &ObjectShardStorage,
+    state: &StateData,
+    retained: &dyn RetainedObjects,
+) -> Result<StateShardMap, MetadataError> {
+    let mut map = StateShardMap::default();
+    let mut pending = Vec::new();
+    let mut pending_bytes = 0_u64;
+    let mut pager = RetainedPager::new(retained);
+    loop {
+        let page = pager.next_page().await?;
+        if page.is_empty() {
+            break;
+        }
+        let keys = page.iter().collect::<Vec<_>>();
+        let found = lookup_state_objects(shards, state, &keys).await?;
+        for (key, stored) in page.iter().zip(found) {
+            let stored = stored.ok_or_else(|| {
+                MetadataError::InvalidRetainedSet(format!("unknown retained key {key}"))
+            })?;
+            validate_retained_links(retained, &stored.record).await?;
+            push_object_shard_entry(shards, &mut map, &mut pending, &mut pending_bytes, stored)
+                .await?;
+        }
+    }
+    pager.validate_count()?;
+    flush_object_shard(shards, &mut map, &mut pending).await?;
+    map.roots.clone_from(&state.base_objects.roots);
+    map.root_count = state.base_objects.root_count;
+    Ok(map)
+}
+
+async fn insert_mutation_objects(
+    shards: &ObjectShardStorage,
+    state: &mut StateData,
+    objects: Vec<crate::VerifiedObject>,
+    mut delta: Option<&mut StateDelta>,
+) -> Result<usize, MetadataError> {
+    let mut inserted = 0;
+    let mut objects = objects.into_iter();
+    while objects.len() != 0 {
+        let count = objects.len().min(OBJECT_LOOKUP_BATCH);
+        let keys = objects.as_slice()[..count]
+            .iter()
+            .map(|object| object.record().key())
+            .collect::<Vec<_>>();
+        let found = lookup_state_objects(shards, state, &keys).await?;
+        for (verified, prefetched) in objects.by_ref().take(count).zip(found) {
+            let record = Cow::Owned(verified.into_record());
+            if let ObjectInsertion::Inserted(record) = state
+                .insert_object(
+                    record,
+                    prefetched.as_ref().map(|stored| &stored.record),
+                    state.generation,
+                )
+                .map_err(MetadataError::ImmutableConflict)?
+            {
+                if let Some(delta) = delta.as_deref_mut() {
+                    delta.objects.push(record.clone());
+                }
+                inserted += 1;
+            }
+        }
+    }
+    if let Some(delta) = delta {
+        delta
+            .objects
+            .sort_by(|left, right| left.key().cmp(right.key()));
+    }
+    Ok(inserted)
+}
+
+async fn lookup_closure_witnesses(
+    shards: &ObjectShardStorage,
+    state: &StateData,
+    keys: &[ObjectKey],
+) -> Result<Vec<Option<ClosureWitness>>, MetadataError> {
+    let refs = keys.iter().collect::<Vec<_>>();
+    let found = lookup_state_objects(shards, state, &refs).await?;
+    Ok(found
+        .into_iter()
+        .map(|stored| stored.map(|entry| entry.witness))
+        .collect())
+}
+
+async fn record_closure_witnesses(
+    shards: &ObjectShardStorage,
+    state: &mut StateData,
+    newly_validated: BTreeSet<ObjectKey>,
+    mut delta: Option<&mut StateDelta>,
 ) -> Result<(), MetadataError> {
-    if state.revision != delta.expected || delta.revision == delta.expected {
-        return Err(MetadataError::Corruption(
-            "s3wal delta revision chain is invalid".to_owned(),
-        ));
-    }
-    let generation = next_generation(state.generation)?;
-    for record in &delta.objects {
-        match lookup_state_object(shards, state, record.key()).await? {
-            Some(existing) if existing.record == *record => {}
-            Some(_) => {
-                return Err(MetadataError::Corruption(format!(
-                    "s3wal delta changes immutable object {}",
-                    record.key()
-                )));
-            }
-            None => {
-                state
-                    .birth_generations
-                    .insert(record.key().clone(), generation);
-                state.objects.insert(record.key().clone(), record.clone());
-            }
-        }
-    }
-    let mut newly_named = Vec::new();
-    for change in &delta.roots {
-        match change {
-            RootChange::Set { name, target } => {
-                let previous = lookup_state_root(shards, state, name).await?;
-                if previous != Some(target.clone()) {
-                    if previous.is_none() {
-                        state.root_count = state.root_count.saturating_add(1);
-                    }
-                    state.roots.insert(name.clone(), Some(target.clone()));
+    let mut witnesses = newly_validated.into_iter();
+    while witnesses.len() != 0 {
+        let keys = witnesses
+            .by_ref()
+            .take(OBJECT_LOOKUP_BATCH)
+            .collect::<Vec<_>>();
+        let found = lookup_closure_witnesses(shards, state, &keys).await?;
+        for (key, witness) in keys.into_iter().zip(found) {
+            let Some(witness) = witness else {
+                return Err(MetadataError::MissingObject {
+                    missing: key,
+                    from: None,
+                });
+            };
+            if witness == ClosureWitness::Absent {
+                if let Some(delta) = delta.as_deref_mut() {
+                    delta.validated.push(key.clone());
                 }
-                newly_named.push(target.clone());
-            }
-            RootChange::Remove { name } => {
-                if lookup_state_root(shards, state, name).await?.is_some() {
-                    state.root_count = state.root_count.saturating_sub(1);
-                    state.roots.insert(name.clone(), None);
-                }
+                state.validated.insert(key);
             }
         }
     }
-    let newly_validated = delta.validated.iter().cloned().collect::<BTreeSet<_>>();
-    let mut actual_newly_validated = BTreeSet::new();
-    for key in &newly_validated {
-        match lookup_state_object(shards, state, key).await? {
-            Some(StoredObject {
-                witness: ClosureWitness::Absent,
-                ..
-            }) => {
-                actual_newly_validated.insert(key.clone());
-            }
-            Some(StoredObject {
-                witness: ClosureWitness::Recorded,
-                ..
-            }) => {}
-            None => {
-                return Err(MetadataError::Corruption(format!(
-                    "s3wal delta validates missing object {key}"
-                )));
-            }
-        }
-    }
-    validate_root_closures_sharded(shards, state, &newly_named, &newly_validated)
-        .await
-        .map_err(|error| {
-            MetadataError::Corruption(format!("invalid s3wal delta closure: {error}"))
-        })?;
-    state.validated.extend(actual_newly_validated);
-    if let Some(payload_catalog) = &delta.payload_catalog {
-        if payload_catalog.is_empty() || payload_catalog.len() > MAX_PAYLOAD_CATALOG_BYTES {
-            return Err(MetadataError::Corruption(
-                "s3wal delta has an invalid payload catalog".to_owned(),
-            ));
-        }
-        state.payload_catalog.clone_from(payload_catalog);
-    }
-    state.revision = delta.revision;
-    state.generation = generation;
     Ok(())
 }
 
+struct RetainedPager<'a> {
+    source: &'a dyn RetainedObjects,
+    page: std::vec::IntoIter<ObjectKey>,
+    after: Option<ObjectKey>,
+    yielded: usize,
+}
+
+impl<'a> RetainedPager<'a> {
+    fn new(source: &'a dyn RetainedObjects) -> Self {
+        Self {
+            source,
+            page: Default::default(),
+            after: None,
+            yielded: 0,
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<ObjectKey>, MetadataError> {
+        if let Some(key) = self.page.next() {
+            return Ok(Some(key));
+        }
+        self.page = self.next_page().await?.into_iter();
+        Ok(self.page.next())
+    }
+
+    async fn next_page(&mut self) -> Result<Vec<ObjectKey>, MetadataError> {
+        let page = self.source.page(self.after.clone(), RETAINED_PAGE).await?;
+        validate_retained_page(self.after.as_ref(), &page)?;
+        if let Some(last) = page.last() {
+            self.after = Some(last.clone());
+        }
+        self.yielded = self.yielded.saturating_add(page.len());
+        Ok(page)
+    }
+
+    fn validate_count(&self) -> Result<(), MetadataError> {
+        if self.yielded != self.source.len() {
+            return Err(MetadataError::InvalidRetainedSet(format!(
+                "retained source declared {} keys but yielded {}",
+                self.source.len(),
+                self.yielded
+            )));
+        }
+        Ok(())
+    }
+}
+
+async fn validate_retained_links(
+    retained: &dyn RetainedObjects,
+    record: &ObjectRecord,
+) -> Result<(), MetadataError> {
+    for link in record.links() {
+        if !retained.contains(link).await? {
+            return Err(MetadataError::InvalidRetainedSet(format!(
+                "retained object {} links to omitted {link}",
+                record.key()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_retained_page(
+    after: Option<&ObjectKey>,
+    page: &[ObjectKey],
+) -> Result<(), MetadataError> {
+    if page.len() > RETAINED_PAGE
+        || page.windows(2).any(|pair| pair[0] >= pair[1])
+        || after.is_some_and(|previous| page.first().is_some_and(|first| first <= previous))
+    {
+        return Err(MetadataError::InvalidRetainedSet(
+            "retained source did not return a canonical ordered page".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 async fn lookup_state_object(
     shards: &ObjectShardStorage,
     state: &StateData,
@@ -2299,6 +2377,60 @@ async fn lookup_state_object(
     }
     let found = shards.lookup(state.base_objects.as_ref(), key).await?;
     Ok(found.map(|stored| stored.with_witness(state.witness(key))))
+}
+
+/// A key absent from the in-memory state, to be resolved from the
+/// checkpoint's object shards into slot `slot` of a batch result.
+struct PendingLookup<'a> {
+    /// The key's position in the caller's input, and so in the result.
+    slot: usize,
+    key: &'a ObjectKey,
+}
+
+/// Look up `pending` in the checkpoint's object shards, returning one result
+/// per lookup, in order.
+async fn lookup_pending(
+    shards: &ObjectShardStorage,
+    map: &StateShardMap,
+    pending: &[PendingLookup<'_>],
+) -> Result<Vec<Option<StoredObject>>, MetadataError> {
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys = pending.iter().map(|lookup| lookup.key).collect::<Vec<_>>();
+    let found = shards.lookup_batch(map, &keys).await?;
+    debug_assert_eq!(found.len(), pending.len());
+    Ok(found)
+}
+
+/// Return one result per key, in input order, reading each routed shard once.
+async fn lookup_state_objects(
+    shards: &ObjectShardStorage,
+    state: &StateData,
+    keys: &[&ObjectKey],
+) -> Result<Vec<Option<StoredObject>>, MetadataError> {
+    if state.objects.is_empty() {
+        let mut found = shards.lookup_batch(&state.base_objects, keys).await?;
+        if !state.validated.is_empty() {
+            for stored in found.iter_mut().flatten() {
+                stored.witness = stored.witness.merge(state.witness(stored.record.key()));
+            }
+        }
+        return Ok(found);
+    }
+    let mut found = vec![None; keys.len()];
+    let mut pending = Vec::new();
+    for (slot, key) in keys.iter().copied().enumerate() {
+        match state.objects.get(key) {
+            Some(record) => found[slot] = Some(state.overlay_object(record)?),
+            None => pending.push(PendingLookup { slot, key }),
+        }
+    }
+    let stored = lookup_pending(shards, &state.base_objects, &pending).await?;
+    for (lookup, stored) in pending.iter().zip(stored) {
+        found[lookup.slot] = stored.map(|stored| stored.with_witness(state.witness(lookup.key)));
+    }
+    Ok(found)
 }
 
 async fn lookup_state_root(
@@ -2319,12 +2451,17 @@ async fn validate_root_closures_sharded(
     newly_validated: &BTreeSet<ObjectKey>,
 ) -> Result<(), MetadataError> {
     let mut walk = super::closure::ClosureWalk::new(named, newly_validated);
-    while let Some(key) = walk.next_key() {
-        let found = lookup_state_object(shards, state, &key).await?;
-        walk.visit(found.as_ref().map(|stored| super::closure::ClosureVisit {
-            links: stored.record.links(),
-            witness: stored.witness,
-        }))?;
+    loop {
+        let keys = walk.queued().take(OBJECT_LOOKUP_BATCH).collect::<Vec<_>>();
+        if keys.is_empty() {
+            break;
+        }
+        for found in lookup_state_objects(shards, state, &keys).await? {
+            walk.visit(found.as_ref().map(|stored| super::closure::ClosureVisit {
+                links: stored.record.links(),
+                witness: stored.witness,
+            }))?;
+        }
     }
     Ok(())
 }
@@ -2999,6 +3136,7 @@ fn s3wal_error(error: s3wal::Error) -> MetadataError {
 #[cfg(test)]
 mod tests {
     include!("s3wal/coordination_tests.rs");
+    include!("s3wal/lookup_tests.rs");
     use super::*;
     use futures::TryStreamExt;
     use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -3608,6 +3746,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn collection_batches_retained_pages_below_the_dense_threshold() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let shards = ObjectShardStorage::new(storage, "state".into(), 0);
+        let mut entries = (0..2052_u32)
+            .map(|index| {
+                let entry = StoredObject::unvalidated(logical_record(index)).born_at(index.into());
+                if index % 3 == 0 {
+                    entry.witnessed()
+                } else {
+                    entry
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut map = StateShardMap::default();
+        for chunk in [&entries[..1024], &entries[1024..1536], &entries[1536..]] {
+            let encoded = encode_object_shard(chunk).unwrap();
+            shards.put(&encoded).await.unwrap();
+            append_object_shard_reference(&mut map, encoded.reference);
+        }
+        let mut state = StateData::empty().unwrap();
+        state.base_objects = Arc::new(map);
+        state.generation = 2052;
+        // Below half, a second page reads just its one shard. At half,
+        // dense collection must read even the entirely omitted third shard.
+        for (keep, reads) in [(1027, 3), (1026, 3), (1025, 2), (1024, 1)] {
+            if keep == 1024 {
+                let record = logical_record(3);
+                state.birth_generations.insert(record.key().clone(), 42);
+                state.objects.insert(record.key().clone(), record.clone());
+                entries[3] = StoredObject::unvalidated(record).born_at(42);
+                state.validated.insert(entries[1].record.key().clone());
+                entries[1].witness = ClosureWitness::Recorded;
+            }
+            let keys = entries[..keep]
+                .iter()
+                .map(|entry| entry.record.key().clone())
+                .collect();
+            let mutation = MetadataMutation::install_retained_objects(keys);
+            let retained = mutation.retained_objects().unwrap().clone();
+            shards.reset_stats();
+            let (collected, _) =
+                apply_mutation(&shards, state.clone(), mutation, Some(retained), None)
+                    .await
+                    .unwrap();
+            assert_eq!(shards.stats().get_requests, reads);
+            let mut actual = Vec::new();
+            for reference in &collected.base_objects.objects {
+                actual.extend(shards.read(reference).await.unwrap());
+            }
+            assert_eq!(actual, entries[..keep]);
+        }
+    }
+
+    #[tokio::test]
     async fn no_op_collection_validates_but_reuses_every_object_shard() {
         let storage = Arc::new(object_store::memory::InMemory::new());
         let writer = ObjectShardStorage::new(storage.clone(), "state".into(), 0);
@@ -3750,24 +3942,47 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_idempotent_objects_produce_a_canonical_reopenable_delta() {
-        let storage = Arc::new(object_store::memory::InMemory::new());
-        let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
-            .await
-            .unwrap();
-        let object = verified_blob(b"idempotent delta object").await;
-        let key = object.record().key().clone();
-        let mut mutation = MetadataMutation::new();
-        mutation.add_object(object.clone()).add_object(object);
-        let revision = store.opened_snapshot().revision();
-        let committed = store.commit(&revision, mutation).await.unwrap();
-        drop(store);
+        for checkpointed in [false, true] {
+            let storage = Arc::new(object_store::memory::InMemory::new());
+            let store = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
+                .await
+                .unwrap();
+            if checkpointed {
+                let mut seed = MetadataMutation::new();
+                seed.add_object(verified_blob(b"checkpoint seed").await);
+                let revision = store.opened_snapshot().revision();
+                store.commit(&revision, seed).await.unwrap();
+                for _ in 0..MAX_TAIL_DELTAS {
+                    let revision = store.snapshot().await.unwrap().revision();
+                    store
+                        .commit(&revision, MetadataMutation::new())
+                        .await
+                        .unwrap();
+                }
+                assert!(
+                    !store
+                        .snapshot()
+                        .await
+                        .unwrap()
+                        .retention_resources()
+                        .is_empty()
+                );
+            }
+            let object = verified_blob(b"idempotent delta object").await;
+            let key = object.record().key().clone();
+            let mut mutation = MetadataMutation::new();
+            mutation.add_object(object.clone()).add_object(object);
+            let revision = store.snapshot().await.unwrap().revision();
+            let committed = store.commit(&revision, mutation).await.unwrap();
+            drop(store);
 
-        let reopened = S3WalMetadataStore::open(storage, "casita/state", "second")
-            .await
-            .unwrap();
-        let snapshot = reopened.opened_snapshot();
-        assert_eq!(snapshot.revision(), committed.revision);
-        assert!(snapshot.object(&key).await.unwrap().is_some());
+            let reopened = S3WalMetadataStore::open(storage, "casita/state", "second")
+                .await
+                .unwrap();
+            let snapshot = reopened.opened_snapshot();
+            assert_eq!(snapshot.revision(), committed.revision);
+            assert!(snapshot.object(&key).await.unwrap().is_some());
+        }
     }
 
     #[tokio::test]
