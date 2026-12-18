@@ -1633,25 +1633,14 @@ impl S3WalMetadataStore {
                             expected,
                             result.revision,
                             checkpoint_lease.as_ref(),
+                            contention,
+                            plan.required_position,
+                            &plan.record,
                         )
-                        .await? else {
+                        .await?
+                        else {
                             return Ok(result);
                         };
-                        match contention {
-                            s3wal::AppendContention::Retryable => {}
-                            s3wal::AppendContention::Indeterminate => {
-                                return Err(MetadataError::Backend(
-                                    "s3wal could not determine whether the contended commit became durable"
-                                        .to_owned(),
-                                ));
-                            }
-                            s3wal::AppendContention::Durable => {
-                                return Err(MetadataError::Backend(
-                                    "s3wal reported a durable commit that is absent from the stable manifest"
-                                        .to_owned(),
-                                ));
-                            }
-                        }
                         if !view.describes_same_log(&reloaded) {
                             // An append kept the revision but moved the log,
                             // typically a WAL collection's checkpoint. The
@@ -1803,8 +1792,20 @@ async fn reconcile_contention(
     expected: RepositoryRevision,
     committed: RepositoryRevision,
     checkpoint_lease: Option<&super::s3wal_shard::ShardBarrierLease>,
+    contention: s3wal::AppendContention,
+    position: s3wal::LogPosition,
+    record: &[u8],
 ) -> Result<Option<LoadedState>, MetadataError> {
-    let loaded = store.load_state_at_manifest().await?;
+    use s3wal::AppendContention::{Durable, Indeterminate, Retryable};
+
+    // A transient error while resolving a possible publication must not
+    // turn into permission to resubmit the mutation.
+    let uncertain = |error: MetadataError| match error {
+        MetadataError::Corruption(_) => error,
+        _ if contention == Retryable => error,
+        _ => MetadataError::Backend(format!("could not verify s3wal commit: {error}")),
+    };
+    let loaded = store.load_state_at_manifest().await.map_err(uncertain)?;
     let actual = loaded
         .state
         .as_ref()
@@ -1812,7 +1813,40 @@ async fn reconcile_contention(
             MetadataError::Corruption("s3wal contention left no state record".to_owned())
         })?
         .revision;
-    if actual == committed {
+    // Another writer may already have extended this commit. The required
+    // start fixes its only possible slot. Both record formats encode the
+    // fresh revision, so an identical mutation by a rival is distinguishable.
+    let published = if actual == committed {
+        true
+    } else if contention == Retryable {
+        false
+    } else {
+        let manifest = &loaded.manifest_and_witness.manifest;
+        if position < manifest.oldest_timestamp() || position >= loaded.next_write_position {
+            return Err(MetadataError::Backend(
+                "s3wal commit position is unavailable for reconciliation".into(),
+            ));
+        }
+        let reader = store.reader().await.map_err(uncertain)?;
+        let observed = store
+            .read_record_at(&reader, manifest, position)
+            .await
+            .map_err(uncertain)?;
+        match contention {
+            Durable if observed != record => {
+                return Err(MetadataError::Backend(
+                    "durable s3wal commit disagrees with the retained record".into(),
+                ));
+            }
+            Indeterminate if observed != record && actual == expected => {
+                return Err(MetadataError::Backend(
+                    "s3wal could not confirm the commit after a maintenance fence".into(),
+                ));
+            }
+            _ => observed == record,
+        }
+    };
+    if published {
         store.cache_loaded(loaded)?;
         store.record_successful_append();
         return Ok(None);
@@ -2950,6 +2984,91 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::OnceLock;
     use std::time::{Duration, Instant};
+
+    // Reconcile a delayed acknowledgement after another handle has read
+    // and extended the first writer's commit. No timing assumptions.
+    #[tokio::test]
+    async fn reconcile_published_record_behind_a_successor() {
+        check_delayed_ack(0).await;
+        check_delayed_ack(MAX_TAIL_DELTAS).await;
+    }
+
+    async fn check_delayed_ack(before: usize) {
+        use s3wal::AppendContention::{Durable, Indeterminate, Retryable};
+
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let a = S3WalMetadataStore::open(storage.clone(), "casita/state", "first")
+            .await
+            .unwrap();
+        let mut original = a.opened_snapshot().revision();
+        for _ in 0..before {
+            original = a
+                .commit(&original, MetadataMutation::new())
+                .await
+                .unwrap()
+                .revision;
+        }
+        let position = a
+            .load_state_at_manifest()
+            .await
+            .unwrap()
+            .next_write_position;
+        let first = a
+            .commit(&original, MetadataMutation::new())
+            .await
+            .unwrap()
+            .revision;
+        let view = a.load_state_at_manifest().await.unwrap();
+        let record = a
+            .read_record_at(
+                &a.reader().await.unwrap(),
+                &view.manifest_and_witness.manifest,
+                position,
+            )
+            .await
+            .unwrap();
+
+        let b = S3WalMetadataStore::open(storage, "casita/state", "second")
+            .await
+            .unwrap();
+        assert_eq!(b.opened_snapshot().revision(), first);
+        let second = b
+            .commit(&first, MetadataMutation::new())
+            .await
+            .unwrap()
+            .revision;
+        for kind in [Durable, Indeterminate] {
+            let result =
+                reconcile_contention(&a, original, first, None, kind, position, &record).await;
+            assert!(matches!(result, Ok(None)), "lost acknowledgement: {kind:?}");
+            assert_eq!(a.opened_snapshot().revision(), second);
+        }
+
+        // A different record at the same slot must never authorize success.
+        let other = fresh_revision(Some(original)).unwrap();
+        for kind in [Retryable, Indeterminate] {
+            assert!(matches!(
+                reconcile_contention(&a, original, other, None, kind, position, b"other").await,
+                Err(MetadataError::StaleRevision { actual, .. }) if actual == second
+            ));
+        }
+        assert!(matches!(
+            reconcile_contention(&a, original, other, None, Durable, position, b"other").await,
+            Err(MetadataError::Backend(_))
+        ));
+
+        // Removing the evidence must not turn an ambiguous write into a
+        // retryable stale revision.
+        b.collect_wal(Duration::ZERO).await.unwrap();
+        let after = b.load_state_at_manifest().await.unwrap();
+        assert!(after.manifest_and_witness.manifest.oldest_timestamp() > position);
+        for kind in [Indeterminate, Durable] {
+            assert!(matches!(
+                reconcile_contention(&a, original, first, None, kind, position, &record).await,
+                Err(MetadataError::Backend(_))
+            ));
+        }
+    }
 
     async fn verified_blob(bytes: &[u8]) -> crate::VerifiedObject {
         use crate::format::{FormatLimits, FormatRegistry};
