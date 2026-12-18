@@ -155,6 +155,21 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - After a snapshot pin's generation scan, pin marking skips metadata
   lookups for every scanned object, including those reached through other
   pins or newer descendants.
+- s3wal batches checkpoint lookups for publication, replay and snapshots
+  in groups of up to 512 keys. Closure walks queue each reachable key once.
+  Sparse collection reads pages of up to 1,024 keys. Internal full-record
+  lookups split each group at 16 MiB of distinct encoded shards, allowing
+  a single larger shard to make progress.
+- s3wal reuses encoded shard buffers on writes and single-buffer reads.
+  It checks response lengths against checkpoint references and rejects
+  oversized chunks before appending them.
+- s3wal decodes only requested checkpoint records. Read-only closure witness
+  queries read the validation bits directly. Recording or replaying a witness
+  checks the selected record without allocating its links.
+- s3wal now checks that checkpoint block directories cover the entire
+  shard body and that selected blocks match their declared key ranges.
+  If cached bytes fail verification, s3wal evicts the damaged entry and
+  retries once from storage.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;

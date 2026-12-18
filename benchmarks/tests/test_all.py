@@ -11,6 +11,35 @@ from benchmarks import all as runner
 from benchmarks import cli
 
 class AllSuiteTests(unittest.TestCase):
+    def test_s3wal_checkpoint_probe_builds_and_receives_the_library_probe(self):
+        commands = runner.build_commands(["s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal",
+                                         "s3wal-publication-checkpoints"],
+                                         pathlib.Path("/build"))
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--lib", commands[0])
+        for suite in ("s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal"):
+            args = runner.suite_arguments(suite, pathlib.Path("/binaries"), "smoke", 1)
+            self.assertIn("/binaries/casita-lib-test", args)
+        arguments = runner.suite_arguments("s3wal-publication-checkpoints", pathlib.Path("/binaries"), "smoke", 1)
+        self.assertIn("/binaries/casita-lib-test", arguments)
+        # Smoke covers both explicit and automatic checkpointing.
+        self.assertEqual(arguments[arguments.index("--checkpoint-corpora") + 1], "512,8192")
+        arguments = runner.suite_arguments("s3wal-publication-checkpoints", pathlib.Path("/binaries"), "standard", 1)
+        self.assertNotIn("--checkpoint-corpora", arguments)
+        entry, = [entry for entry in cli.entrypoints() if entry["id"] == "s3wal-publication-checkpoints"]
+        self.assertEqual(entry["default_arguments"], ["--probe", "s3wal-publication-checkpoints"])
+
+    def test_s3wal_checkpoint_boundaries(self):
+        entries = {entry["id"]: entry for entry in cli.entrypoints()}
+        publication = entries["s3wal-publication-checkpoints"]["boundaries"]
+        self.assertEqual(publication["batch_sizes"], [511, 512, 513])
+        self.assertEqual(publication["checkpoint_corpora"], [512, 8080, 8081, 8192, 131072])
+        self.assertEqual(publication["handles"], ["warm", "reopened"])
+        traversal = entries["s3wal-checkpoint-traversal"]["boundaries"]
+        self.assertEqual(traversal["buffer_capacity_bytes_from_exact"], [-1, 0])
+        self.assertEqual(traversal["walk_widths"], [511, 512, 513, 8192])
+        self.assertEqual(traversal["retained_objects"], [1023, 1024, 1025, 2047, 2048, 2049])
+
     def test_git_closure_import_builds_and_receives_its_integration_probe(self):
         commands = runner.build_commands(["git-closure-import"], pathlib.Path("/build"))
         self.assertEqual(len(commands), 1)

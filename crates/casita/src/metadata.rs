@@ -1185,11 +1185,14 @@ fn validate_root_closures(
 ) -> Result<(), MetadataError> {
     let mut walk = closure::ClosureWalk::new(named, newly_validated);
     while let Some(key) = walk.next_key() {
-        walk.visit(
-            objects
-                .get(&key)
-                .map(|record| (record.links(), validated.contains(&key))),
-        )?;
+        walk.visit(objects.get(&key).map(|record| closure::ClosureVisit {
+            links: record.links(),
+            witness: if validated.contains(&key) {
+                closure::ClosureWitness::Recorded
+            } else {
+                closure::ClosureWitness::Absent
+            },
+        }))?;
     }
     Ok(())
 }
