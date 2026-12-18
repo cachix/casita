@@ -4,6 +4,7 @@
 use super::*;
 use crate::metadata::{run_lease_task, spawn_lease_task};
 use futures::FutureExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Weak};
 use tracing::Instrument;
 
@@ -70,6 +71,7 @@ impl Drop for OwnedPin {
 /// Collector-only ownership. The surrounding operation must keep this lease
 /// through all I/O. Unsettled prune/deletion claims survive a failed pass.
 pub(crate) struct CollectorLease {
+    finished: AtomicBool,
     store: Arc<dyn PinStore>,
     token: PinToken,
 }
@@ -83,10 +85,13 @@ impl CollectorLease {
         previous: Option<PinToken>,
     ) -> Result<Option<Self>, MetadataError> {
         run_lease_task("collector admission", |send| async move {
-            let result = store
-                .acquire_collection(previous)
-                .await
-                .map(|token| token.map(|token| Self { store, token }));
+            let result = store.acquire_collection(previous).await.map(|token| {
+                token.map(|token| Self {
+                    store,
+                    token,
+                    finished: AtomicBool::new(false),
+                })
+            });
             drop(send.send(result));
             Ok(())
         })
@@ -94,7 +99,11 @@ impl CollectorLease {
     }
 
     pub(crate) async fn finish(&self) -> Result<(), MetadataError> {
-        self.store.finish_collection(&self.token).await
+        self.store.finish_collection(&self.token).await?;
+        // The protection can be shared with ongoing I/O. Only a confirmed
+        // finish disarms the last owner's fallback, even on cancellation.
+        self.finished.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -151,6 +160,9 @@ impl PinStore for PruningPinStore {
 
 impl Drop for CollectorLease {
     fn drop(&mut self) {
+        if *self.finished.get_mut() {
+            return;
+        }
         let store = self.store.clone();
         let token = self.token.clone();
         queue_release(async move {
@@ -557,6 +569,55 @@ mod tests {
     }
     fn path(path: &str) -> BTreeSet<PinResource> {
         BTreeSet::from([PinResource::StorageObject(path.into())])
+    }
+
+    #[tokio::test]
+    async fn cancelled_collector_finish_releases_idle_ownership() {
+        let store = Arc::new(MemoryPinStore::default());
+        let collector = CollectorLease::try_acquire(store.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let guard = store.state.lock().await;
+        assert!(collector.finish().now_or_never().is_none());
+        drop(guard);
+        drop(collector);
+        flush_repository_leases().await.unwrap();
+        assert!(store.inventory().await.unwrap().collector.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_collector_finish_keeps_unsettled_claims() {
+        let store = Arc::new(MemoryPinStore::default());
+        let collector = CollectorLease::try_acquire(store.clone(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let revision = store.inventory().await.unwrap().revision;
+        let prune = store.begin_prune(revision).await.unwrap().unwrap();
+        let before = store.inventory().await.unwrap();
+        assert!(collector.finish().await.is_err());
+        drop(collector);
+        flush_repository_leases().await.unwrap();
+        let after = store.inventory().await.unwrap();
+        assert_eq!(after.collector, before.collector);
+        assert_eq!(after.logical_prune, Some(prune));
+    }
+
+    #[tokio::test]
+    async fn finished_collector_drop_does_not_reopen_the_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repository");
+        let store = Arc::new(FilePinStore::new(root.join("pins")));
+        let collector = CollectorLease::try_acquire(store, None)
+            .await
+            .unwrap()
+            .unwrap();
+        collector.finish().await.unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        drop(collector);
+        flush_repository_leases().await.unwrap();
+        assert!(!root.exists());
     }
 
     #[tokio::test]
