@@ -129,7 +129,8 @@ pub struct S3WalReadStats {
     /// Logical-state shard reads served from the bounded local cache.
     pub logical_shard_cache_hits: u64,
     /// Object shard reads satisfied by a concurrent download.
-    pub logical_shard_coalesced_reads: u64,
+    #[cfg(test)]
+    pub(crate) logical_shard_coalesced_reads: u64,
     /// Strong GET attempts for the checkpoint/GC publication barrier.
     pub logical_shard_barrier_get_requests: u64,
     /// Conditional PUT attempts for the checkpoint/GC publication barrier.
@@ -195,6 +196,7 @@ impl S3WalReadMetrics {
             logical_shard_get_bytes: 0,
             logical_shard_put_requests: 0,
             logical_shard_cache_hits: 0,
+            #[cfg(test)]
             logical_shard_coalesced_reads: 0,
             logical_shard_barrier_get_requests: 0,
             logical_shard_barrier_put_requests: 0,
@@ -373,7 +375,10 @@ impl S3WalMetadataStore {
         stats.logical_shard_get_bytes = shards.get_bytes;
         stats.logical_shard_put_requests = shards.put_requests;
         stats.logical_shard_cache_hits = shards.cache_hits;
-        stats.logical_shard_coalesced_reads = shards.coalesced_reads;
+        #[cfg(test)]
+        {
+            stats.logical_shard_coalesced_reads = shards.coalesced_reads;
+        }
         stats.logical_shard_barrier_get_requests = shards.barrier_get_requests;
         stats.logical_shard_barrier_put_requests = shards.barrier_put_requests;
         stats.logical_shard_inventory_list_requests = shards.inventory_list_requests;
