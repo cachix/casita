@@ -149,11 +149,11 @@ pub fn decode_object_record(encoded: &[u8]) -> Result<ObjectRecord, LogicalEncod
 
 #[cfg(feature = "native")]
 pub use crate::metadata::{
-    BackendWriteScope, CommitResult, DataPin, DataPinLease, FactsEdit, FilePinStore,
-    MemoryMetadataStore, MemoryPinStore, MemoryVerificationFacts, MetadataError, MetadataMutation,
-    MetadataSnapshot, MetadataStore, ObjectPinStore, PinInventory, PinResource, PinScope, PinStore,
-    PinToken, RepositoryLease, RetainedObjects, RootChange, TursoMetadataStore, VerificationFacts,
-    flush_repository_leases,
+    BackendWriteScope, ClosureWitness, CommitResult, DataPin, DataPinLease, FactsEdit,
+    FilePinStore, MemoryMetadataStore, MemoryPinStore, MemoryVerificationFacts, MetadataError,
+    MetadataMutation, MetadataSnapshot, MetadataStore, ObjectPinStore, PinInventory, PinResource,
+    PinScope, PinStore, PinToken, RepositoryLease, RetainedObjects, RootChange, TursoMetadataStore,
+    VerificationFacts, WitnessedClosureRecord, flush_repository_leases,
 };
 #[cfg(feature = "s3")]
 pub use crate::metadata::{S3WalMetadataStore, S3WalReadStats, S3WalRepositoryHold};

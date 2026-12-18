@@ -12,6 +12,9 @@ import time
 from benchmarks import cli
 from benchmarks import storage
 from benchmarks.suites import repository as common
+from benchmarks.suites.native_probes import PROBES as NATIVE_PROBES
+
+LIBRARY_PROBES = {*NATIVE_PROBES, "s3-catalog-index"}
 
 CORE_BENCHES = ("write_path", "hash_inputs", "tar_import", "tar_scaling", "filesystem_import", "dedup", "repairing", "optimization", "metadata_verification", "retention_set", "compression_handoff", "git_fetch_fairness", "verified_io", "overwrite_pages", "manifest_reads", "nar_associations", "nar_import", "bao_packing", "cdcs", "sliced_transfer")
 
@@ -133,6 +136,11 @@ SMOKE = {
     "logical-state": ["--entries", "4096"],
     "s3wal-commit-preparation": ["--iterations", "10"],
     "raw-blob-closures": ["--blobs", "4096"],
+    "s3wal-checkpoint-memory": [],
+    "s3wal-checkpoint-replay": [],
+    "s3wal-checkpoint-traversal": [],
+    "s3wal-publication-checkpoints": ["--checkpoint-corpora", "512,8192"],
+    "rooting-verification": ["--rooting-groups", "counts,nested,overlap,witnessed,reopened,wide,spill,limit,sqlite"],
     "concurrent-publication": ["--depth", "8", "--files", "4"],
     "casitar": ["--profile", "smoke"],
     "file-publication": [],
@@ -176,7 +184,7 @@ def build_commands(selected, build_dir):
             names.add(suite.replace("-", "_"))
         elif suite in SUITE_BUILD_SPECS:
             names.add(SUITE_BUILD_SPECS[suite].artifact_name)
-        elif suite in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "catalog-synchronization", "logical-state", "s3wal-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
+        elif suite in LIBRARY_PROBES:
             names.add("casita-lib-test")
         elif suite in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
             names.add("casita")
@@ -245,7 +253,7 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
         arguments += ["--include-small-buffer-control"]
     if identifier == "fsck":
         arguments += ["--seed-probe", str(binary_dir / "casita-lib-test")]
-    if identifier in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "catalog-synchronization", "logical-state", "s3wal-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
+    if identifier in LIBRARY_PROBES:
         arguments += ["--probe-binary", str(binary_dir / "casita-lib-test")]
     elif identifier in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
         arguments += ["--casita-bin", str(binary_dir / "casita")]

@@ -10,6 +10,7 @@ use futures::stream::BoxStream;
 use turso::transaction::Transaction;
 use turso::{Connection, params};
 
+use super::closure::{ClosureWitness, WitnessedClosureRecord};
 use super::{
     CommitResult, MetadataCheck, MetadataError, MetadataKey, MetadataMutation, MetadataRecord,
     MetadataSnapshot, MetadataStore, RETAINED_PAGE, RetainedObjects, RootChange, fresh_revision,
@@ -43,7 +44,7 @@ fn object_batch_sql(width: usize) -> &'static str {
                     .join(",");
                 format!(
                     "WITH requested(ordinal, namespace, native_id) AS (VALUES {values}) \
-                SELECT requested.ordinal, objects.record FROM requested \
+                SELECT requested.ordinal, objects.record, objects.validated FROM requested \
                 LEFT JOIN objects ON objects.namespace = requested.namespace \
                 AND objects.native_id = requested.native_id"
                 )
@@ -51,6 +52,42 @@ fn object_batch_sql(width: usize) -> &'static str {
             .collect()
     });
     &QUERIES[width.next_power_of_two().trailing_zeros() as usize]
+}
+
+/// Look up `keys` in input order, including duplicates, decoding each found
+/// row's stored record and closure witness column with `decode`.
+async fn read_object_rows<T: Clone>(
+    connection: &Connection,
+    keys: &[ObjectKey],
+    decode: impl Fn(&ObjectKey, &[u8], i64) -> Result<T, MetadataError>,
+) -> Result<Vec<Option<T>>, MetadataError> {
+    // The ordinal preserves duplicates and caller order without sorting SQL
+    // output. Bound both parameters and decoded rows.
+    let mut found = vec![None; keys.len()];
+    for (chunk, output) in keys
+        .chunks(OBJECT_BATCH_SIZE)
+        .zip(found.chunks_mut(OBJECT_BATCH_SIZE))
+    {
+        let width = chunk.len().next_power_of_two();
+        let mut values = Vec::with_capacity(width * 2);
+        for key in chunk {
+            values.push(turso::Value::Text(key.namespace().as_str().to_owned()));
+            values.push(turso::Value::Blob(key.native_id().to_vec()));
+        }
+        values.resize(width * 2, turso::Value::Null);
+        let mut statement = connection.prepare_cached(object_batch_sql(width)).await?;
+        let mut rows = statement.query(values).await?;
+        while let Some(row) = rows.next().await? {
+            let ordinal = row.get::<i64>(0)? as usize;
+            if ordinal < chunk.len() {
+                let encoded: Option<Vec<u8>> = row.get(1)?;
+                if let Some(encoded) = encoded {
+                    output[ordinal] = Some(decode(&chunk[ordinal], &encoded, row.get(2)?)?);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// How many objects closure validation walked.
@@ -295,33 +332,10 @@ impl MetadataSnapshot for TursoSnapshot {
         let keys = keys.to_vec();
         self.read(move |connection| {
             Box::pin(async move {
-                // The ordinal preserves duplicates and caller order without
-                // sorting SQL output. Bound both parameters and decoded rows.
-                let mut records = vec![None; keys.len()];
-                for (chunk, output) in keys
-                    .chunks(OBJECT_BATCH_SIZE)
-                    .zip(records.chunks_mut(OBJECT_BATCH_SIZE))
-                {
-                    let width = chunk.len().next_power_of_two();
-                    let mut values = Vec::with_capacity(width * 2);
-                    for key in chunk {
-                        values.push(turso::Value::Text(key.namespace().as_str().to_owned()));
-                        values.push(turso::Value::Blob(key.native_id().to_vec()));
-                    }
-                    values.resize(width * 2, turso::Value::Null);
-                    let mut statement = connection.prepare_cached(object_batch_sql(width)).await?;
-                    let mut rows = statement.query(values).await?;
-                    while let Some(row) = rows.next().await? {
-                        let ordinal = row.get::<i64>(0)? as usize;
-                        if ordinal < chunk.len() {
-                            let encoded: Option<Vec<u8>> = row.get(1)?;
-                            output[ordinal] = encoded
-                                .map(|bytes| decode_stored_record(&chunk[ordinal], &bytes))
-                                .transpose()?;
-                        }
-                    }
-                }
-                Ok(records)
+                read_object_rows(connection, &keys, |key, encoded, _| {
+                    decode_stored_record(key, encoded)
+                })
+                .await
             })
         })
         .await
@@ -366,7 +380,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 let mut statement = connection
                     .prepare_cached(
                         "SELECT payload, payload_size FROM objects \
-                         WHERE namespace = ?1 AND native_id = ?2 AND validated != 0",
+                         WHERE namespace = ?1 AND native_id = ?2 AND validated = 1",
                     )
                     .await?;
                 let mut payloads = Vec::with_capacity(keys.len());
@@ -401,7 +415,7 @@ impl MetadataSnapshot for TursoSnapshot {
                         .query(params![key.namespace().as_str(), key.native_id()])
                         .await?;
                     known.push(match rows.next().await? {
-                        Some(row) => row.get::<i64>(0)? != 0,
+                        Some(row) => ClosureWitness::try_from(row.get::<i64>(0)?)?.is_recorded(),
                         None => false,
                     });
                 }
@@ -645,6 +659,28 @@ impl MetadataSnapshot for TursoSnapshot {
                 }
             }
         })
+    }
+
+    async fn witnessed_object_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = keys.to_vec();
+        self.read(move |connection| {
+            Box::pin(async move {
+                read_object_rows(connection, &keys, |key, encoded, validated| {
+                    Ok(WitnessedClosureRecord::new(
+                        decode_stored_record(key, encoded)?,
+                        ClosureWitness::try_from(validated)?,
+                    ))
+                })
+                .await
+            })
+        })
+        .await
     }
 }
 
@@ -1054,8 +1090,12 @@ impl TursoMetadataStore {
                                     ));
                                 }
                                 None => {
-                                    let witnessed = pending_witnesses.remove(record.key());
-                                    insert_record_tx(&transaction, &record, generation, witnessed)
+                                    let witness = if pending_witnesses.remove(record.key()) {
+                                        ClosureWitness::Recorded
+                                    } else {
+                                        ClosureWitness::Absent
+                                    };
+                                    insert_record_tx(&transaction, &record, generation, witness)
                                         .await
                                         .map_err(state_as_database)?;
                                     result.objects_inserted += 1;
@@ -1175,13 +1215,13 @@ async fn read_record_tx(
 ) -> Result<Option<ObjectRecord>, MetadataError> {
     Ok(read_record_with_validation_tx(transaction, key)
         .await?
-        .map(|(record, _)| record))
+        .map(WitnessedClosureRecord::into_record))
 }
 
 async fn read_record_with_validation_tx(
     transaction: &Transaction<'_>,
     key: &ObjectKey,
-) -> Result<Option<(ObjectRecord, bool)>, MetadataError> {
+) -> Result<Option<WitnessedClosureRecord>, MetadataError> {
     let mut statement = transaction
         .prepare_cached(
             "SELECT record, validated FROM objects \
@@ -1195,8 +1235,10 @@ async fn read_record_with_validation_tx(
         return Ok(None);
     };
     let stored: Vec<u8> = row.get(0)?;
-    let validated = row.get::<i64>(1)? != 0;
-    decode_stored_record(key, &stored).map(|record| Some((record, validated)))
+    Ok(Some(WitnessedClosureRecord::new(
+        decode_stored_record(key, &stored)?,
+        ClosureWitness::try_from(row.get::<i64>(1)?)?,
+    )))
 }
 
 fn encode_stored_record(record: &ObjectRecord) -> Result<Vec<u8>, MetadataError> {
@@ -1274,7 +1316,7 @@ async fn witness_existing_tx(
                 from: None,
             });
         };
-        if row.get::<i64>(0)? != 0 {
+        if ClosureWitness::try_from(row.get::<i64>(0)?)?.is_recorded() {
             continue;
         }
         drop(rows);
@@ -1289,7 +1331,7 @@ async fn insert_record_tx(
     transaction: &Transaction<'_>,
     record: &ObjectRecord,
     generation: i64,
-    validated: bool,
+    witness: ClosureWitness,
 ) -> Result<(), MetadataError> {
     let encoded = encode_stored_record(record)?;
     let mut insert_object = transaction
@@ -1306,7 +1348,7 @@ async fn insert_record_tx(
             record.payload_size().to_le_bytes().as_slice(),
             encoded,
             generation,
-            i64::from(validated),
+            i64::from(witness),
         ])
         .await?;
     Ok(())
@@ -1378,11 +1420,7 @@ async fn validate_root_closures_tx(
     while let Some(key) = walk.next_key() {
         validated.record();
         let found = read_record_with_validation_tx(transaction, &key).await?;
-        walk.visit(
-            found
-                .as_ref()
-                .map(|(record, witnessed)| (record.links(), *witnessed)),
-        )?;
+        walk.visit(found.as_ref().map(WitnessedClosureRecord::visit))?;
     }
     Ok(())
 }
@@ -1972,7 +2010,10 @@ async fn require_validated_roots_tx<'a>(
             let mut rows = lookup
                 .query(params![target.namespace().as_str(), target.native_id()])
                 .await?;
-            if !matches!(rows.next().await?, Some(row) if row.get::<i64>(0)? == 1) {
+            let Some(row) = rows.next().await? else {
+                return Err(MetadataError::RootVerificationRequired);
+            };
+            if ClosureWitness::try_from(row.get::<i64>(0)?)? == ClosureWitness::Absent {
                 return Err(MetadataError::RootVerificationRequired);
             }
         }
@@ -2102,7 +2143,7 @@ mod tests {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     for record in seed.iter().rev() {
-                        insert_record_tx(&transaction, record, 0, false)
+                        insert_record_tx(&transaction, record, 0, ClosureWitness::Absent)
                             .await
                             .map_err(state_as_database)?;
                     }
@@ -2673,6 +2714,50 @@ mod tests {
         assert_eq!(store.validated.take(), 1);
     }
 
+    #[tokio::test]
+    async fn invalid_witness_cannot_authorize_a_closure() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = TursoMetadataStore::open(directory.path().join("casita.sqlite"))
+            .await
+            .unwrap();
+        let object = blob(b"invalid witness").await;
+        let keys = [object.record().key().clone()];
+        let mut mutation = MetadataMutation::new();
+        mutation.add_object(object);
+        let revision = store.snapshot().await.unwrap().revision();
+        store.commit(&revision, mutation).await.unwrap();
+        store
+            .db
+            .write(|connection| {
+                Box::pin(async move {
+                    let sql =
+                        "PRAGMA ignore_check_constraints = ON; UPDATE objects SET validated = 2";
+                    connection.execute_batch(sql).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+
+        let snapshot = store.snapshot().await.unwrap();
+        assert!(matches!(
+            snapshot.validated_closures(&keys).await,
+            Err(MetadataError::Corruption(_))
+        ));
+        assert_eq!(
+            snapshot.validated_payload_batch(&keys).await.unwrap(),
+            [None]
+        );
+        let revision = snapshot.revision();
+        drop(snapshot);
+        let mut mutation = MetadataMutation::new();
+        mutation.mark_validated_closures(keys);
+        assert!(matches!(
+            store.commit(&revision, mutation).await,
+            Err(MetadataError::Corruption(_))
+        ));
+    }
+
     /// Witnesses arrive with a new row, or later on an existing one, and a
     /// republication keeps both without rewriting them.
     #[tokio::test]
@@ -2942,7 +3027,7 @@ mod tests {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     for record in seed.iter().rev() {
-                        insert_record_tx(&transaction, record, 0, false)
+                        insert_record_tx(&transaction, record, 0, ClosureWitness::Absent)
                             .await
                             .map_err(state_as_database)?;
                     }
@@ -3224,7 +3309,7 @@ mod tests {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     for record in seed.iter().rev() {
-                        insert_record_tx(&transaction, record, 0, false)
+                        insert_record_tx(&transaction, record, 0, ClosureWitness::Absent)
                             .await
                             .map_err(state_as_database)?;
                     }
@@ -3386,7 +3471,7 @@ mod tests {
                     Box::pin(async move {
                         let transaction = connection.transaction().await?;
                         for record in seed {
-                            insert_record_tx(&transaction, &record, 0, false)
+                            insert_record_tx(&transaction, &record, 0, ClosureWitness::Absent)
                                 .await
                                 .map_err(state_as_database)?;
                         }

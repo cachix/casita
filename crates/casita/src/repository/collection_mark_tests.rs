@@ -927,6 +927,53 @@ async fn snapshot_marks_follow_new_dependencies_and_mixed_pins_after_repeated_fr
 }
 
 #[tokio::test]
+async fn snapshot_filter_looks_up_a_repeated_pin_resource_once() {
+    use crate::metadata::PinResource;
+
+    let repository = Repository::new(
+        crate::MemoryBlobStore::new(),
+        crate::MemoryMetadataStore::new().unwrap(),
+    );
+    let session = repository.mutation_session().await.unwrap();
+    let old = session.stage_blob(b"scanned").await.unwrap();
+    let old_key = old.record().key().clone();
+    session.publish_unrooted(vec![old]).await.unwrap();
+    let generation = repository
+        .metadata()
+        .snapshot()
+        .await
+        .unwrap()
+        .generation()
+        .unwrap();
+    let new = session.stage_blob(b"pinned").await.unwrap();
+    let new_key = new.record().key().clone();
+    session.publish_unrooted(vec![new]).await.unwrap();
+    let snapshot = CountedSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    let mut pins = crate::metadata::PinInventory::default();
+    for (index, key) in [new_key.clone(), old_key, new_key.clone()]
+        .into_iter()
+        .enumerate()
+    {
+        pins.pins.insert(
+            format!("{index:064x}").parse().unwrap(),
+            DataPin {
+                scope: PinScope::Snapshot { generation },
+                catalog: None,
+                resources: BTreeSet::from([PinResource::Object(key)]),
+            },
+        );
+    }
+    let area = repository.spill_area();
+    let mut marked = SpillSet::new(area.clone(), "pins");
+    mark_pin_scopes(&snapshot, &pins, &mut marked, 2, &area)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(marked.len(), 2);
+    assert!(marked.contains(&new_key).await.unwrap());
+}
+
+#[tokio::test]
 async fn snapshot_filter_preserves_following_resources_at_frontier_boundaries() {
     use crate::metadata::PinResource;
     for parents in [255, 256, 257] {

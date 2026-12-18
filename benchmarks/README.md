@@ -155,6 +155,174 @@ full; the smoke profile uses exactly that. The suite runs in
 supply an existing `casita-lib-test` executable, which must be built with the
 `s3` feature so the s3wal cases run.
 
+## s3wal publication after checkpoints
+
+`benchmark run s3wal-publication-checkpoints --output /tmp/s3wal-publication.json`
+times publications to an in-memory s3wal object store with warm and reopened handles.
+Staging is untimed. The batch cases publish 511, 512 or 513 blobs on each
+side of a checkpoint to cover the 512-record shard block boundary.
+
+The corpus cases load `--checkpoint-corpora` blob counts (512, 8,080, 8,081,
+8,192 and 131,072 by default) and 512 unrooted directories over evenly spaced
+blobs. The smoke profile keeps 512 and 8,192. If loading leaves a WAL tail,
+the probe commits empty edits until the checkpoint contains every object.
+Zero `checkpoint_commits` means loading already checkpointed the corpus.
+With these directories, the 8,080-blob case needs one empty edit and the
+8,081-blob case crosses the 1 MiB delta limit during loading. When both
+are selected the runner checks that they still straddle the limit.
+
+Each corpus case times publishing 512 new blobs, republishing 512 checkpointed
+blobs and naming all 512 directories. The first publication misses the
+checkpoint, the second finds existing records and the third proves directory
+closures and records their witnesses. Each case reports the checkpoint's
+shards and blocks and each publication's shard, fragment and manifest work.
+The probe rejects checkpoints during timed publications, verifies records and
+closure witnesses and requires fsck to report only the unrooted objects.
+For the batch cases and default corpora the runner checks exact logical
+reads and physical GETs for publication and republication. Rooting must
+read cached shards without issuing further GETs.
+The in-memory object store isolates checkpoint work from network latency.
+Run `benchmark all --suites s3wal-publication-checkpoints` to include the suite.
+Use `--bin-dir` with `benchmark all` or `--probe-binary` with `benchmark run`
+to supply a `casita-lib-test` executable built with the `s3` feature.
+
+## s3wal checkpoint replay
+
+`benchmark run s3wal-checkpoint-replay --output /tmp/s3wal-replay.json`
+times application of a decoded, writer-produced tail of one or eight deltas.
+Each tail inserts 511, 512 or 513 blobs or eight-link directories into gaps
+inside a checkpoint shard. The probe verifies the resulting state against
+the writer, including birth generations and revisions. Separate catalog
+fixtures exercise 1 MiB minus one byte, exactly 1 MiB and one byte over.
+The last must select a checkpoint and has no replay timing.
+
+Encoding, decoding and setup are outside the timer. The witness cases
+in `s3wal-checkpoint-memory` use the same round trip.
+
+## s3wal checkpoint traversal
+
+`benchmark run s3wal-checkpoint-traversal --output /tmp/s3wal-traversal.json`
+first reads the first and last records of one 8,192-record shard. A cache
+one byte short requires two GETs, while an exact fit requires one. It then
+walks a checkpointed graph of 511, 512, 513 or 8,192 parents sharing a leaf.
+A second 513-parent case shares 64 leaves. Each case checks the first parent
+of a missing leaf, adds that leaf to the overlay, then times a complete walk.
+The same command times snapshot witness lookups for 511, 512 and 513 parents
+sharing one or 64 leaves. Every third parent has a stored witness. The probe
+checks every result in order and separately checks duplicate keys, a missing
+key, an overlay record and a witness added in the overlay. A second layout
+alternates keys between two shards around 512, 1,024 and 4,096 keys to
+check how many shard reads each sorted window requires.
+
+Collection retains evenly spaced records from 4,096 around the 1,024-key
+page size and the half-live threshold. A full read checks the retained
+records, witnesses and birth generations. The runner checks the exact
+number of logical reads and requires zero GETs for every warm walk,
+witness query and retention case. The probe reports elapsed nanoseconds
+per case and peak RSS for the whole process.
+
+## s3wal checkpoint memory
+
+`benchmark run s3wal-checkpoint-memory --output /tmp/s3wal-memory.json`
+compares lookup budgets of 8, 16, 32 and 64 MiB on the same checkpoint.
+Its 15 parent shards together exceed 64 MiB. The first exceeds 8 MiB so
+the smallest budget must still make progress on an oversized shard.
+Among 8,192 parents, one in eight links to one leaf and the rest share 64
+leaves with 128-byte identifiers. Each selection walks 512 parents and
+separately retains 960 parents plus their leaves. The probe reads back all
+retained records and checks their links and birth generations.
+
+At 16 MiB the probe also walks and compares 48 existing parents with 64 links
+each in key order and in round-robin shard order. Three parent shards fit
+16 MiB and four exceed it. Four-shard cases also cover 511, 512, 513,
+1,024 and 1,025 parents to cross one and two 512-key windows. Each
+operation starts with a fresh 8 MiB cache that can hold one parent shard.
+The runner checks exact reads, GETs and peak decoded records. An ordered
+batch split inside a shard can read it again from cache. Interleaved
+windows revisit the first shard after eviction, requiring another GET.
+A walk also reads the shared leaf shard.
+
+The synthetic `compare_*` cases exercise insertion lookups for existing
+records in caller order. Republishing those records would add no objects
+to a persisted delta, whose objects must be new and sorted by key.
+
+On a separate single-shard checkpoint the probe records and replays
+witnesses for 511, 512 and 513 parents with one or 64 links each. It checks
+the exact witness keys in the mutation, delta and replayed state.
+
+Each operation reports elapsed nanoseconds, peak simultaneously live
+decoded records with nonempty links (`peak_records`) and their total links
+(`peak_links`). These counts include records awaiting collection output.
+Witness-only operations must decode zero link arrays. Peak RSS covers
+the entire process, including fixture creation and verification.
+
+Across checkpoint suites, `shard_reads` counts logical accesses including
+cache hits and `shard_gets` counts physical storage GET requests.
+Run all four with
+`benchmark all --suites s3wal-publication-checkpoints,s3wal-checkpoint-traversal,s3wal-checkpoint-memory,s3wal-checkpoint-replay`.
+## Rooting verification
+
+`benchmark run rooting-verification --output /tmp/rooting.json` times one
+publication that names existing directories, which first verifies their
+closures. Every case loads raw blobs and unrooted directories over them
+outside the timer. On s3wal it then checkpoints the corpus, so lookups read
+object shards. Groups select the cases with `--rooting-groups`:
+
+- `counts` names 1, 255, 256, 257, 511, 512 or 513 one-link directories,
+  straddling the 256-object traversal frontier and the 512-key s3wal lookup
+  batch. Each directory links its own blob, or every directory links the
+  same blob.
+- `links` names 256 or 512 directories of 64 links, independent or shared.
+  The independent corpus of 32,768 blobs spans several object shards.
+- `nested` measures peak live decoded link arrays and their total links on
+  s3wal in an untimed publication. Each child directory links four blobs.
+  One parent links 255/256/257 or 4,095/4,096/4,097 children. Six parents
+  of 2,048 children fill three consecutive target groups. For 256 children
+  the carry budget also varies around 1,280 (one key plus four links each).
+  The tracker ignores empty arrays and holds weak references. These counts
+  measure neither bytes nor queue size.
+- `fanout` measures the same peaks for 128 child directories with 128
+  links each, either shared or independent. Each layout runs with a
+  1,024-key memory budget and with the default. Run it separately with
+  `benchmark run rooting-verification --rooting-groups fanout --output /tmp/fanout.json`
+  to isolate process RSS from the other groups.
+- `overlap` names 64 or 128 directories of 64 links on s3wal and SQLite over
+  4,096 or 8,192 blobs. Each directory shares 0, 1, 32, 63 or 64 links, with
+  private links for the rest. A sliding window also advances one blob per
+  directory. s3wal also tests 63, 65, 127 and 129 directories with 0, 63
+  or 64 shared links around the 4,096-target group boundaries.
+  Run both groups with
+  `benchmark run rooting-verification --rooting-groups nested,overlap --output /tmp/links.json`.
+- `witnessed` names directories whose closure witnesses are already stored.
+- `reopened` names 512 directories through a freshly opened handle, so the
+  shard cache starts cold.
+- `large` spreads 512 directories over a 131,072-blob checkpoint with
+  warm and reopened handles. The runner requires at least two shards.
+- `wide` names one directory of 512 or 513 links, straddling one 512-key
+  s3wal lookup batch of direct targets. It also names one directory of 4,096
+  or 4,097 links, or two of 2,048 or 2,049 links each, straddling 4,096
+  direct targets in total.
+- `spill` limits each traversal structure to 64, 511, 512, 1,024 or 1,025
+  entries in memory. Verifying 512 directories and their 512 blobs as one
+  traversal spills at 1,024 entries but not at 1,025. It holds the records
+  of all 512 blobs, read with their directories, for the frontiers that
+  reach them at 512 entries but not at 511. Four directories with 64
+  independent links each fill a frontier at budgets of 259, 260 and 261.
+  With shared links and budgets of 31, 32 and 33, uncached targets repeat
+  within the same frontier.
+- `limit` caps each traversal at 1,023 or 1,024 objects while naming 512
+  one-link directories, whose closures hold 1,024 objects together and two
+  each.
+- `sqlite` names 512 directories of one or 64 links on the SQLite backend.
+
+The probe checks every root, the new directory witnesses and the absence of
+blob witnesses. fsck must report exactly the unlinked blobs. s3wal cases
+report logical shard accesses, storage GETs and bytes, and reject shard
+writes or checkpoints during the timed publication. Peak RSS covers the
+whole process, so select groups to compare memory. The smoke profile skips
+`links`, `large` and `fanout`. Run every group with
+`benchmark all --profile standard --suites rooting-verification`.
+
 ## Concurrent publication
 
 `benchmark run concurrent-publication --depth 64 --files 16 --output /tmp/concurrent-publication.json`

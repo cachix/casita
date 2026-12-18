@@ -146,7 +146,9 @@ impl crate::BlobGc for PausedRemoteDeletion {
         pins: Arc<dyn crate::metadata::PinStore>,
         owned_claims: std::collections::BTreeSet<crate::metadata::PinToken>,
     ) -> Result<usize, crate::error::Error> {
-        self.inner.delete_chunks_pinned(ids, pins, owned_claims).await
+        self.inner
+            .delete_chunks_pinned(ids, pins, owned_claims)
+            .await
     }
     async fn finish_deletions_pinned(
         &self,
@@ -623,7 +625,16 @@ async fn remote_catalog_maintenance_retains_admission_through_publish_or_discard
             .payload_catalog()
             .unwrap()
             .to_vec();
-        ChunkedBlobStore::packed_with_catalog(objects, Path::from("payloads"), 1024, crate::PackOptions { target_size: u64::MAX, cache_capacity: 0 }, &catalog)
+        ChunkedBlobStore::packed_with_catalog(
+            objects,
+            Path::from("payloads"),
+            1024,
+            crate::PackOptions {
+                target_size: u64::MAX,
+                cache_capacity: 0,
+            },
+            &catalog,
+        )
         .await
         .unwrap()
     }
@@ -783,13 +794,11 @@ async fn remote_coordination_gc_cancellation_releases_ownership_after_io() {
         .unwrap();
     let coordination = state.repository_coordination().await.unwrap();
     let log = coordination.metadata_store();
-    let orphan = encode_object_shard(&[(
+    let orphan = encode_object_shard(&[StoredObject::unvalidated(
         verified_blob(b"orphan coordination shard")
             .await
             .record()
             .clone(),
-        false,
-        0,
     )])
     .unwrap();
     log.object_shards.put(&orphan).await.unwrap();
