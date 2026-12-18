@@ -16,6 +16,7 @@ use crate::format::VerifiedObject;
 use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootRecord};
 
 mod closure;
+pub use closure::{ClosureWitness, WitnessedClosureRecord};
 pub(crate) mod records;
 pub use records::{
     MetadataChange, MetadataCheck, MetadataCommitResult, MetadataCursor, MetadataKey, MetadataPage,
@@ -41,6 +42,18 @@ mod s3wal;
 mod s3wal_shard;
 #[cfg(feature = "s3")]
 pub use s3wal::{S3WalMetadataStore, S3WalReadStats, S3WalRepositoryHold};
+#[cfg(all(test, feature = "s3"))]
+pub(crate) use s3wal_shard::decoded_records::DecodedRecordTracker;
+
+/// Check each response before combining or indexing positional results.
+pub(crate) fn check_batch_length(expected: usize, found: usize) -> Result<(), MetadataError> {
+    if found != expected {
+        return Err(MetadataError::Corruption(format!(
+            "snapshot returned {found} results for {expected} keys"
+        )));
+    }
+    Ok(())
+}
 
 /// Admit a stable metadata view without retaining its logical objects or payloads.
 pub(crate) async fn read_snapshot(
@@ -298,7 +311,14 @@ pub struct CommitResult {
 }
 
 /// Failures at the revisioned logical-state boundary.
-#[derive(Debug, thiserror::Error)]
+#[cfg_attr(
+    not(feature = "experimental"),
+    expect(
+        unnameable_types,
+        reason = "only `experimental` names it, but `TryFrom<i64> for ClosureWitness` reaches it"
+    )
+)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MetadataError {
     /// Active database readers or writers prevent maintenance from completing.
@@ -518,6 +538,38 @@ pub trait MetadataSnapshot: Send + Sync {
                 }
             }
         })
+    }
+
+    /// Look up several object records with their stored closure witnesses,
+    /// answered in input order, including duplicates.
+    ///
+    /// An incremental closure check needs both for every object it reaches. A
+    /// missing object answers `None`: a witness without its record proves
+    /// nothing. Backends that store the witness beside the record override
+    /// this to find each object once. The default combines
+    /// [`object_batch`](Self::object_batch) and
+    /// [`validated_closures`](Self::validated_closures).
+    async fn witnessed_object_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+        let records = self.object_batch(keys).await?;
+        check_batch_length(keys.len(), records.len())?;
+        let validated = self.validated_closures(keys).await?;
+        check_batch_length(keys.len(), validated.len())?;
+        Ok(records
+            .into_iter()
+            .zip(validated)
+            .map(|(record, validated)| {
+                record.map(|record| {
+                    let witness = match validated {
+                        true => ClosureWitness::Recorded,
+                        false => ClosureWitness::Absent,
+                    };
+                    WitnessedClosureRecord::new(record, witness)
+                })
+            })
+            .collect())
     }
 }
 
@@ -891,6 +943,24 @@ impl MetadataSnapshot for MemorySnapshot {
             .collect();
         Box::pin(stream::iter(roots))
     }
+
+    async fn witnessed_object_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+        Ok(keys
+            .iter()
+            .map(|key| {
+                self.objects.get(key).map(|record| {
+                    let witness = match self.validated.contains(key) {
+                        true => ClosureWitness::Recorded,
+                        false => ClosureWitness::Absent,
+                    };
+                    WitnessedClosureRecord::new(record.clone(), witness)
+                })
+            })
+            .collect())
+    }
 }
 
 /// In-process implementation of the complete revisioned state contract.
@@ -1185,11 +1255,14 @@ fn validate_root_closures(
 ) -> Result<(), MetadataError> {
     let mut walk = closure::ClosureWalk::new(named, newly_validated);
     while let Some(key) = walk.next_key() {
-        walk.visit(
-            objects
-                .get(&key)
-                .map(|record| (record.links(), validated.contains(&key))),
-        )?;
+        walk.visit(objects.get(&key).map(|record| closure::ClosureVisit {
+            links: record.links(),
+            witness: if validated.contains(&key) {
+                closure::ClosureWitness::Recorded
+            } else {
+                closure::ClosureWitness::Absent
+            },
+        }))?;
     }
     Ok(())
 }
@@ -1454,6 +1527,157 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// Forwards every lookup except the combined one, which keeps its default.
+    struct SeparateLookups {
+        snapshot: Arc<dyn MetadataSnapshot>,
+        response: BatchResponse,
+    }
+
+    enum BatchResponse {
+        Complete,
+        ExtraRecord,
+        ExtraWitness,
+        ShortRecords,
+        ShortWitnesses,
+    }
+
+    #[async_trait]
+    impl MetadataSnapshot for SeparateLookups {
+        fn revision(&self) -> RepositoryRevision {
+            self.snapshot.revision()
+        }
+
+        async fn object(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, MetadataError> {
+            self.snapshot.object(key).await
+        }
+
+        async fn object_batch(
+            &self,
+            keys: &[ObjectKey],
+        ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
+            let mut records = self.snapshot.object_batch(keys).await?;
+            match self.response {
+                BatchResponse::ShortRecords => {
+                    records.pop();
+                }
+                BatchResponse::ExtraRecord => records.insert(0, None),
+                _ => {}
+            }
+            Ok(records)
+        }
+
+        async fn validated_closures(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, MetadataError> {
+            let mut witnesses = self.snapshot.validated_closures(keys).await?;
+            match self.response {
+                BatchResponse::ShortWitnesses => {
+                    witnesses.pop();
+                }
+                BatchResponse::ExtraWitness => witnesses.insert(0, true),
+                _ => {}
+            }
+            Ok(witnesses)
+        }
+
+        async fn root(&self, name: &RootName) -> Result<Option<ObjectKey>, MetadataError> {
+            self.snapshot.root(name).await
+        }
+
+        fn objects(&self) -> BoxStream<'static, Result<ObjectRecord, MetadataError>> {
+            self.snapshot.objects()
+        }
+
+        fn roots(&self) -> BoxStream<'static, Result<RootRecord, MetadataError>> {
+            self.snapshot.roots()
+        }
+    }
+
+    #[tokio::test]
+    async fn default_witnessed_lookup_matches_the_memory_override() {
+        let store = MemoryMetadataStore::new().unwrap();
+        let (witnessed, plain) = (blob(b"witnessed").await, blob(b"plain").await);
+        let (witnessed_key, plain_key) = (
+            witnessed.record().key().clone(),
+            plain.record().key().clone(),
+        );
+        let mut mutation = MetadataMutation::new();
+        mutation
+            .add_objects([witnessed, plain])
+            .mark_validated_closures([witnessed_key.clone()]);
+        let revision = store.snapshot().await.unwrap().revision();
+        store.commit(&revision, mutation).await.unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        let missing = ObjectKey::blob(BlobId::new(Digest::hash(b"missing")));
+        let keys = [
+            plain_key.clone(),
+            missing,
+            witnessed_key.clone(),
+            plain_key,
+            witnessed_key,
+        ];
+        let expected = snapshot.witnessed_object_batch(&keys).await.unwrap();
+        let witnesses: Vec<_> = expected
+            .iter()
+            .map(|found| found.as_ref().map(WitnessedClosureRecord::witness))
+            .collect();
+        use ClosureWitness::{Absent, Recorded};
+        assert_eq!(
+            witnesses,
+            [
+                Some(Absent),
+                None,
+                Some(Recorded),
+                Some(Absent),
+                Some(Recorded)
+            ]
+        );
+        let separate = SeparateLookups {
+            snapshot,
+            response: BatchResponse::Complete,
+        };
+        assert_eq!(
+            separate.witnessed_object_batch(&keys).await.unwrap(),
+            expected
+        );
+        assert!(
+            separate
+                .witnessed_object_batch(&[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn default_witnessed_lookup_rejects_misaligned_responses() {
+        let store = MemoryMetadataStore::new().unwrap();
+        let plain = blob(b"unwitnessed").await;
+        let key = plain.record().key().clone();
+        let mut mutation = MetadataMutation::new();
+        mutation.add_object(plain);
+        store
+            .commit(&store.snapshot().await.unwrap().revision(), mutation)
+            .await
+            .unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        for response in [
+            BatchResponse::ShortRecords,
+            BatchResponse::ExtraRecord,
+            BatchResponse::ShortWitnesses,
+            BatchResponse::ExtraWitness,
+        ] {
+            let separate = SeparateLookups {
+                snapshot: snapshot.clone(),
+                response,
+            };
+            assert!(matches!(
+                separate
+                    .witnessed_object_batch(std::slice::from_ref(&key))
+                    .await,
+                Err(MetadataError::Corruption(_))
+            ));
+        }
     }
 
     #[tokio::test]
