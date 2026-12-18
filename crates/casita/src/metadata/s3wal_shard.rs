@@ -131,6 +131,7 @@ pub(super) struct ObjectShardStats {
     pub(super) get_bytes: u64,
     pub(super) put_requests: u64,
     pub(super) cache_hits: u64,
+    #[cfg(test)]
     pub(super) coalesced_reads: u64,
     pub(super) barrier_get_requests: u64,
     pub(super) barrier_put_requests: u64,
@@ -144,6 +145,7 @@ struct ObjectShardMetrics {
     get_bytes: AtomicU64,
     put_requests: AtomicU64,
     cache_hits: AtomicU64,
+    #[cfg(test)]
     coalesced_reads: AtomicU64,
     barrier_get_requests: AtomicU64,
     barrier_put_requests: AtomicU64,
@@ -346,6 +348,7 @@ impl ObjectShardStorage {
             get_bytes: self.metrics.get_bytes.load(Ordering::Relaxed),
             put_requests: self.metrics.put_requests.load(Ordering::Relaxed),
             cache_hits: self.metrics.cache_hits.load(Ordering::Relaxed),
+            #[cfg(test)]
             coalesced_reads: self.metrics.coalesced_reads.load(Ordering::Relaxed),
             barrier_get_requests: self.metrics.barrier_get_requests.load(Ordering::Relaxed),
             barrier_put_requests: self.metrics.barrier_put_requests.load(Ordering::Relaxed),
@@ -359,6 +362,7 @@ impl ObjectShardStorage {
         self.metrics.get_bytes.store(0, Ordering::Relaxed);
         self.metrics.put_requests.store(0, Ordering::Relaxed);
         self.metrics.cache_hits.store(0, Ordering::Relaxed);
+        #[cfg(test)]
         self.metrics.coalesced_reads.store(0, Ordering::Relaxed);
         self.metrics
             .barrier_get_requests
@@ -933,6 +937,7 @@ impl ObjectShardStorage {
                 }
             };
             if let Ok(result) = waiter.recv().await {
+                #[cfg(test)]
                 self.metrics.coalesced_reads.fetch_add(1, Ordering::Relaxed);
                 return result;
             }
