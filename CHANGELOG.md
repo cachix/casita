@@ -290,6 +290,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Fixed
 
+- Grouped pin-ledger edits now release the worker’s store handles before
+  notifying any caller, so a cancelled peer cannot delay reader teardown.
+
 - Catalog synchronization preserves flushed and prepared payload changes across
   concurrent publication, retries, and cancellation. Readers capture a coherent
   catalog view and retry deferred-run loading when synchronization replaces it.

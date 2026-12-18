@@ -57,6 +57,7 @@ struct Request {
     operation: Operation,
     reply: tokio::sync::oneshot::Sender<Result<Outcome, MetadataError>>,
 }
+
 #[derive(Default)]
 struct Queue {
     running: bool,
@@ -219,17 +220,82 @@ impl Local {
                 .iter()
                 .map(|request| request.operation.clone())
                 .collect::<Vec<_>>();
-            match requests[0].store.edit_group(&operations) {
+            let outcome = requests[0].store.edit_group(&operations);
+            // A cancelled peer may have left its last store handle in the
+            // group. Release every handle before waking the first caller.
+            let replies = requests
+                .into_iter()
+                .map(|request| request.reply)
+                .collect::<Vec<_>>();
+            match outcome {
                 Ok(results) => {
-                    for (request, result) in requests.into_iter().zip(results) {
-                        let _ = request.reply.send(result);
+                    for (reply, result) in replies.into_iter().zip(results) {
+                        let _ = reply.send(result);
                     }
                 }
                 Err(error) => {
-                    for request in requests {
-                        let _ = request.reply.send(Err(shared_error(&error)));
+                    for reply in replies {
+                        let _ = reply.send(Err(shared_error(&error)));
                     }
                 }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use std::task::{Context, Wake, Waker};
+
+    struct Caller {
+        store: FilePinStore,
+        handles_at_reply: OnceLock<usize>,
+    }
+
+    impl Wake for Caller {
+        fn wake(self: Arc<Self>) {
+            // Observe the first send synchronously, before the worker can
+            // advance to the cancelled peer's reply.
+            self.handles_at_reply
+                .set(Arc::strong_count(&self.store.reader_owner))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelled_peer_releases_its_store_before_the_first_reply() {
+        for failure in [None, Some("group-before-reply")] {
+            let dir = tempfile::tempdir().unwrap();
+            let caller = Arc::new(Caller {
+                store: FilePinStore::new(dir.path().join("pins")),
+                handles_at_reply: OnceLock::new(),
+            });
+            let local = caller.store.local().unwrap();
+            *local.fail.lock().unwrap() = failure;
+            let (first, mut result) = tokio::sync::oneshot::channel();
+            let (second, cancelled) = tokio::sync::oneshot::channel();
+            for reply in [first, second] {
+                local.queue.lock().unwrap().pending.push_back(Request {
+                    store: caller.store.clone(),
+                    operation: Operation::AcquireCollection(None),
+                    reply,
+                });
+            }
+            drop(cancelled);
+            let waker = Waker::from(caller.clone());
+            assert!(
+                std::pin::Pin::new(&mut result)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            local.run();
+
+            assert_eq!(caller.handles_at_reply.get(), Some(&1));
+            let outcome = result.try_recv().unwrap();
+            match failure {
+                None => assert!(matches!(outcome, Ok(Outcome::Token(Some(_))))),
+                Some(_) => assert!(matches!(outcome, Err(MetadataError::Backend(_)))),
             }
         }
     }
