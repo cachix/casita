@@ -1,0 +1,360 @@
+//! Drive the remote scheduler against local storage, one completion at a time.
+
+use super::tests::record;
+use super::*;
+use std::pin::Pin;
+use tokio::sync::oneshot;
+
+struct Transfer {
+    bytes: u64,
+    release: oneshot::Sender<()>,
+    dropped: oneshot::Receiver<()>,
+}
+
+#[derive(Default)]
+pub(super) struct FetchControl {
+    blocked: Mutex<BTreeMap<Digest, Transfer>>,
+    hits_before_fetch: std::sync::OnceLock<u64>,
+    replacement: Option<Arc<Bytes>>,
+}
+
+impl FetchControl {
+    fn assert_cancelled(&self) {
+        for transfer in self.blocked.lock().unwrap().values_mut() {
+            assert!(transfer.release.is_closed());
+            assert_eq!(
+                transfer.dropped.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            );
+        }
+    }
+
+    // Model a second reader filling the cache between validation and eviction.
+    pub(super) fn before_eviction(&self, storage: &ObjectShardStorage, reference: &ObjectShardRef) {
+        if let Some(bytes) = &self.replacement {
+            storage
+                .cache
+                .lock()
+                .unwrap()
+                .insert(reference.digest, bytes.clone());
+        }
+    }
+
+    pub(super) async fn begin(
+        &self,
+        storage: &ObjectShardStorage,
+        reference: &ObjectShardRef,
+    ) -> oneshot::Sender<()> {
+        self.hits_before_fetch
+            .get_or_init(|| storage.stats().cache_hits);
+        let (release, wait) = oneshot::channel();
+        let (guard, dropped) = oneshot::channel();
+        let transfer = Transfer {
+            bytes: reference.encoded_bytes,
+            release,
+            dropped,
+        };
+        assert!(
+            self.blocked
+                .lock()
+                .unwrap()
+                .insert(reference.digest, transfer)
+                .is_none()
+        );
+        wait.await.unwrap();
+        guard
+    }
+
+    fn pending(&self) -> usize {
+        self.blocked.lock().unwrap().len()
+    }
+}
+
+struct Fixture {
+    reader: ObjectShardStorage,
+    map: StateShardMap,
+}
+
+fn shard(index: u32) -> EncodedObjectShard {
+    encode_object_shard(&[StoredObject::unvalidated(record(index))]).unwrap()
+}
+
+impl Fixture {
+    fn new(shards: &[EncodedObjectShard]) -> Self {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let mut reader =
+            ObjectShardStorage::new(storage, "repo/state".into(), DEFAULT_SHARD_CACHE_BYTES);
+        reader.fetch_control = Some(Arc::default());
+        let map = StateShardMap {
+            objects: shards.iter().map(|s| s.reference.clone()).collect(),
+            object_count: shards.iter().map(|s| s.reference.entries).sum(),
+            ..StateShardMap::default()
+        };
+        Self { reader, map }
+    }
+
+    fn control(&self) -> &FetchControl {
+        self.reader.fetch_control.as_deref().unwrap()
+    }
+
+    // Poll the lookup first so that scatter and any new admissions have
+    // happened by the time we observe the transfer guard being dropped.
+    async fn finish<F: Future>(&self, index: usize, lookup: Pin<&mut F>) -> Option<F::Output> {
+        let digest = self.map.objects[index].digest;
+        let transfer = self
+            .control()
+            .blocked
+            .lock()
+            .unwrap()
+            .remove(&digest)
+            .expect("fetch admitted");
+        transfer.release.send(()).unwrap();
+        tokio::select! {
+            biased;
+            result = lookup => Some(result),
+            dropped = transfer.dropped => {
+                assert!(dropped.is_err());
+                None
+            }
+        }
+    }
+
+    async fn lookup(&self, indices: &[u32]) -> LookupBatch<ObjectRecord> {
+        let records = indices.iter().copied().map(record).collect::<Vec<_>>();
+        let keys = records.iter().map(ObjectRecord::key).collect::<Vec<_>>();
+        self.reader.lookup_batch(&self.map, &keys).await
+    }
+
+    async fn store(&self, shard: &EncodedObjectShard) {
+        let writer = ObjectShardStorage::new(
+            self.reader.storage.clone(),
+            self.reader.prefix.as_ref().clone(),
+            0,
+        );
+        writer.put(shard).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_free_slot_is_reused_while_the_first_get_is_blocked() {
+    let shards = [0, 1, 2, 3, 4].map(shard);
+    let fixture = Fixture::new(&shards);
+    for shard in &shards {
+        fixture.store(shard).await;
+    }
+    let keys = [0, 1, 2, 3, 4];
+    let mut lookup = Box::pin(fixture.lookup(&keys));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(fixture.control().pending(), 4);
+    assert!(fixture.finish(2, lookup.as_mut()).await.is_none());
+    assert_eq!(fixture.control().pending(), 4);
+    for index in [4, 1, 3] {
+        assert!(fixture.finish(index, lookup.as_mut()).await.is_none());
+    }
+    let batch = fixture.finish(0, lookup.as_mut()).await.unwrap();
+    assert_eq!(
+        batch.into_entries().unwrap(),
+        keys.map(|index| Some(record(index)))
+    );
+}
+
+#[tokio::test]
+async fn admission_bounds_declared_bytes_and_transfer_count() {
+    let limit = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES;
+    for (sizes, count) in [
+        (vec![1; 3], 3),
+        (vec![1; 4], 4),
+        (vec![1; 5], 4),
+        (vec![1, 2, limit - 4], 3),
+        (vec![1, 2, limit - 3], 3),
+        (vec![1, 2, limit - 2], 2),
+        (vec![limit + 1, 1], 1),
+    ] {
+        let indices = (0..sizes.len() as u32).collect::<Vec<_>>();
+        let shards = indices.iter().copied().map(shard).collect::<Vec<_>>();
+        let mut fixture = Fixture::new(&shards);
+        for (reference, size) in fixture.map.objects.iter_mut().zip(&sizes) {
+            reference.encoded_bytes = *size;
+        }
+        let mut lookup = Box::pin(fixture.lookup(&indices));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        let control = fixture.control();
+        assert_eq!(control.pending(), count, "{sizes:?}");
+        let bytes: u64 = control
+            .blocked
+            .lock()
+            .unwrap()
+            .values()
+            .map(|t| t.bytes)
+            .sum();
+        assert_eq!(bytes, sizes[..count].iter().sum::<u64>());
+        drop(lookup);
+        control.assert_cancelled();
+    }
+}
+
+#[tokio::test]
+async fn cancellation_drops_pending_gets_and_retains_verified_entries() {
+    let shards = [shard(0), shard(1), shard(2)];
+    let fixture = Fixture::new(&shards);
+    fixture.store(&shards[1]).await;
+    let mut lookup = Box::pin(fixture.lookup(&[0, 1, 2]));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert!(fixture.finish(1, lookup.as_mut()).await.is_none());
+    drop(lookup);
+    assert_eq!(fixture.control().pending(), 2);
+    fixture.control().assert_cancelled();
+    for (index, shard) in shards.iter().enumerate() {
+        assert_eq!(fixture.reader.is_cached(&shard.reference), index == 1);
+    }
+    assert_eq!(
+        fixture.lookup(&[1]).await.into_entries().unwrap(),
+        [Some(record(1))]
+    );
+    assert_eq!(fixture.reader.stats().get_requests, 3);
+}
+
+#[tokio::test]
+async fn earliest_input_failure_wins_across_completion_orders() {
+    let malformed = record(0).with_repeated_link(record(9).key().clone());
+    let first =
+        encode_object_shard(&[malformed, record(1)].map(StoredObject::unvalidated)).unwrap();
+    let shards = [first, shard(2), shard(4), shard(6), shard(8), shard(10)];
+    for failures in [[0, 2], [2, 0]] {
+        for order in [[0, 1], [1, 0]] {
+            let fixture = Fixture::new(&shards);
+            // Shard 2 is missing from storage. Shard 8 is needed before
+            // either failure, but the final shard is always irrelevant.
+            for index in [0, 2, 3, 4] {
+                fixture.store(&shards[index]).await;
+            }
+            let keys = [8, 1, 3, 1, failures[0], failures[1], 4, 6, 10];
+            let mut lookup = Box::pin(fixture.lookup(&keys));
+            assert!(futures::poll!(&mut lookup).is_pending());
+            assert_eq!(fixture.control().pending(), 4);
+            for index in [order[0], order[1], 2, 3] {
+                assert!(fixture.finish(index, lookup.as_mut()).await.is_none());
+            }
+            let batch = fixture.finish(4, lookup.as_mut()).await.unwrap();
+            assert_eq!(
+                batch.entries,
+                [Some(record(8)), Some(record(1)), None, Some(record(1))]
+            );
+            match failures[0] {
+                0 => assert!(matches!(batch.error, Some(MetadataError::Corruption(_)))),
+                _ => assert!(matches!(batch.error, Some(MetadataError::Backend(_)))),
+            }
+            assert_eq!(fixture.reader.stats().get_requests, 5);
+        }
+    }
+}
+
+#[tokio::test]
+async fn failed_refresh_preserves_prefix_and_concurrent_replacement() {
+    let entries = (0..=OBJECT_BLOCK_ENTRIES as u32)
+        .map(record)
+        .map(StoredObject::unvalidated)
+        .collect::<Vec<_>>();
+    let wide = encode_object_shard(&entries).unwrap();
+    let other = shard(1000);
+    let resident = shard(2000);
+    let mut fixture = Fixture::new(&[wide.clone(), other.clone(), resident.clone()]);
+    fixture.reader.put(&resident).await.unwrap();
+    fixture.store(&other).await;
+    fixture.reader.damage_cached_birth(&wide);
+    let replacement = Arc::new(wide.bytes.clone());
+    Arc::get_mut(fixture.reader.fetch_control.as_mut().unwrap())
+        .unwrap()
+        .replacement = Some(replacement.clone());
+    let keys = [0, 1000, 2000, 0, OBJECT_BLOCK_ENTRIES as u32];
+    let mut lookup = Box::pin(fixture.lookup(&keys));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(fixture.control().pending(), 2);
+    assert_eq!(fixture.control().hits_before_fetch.get(), Some(&1));
+    assert!(fixture.finish(0, lookup.as_mut()).await.is_none());
+    let batch = fixture.finish(1, lookup.as_mut()).await.unwrap();
+    assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
+    assert_eq!(
+        batch.entries,
+        [
+            Some(record(0)),
+            Some(record(1000)),
+            Some(record(2000)),
+            Some(record(0))
+        ]
+    );
+    let cached = fixture.reader.cached(&wide.reference).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&cached, &replacement));
+    assert_eq!(
+        fixture.lookup(&keys).await.into_entries().unwrap(),
+        keys.map(|index| Some(record(index)))
+    );
+    assert_eq!(fixture.reader.stats().get_requests, 2);
+}
+
+#[tokio::test]
+async fn first_slot_failure_cancels_outstanding_reads() {
+    let shards = [0, 1, 2, 3, 4].map(shard);
+    let fixture = Fixture::new(&shards);
+    let mut lookup = Box::pin(fixture.lookup(&[0, 1, 2, 3, 4]));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    let batch = fixture.finish(0, lookup.as_mut()).await.unwrap();
+    assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
+    assert!(batch.entries.is_empty());
+    assert_eq!(fixture.reader.stats().get_requests, 4);
+    fixture.control().assert_cancelled();
+}
+
+#[tokio::test]
+async fn replenishment_keeps_charging_the_blocked_shard() {
+    let shards = [0, 1, 2].map(shard);
+    let small = shards[1].reference.encoded_bytes;
+    for extra in [0, 1] {
+        let mut fixture = Fixture::new(&shards);
+        fixture.store(&shards[1]).await;
+        // The blocked first read leaves exactly one small transfer free.
+        fixture.map.objects[0].encoded_bytes = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES - small;
+        fixture.map.objects[2].encoded_bytes = small + extra;
+        let mut lookup = Box::pin(fixture.lookup(&[0, 1, 2]));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        assert_eq!(fixture.control().pending(), 2);
+        assert!(fixture.finish(1, lookup.as_mut()).await.is_none());
+        assert_eq!(fixture.control().pending(), if extra == 0 { 2 } else { 1 });
+        drop(lookup);
+        fixture.control().assert_cancelled();
+    }
+}
+
+#[tokio::test]
+async fn resident_shards_are_consumed_before_the_first_fetch() {
+    let shards = [0, 1, 2, 3].map(shard);
+    for misses in [1, 2] {
+        let fixture = Fixture::new(&shards);
+        let resident = &shards[misses..];
+        fixture.reader.cache.lock().unwrap().capacity =
+            resident.iter().map(|shard| shard.bytes.len()).sum();
+        for shard in resident {
+            fixture.reader.put(shard).await.unwrap();
+        }
+        for shard in &shards[..misses] {
+            fixture.store(shard).await;
+        }
+        let keys = [3, 0, 2, 1];
+        let mut lookup = Box::pin(fixture.lookup(&keys));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        assert_eq!(
+            fixture.control().hits_before_fetch.get().copied(),
+            Some(resident.len() as u64)
+        );
+        assert_eq!(fixture.control().pending(), misses);
+        if misses == 2 {
+            assert!(fixture.finish(1, lookup.as_mut()).await.is_none());
+        }
+        let found = fixture.finish(0, lookup.as_mut()).await.unwrap();
+        assert_eq!(
+            found.into_entries().unwrap(),
+            keys.map(|key| Some(record(key)))
+        );
+        assert_eq!(fixture.reader.stats().get_requests, misses as u64);
+    }
+}
