@@ -22,6 +22,17 @@ use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 use timing::LedgerPhase;
 
+// Only a successful conditional PUT can supply a candidate for another edit.
+// The queue is shared by handles for the same object on the same client.
+type Candidate<V> = Option<(PinInventory, V)>;
+type EditQueue<V> = tokio::sync::Mutex<Candidate<V>>;
+type RemoteQueue = EditQueue<Option<UpdateVersion>>;
+
+enum Exchange<V> {
+    Conflict,
+    Committed(Candidate<V>),
+}
+
 #[async_trait]
 trait Backend: Send + Sync {
     type Version: Send;
@@ -36,7 +47,7 @@ trait Backend: Send + Sync {
         &self,
         expected: Self::Version,
         state: PinInventory,
-    ) -> Result<bool, MetadataError>;
+    ) -> Result<Exchange<Self::Version>, MetadataError>;
 }
 
 /// Pin ledger stored using conditional object-store writes.
@@ -47,11 +58,15 @@ trait Backend: Send + Sync {
 /// All pins and deletion claims are non-expiring, including after process exit.
 /// The encoded ledger is limited to 64 MiB; exceeding it fails without losing
 /// existing protection.
+///
+/// Handles sharing a client and path retain the last confirmed write as a
+/// candidate for the next conditional update. Inventory always reads storage.
 #[derive(Clone)]
 pub struct ObjectPinStore {
+    // Drop the candidate before the client address can be reused as a queue key.
+    edits: Arc<RemoteQueue>,
     store: Arc<dyn ObjectStore>,
     path: Path,
-    edits: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl ObjectPinStore {
@@ -106,7 +121,7 @@ impl Backend for ObjectPinStore {
         &self,
         expected: Self::Version,
         state: PinInventory,
-    ) -> Result<bool, MetadataError> {
+    ) -> Result<Exchange<Self::Version>, MetadataError> {
         let bytes = codec::encode(&state)?;
         let mode = expected.map_or(PutMode::Create, PutMode::Update);
         match self
@@ -121,11 +136,15 @@ impl Backend for ObjectPinStore {
             )
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(written) => {
+                let candidate = (written.e_tag.is_some() || written.version.is_some())
+                    .then(|| (state, Some(written.into())));
+                Ok(Exchange::Committed(candidate))
+            }
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
-            ) => Ok(false),
+            ) => Ok(Exchange::Conflict),
             Err(error) => Err(backend(error)),
         }
     }
@@ -455,7 +474,7 @@ impl Backend for FilePinStore {
         &self,
         _expected: Self::Version,
         _state: PinInventory,
-    ) -> Result<bool, MetadataError> {
+    ) -> Result<Exchange<Self::Version>, MetadataError> {
         Err(backend("local ledger requires its locked edit protocol"))
     }
 }
@@ -571,6 +590,8 @@ fn holds(state: &PinInventory, token: &PinToken) -> bool {
 
 enum Attempt {
     Done(Outcome),
+    /// The cached ledger could not prove an outcome. Read storage immediately.
+    Reload,
     /// The store refused or failed a write, or failed the load after one, with
     /// this error if any. A write may still land, so the edit must go on.
     Retry(Option<MetadataError>),
@@ -590,19 +611,27 @@ enum Attempt {
 /// visible to the next load, and a later attempt's write is refused. For the
 /// same reason, a store error from the write, or from a load after such a
 /// write, is retried rather than returned.
-async fn attempt_edit(
-    store: &(impl Backend + ?Sized),
+async fn attempt_edit<B: Backend + ?Sized>(
+    store: &B,
+    candidate: &mut Candidate<B::Version>,
     operation: &Operation,
     unconfirmed: &mut Vec<Outcome>,
 ) -> Result<Attempt, MetadataError> {
-    let (before, version) = match store.load().await {
-        Ok(loaded) => loaded,
-        Err(error @ (MetadataError::Backend(_) | MetadataError::Transient(_)))
-            if !unconfirmed.is_empty() =>
-        {
-            return Ok(Attempt::Retry(Some(error)));
-        }
-        Err(error) => return Err(error),
+    // Take before awaiting so cancellation or an ambiguous write leaves no
+    // speculative state behind. Only a fresh GET can settle a lost response.
+    let cached = candidate.take().filter(|_| unconfirmed.is_empty());
+    let speculative = cached.is_some();
+    let (before, version) = match cached {
+        Some(loaded) => loaded,
+        None => match store.load().await {
+            Ok(loaded) => loaded,
+            Err(error @ (MetadataError::Backend(_) | MetadataError::Transient(_)))
+                if !unconfirmed.is_empty() =>
+            {
+                return Ok(Attempt::Retry(Some(error)));
+            }
+            Err(error) => return Err(error),
+        },
     };
     if let Some(landed) = unconfirmed
         .iter()
@@ -614,18 +643,38 @@ async fn attempt_edit(
     let memory = MemoryPinStore {
         state: Arc::new(tokio::sync::Mutex::new(before)),
     };
-    let result = operation.apply(&memory).await?;
-    let after = memory.inventory().await?;
+    // A cached refusal, error or no-op has no conditional write to validate
+    // it. Re-evaluate against storage, even for an idempotent protect.
+    let result = match operation.apply(&memory).await {
+        Ok(result) => result,
+        Err(_) if speculative => return Ok(Attempt::Reload),
+        Err(error) => return Err(error),
+    };
+    let after = Arc::into_inner(memory.state)
+        .expect("private edit")
+        .into_inner();
     if after.revision == revision {
-        return Ok(Attempt::Done(result));
+        return Ok(if speculative {
+            Attempt::Reload
+        } else {
+            Attempt::Done(result)
+        });
     }
     let failure = match store.compare_exchange(version, after).await {
-        Ok(true) => return Ok(Attempt::Done(result)),
-        Ok(false) => None,
+        Ok(Exchange::Committed(next)) => {
+            *candidate = next;
+            return Ok(Attempt::Done(result));
+        }
+        Ok(Exchange::Conflict) => None,
         Err(error @ (MetadataError::Backend(_) | MetadataError::Transient(_))) => Some(error),
+        // Encoding a stale inventory may exceed the size limit.
+        Err(_) if speculative => return Ok(Attempt::Reload),
         Err(error) => return Err(error),
     };
     unconfirmed.push(result);
+    if speculative && failure.is_none() {
+        return Ok(Attempt::Reload);
+    }
     Ok(Attempt::Retry(failure))
 }
 
@@ -634,24 +683,28 @@ async fn attempt_edit(
 /// A `queue` covers one load-apply-store round, never the backoff between
 /// rounds: an edit that keeps losing to another process must not stall every
 /// unrelated edit on this client behind its sleeps.
-async fn optimistic_edit(
-    store: &(impl Backend + ?Sized),
-    queue: Option<&tokio::sync::Mutex<()>>,
+async fn optimistic_edit<B: Backend + ?Sized>(
+    store: &B,
+    queue: Option<&EditQueue<B::Version>>,
     operation: Operation,
 ) -> Result<Outcome, MetadataError> {
     let mut unconfirmed = Vec::new();
     let mut failure = None;
     for attempt in 0..EDIT_ATTEMPTS {
-        let guard = match queue {
+        let mut guard = match queue {
             Some(queue) => Some(queue.lock().await),
             None => None,
         };
-        let result = attempt_edit(store, &operation, &mut unconfirmed).await?;
+        let mut uncached = None;
+        let candidate = guard.as_deref_mut().unwrap_or(&mut uncached);
+        failure = loop {
+            match attempt_edit(store, candidate, &operation, &mut unconfirmed).await? {
+                Attempt::Reload => continue,
+                Attempt::Done(result) => return Ok(result),
+                Attempt::Retry(error) => break error,
+            }
+        };
         drop(guard);
-        match result {
-            Attempt::Done(result) => return Ok(result),
-            Attempt::Retry(error) => failure = error,
-        }
         tokio::time::sleep(edit_backoff(attempt)).await;
     }
     Err(failure.unwrap_or_else(|| MetadataError::Transient("pin ledger remained contended".into())))
@@ -796,15 +849,14 @@ impl<T: Backend> PinStore for T {
 // Independently requested pin handles on one storage client must share their
 // edit queue. CAS still arbitrates with other clients/processes; this queue
 // prevents our own chunk uploads from exhausting each other's retry budgets.
-fn remote_edits(client: usize, path: &str) -> Arc<tokio::sync::Mutex<()>> {
-    type Queues =
-        std::collections::HashMap<(usize, String), std::sync::Weak<tokio::sync::Mutex<()>>>;
+fn remote_edits(client: usize, path: &str) -> Arc<RemoteQueue> {
+    type Queues = std::collections::HashMap<(usize, String), std::sync::Weak<RemoteQueue>>;
     static QUEUES: std::sync::OnceLock<std::sync::Mutex<Queues>> = std::sync::OnceLock::new();
     let mut queues = QUEUES.get_or_init(Default::default).lock().unwrap();
     queues.retain(|_, queue| queue.strong_count() != 0);
     let slot = queues.entry((client, path.into())).or_default();
     slot.upgrade().unwrap_or_else(|| {
-        let queue = Arc::new(tokio::sync::Mutex::new(()));
+        let queue = Arc::new(RemoteQueue::default());
         *slot = Arc::downgrade(&queue);
         queue
     })
@@ -832,9 +884,77 @@ mod tests {
         )
     }
 
+    fn independent_client(store: &ObjectPinStore) -> ObjectPinStore {
+        // Distinct client identity and queue over the same backing objects.
+        let other = ObjectPinStore::new(Arc::new(store.store.clone()), store.path.clone());
+        assert!(!Arc::ptr_eq(&store.edits, &other.edits));
+        other
+    }
+
+    #[tokio::test]
+    async fn stale_candidate_cannot_overwrite_another_clients_claim() {
+        let first = object_store();
+        let other = independent_client(&first);
+        let token = first.register(staging("owned")).await.unwrap().unwrap();
+        let revision = other.inventory().await.unwrap().revision;
+        let claim = other
+            .claim_deletions(revision, resources("busy"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            first
+                .inventory()
+                .await
+                .unwrap()
+                .deletions
+                .contains_key(&claim)
+        );
+        assert!(!first.protect(&token, resources("busy")).await.unwrap());
+        first.release(&token).await.unwrap();
+        let inventory = other.inventory().await.unwrap();
+        assert!(inventory.pins.is_empty());
+        assert!(inventory.deletions.contains_key(&claim));
+    }
+
+    #[tokio::test]
+    async fn cached_noop_and_refusal_require_a_fresh_read() {
+        let first = object_store();
+        let other = independent_client(&first);
+        let token = first.register(staging("owned")).await.unwrap().unwrap();
+        other.release(&token).await.unwrap();
+        // This would be a successful no-op against the stale inventory.
+        assert!(first.protect(&token, resources("owned")).await.is_err());
+
+        let revision = first.inventory().await.unwrap().revision;
+        let claim = first
+            .claim_deletions(revision, resources("busy"))
+            .await
+            .unwrap()
+            .unwrap();
+        other.finish_deletions(&claim).await.unwrap();
+        assert!(first.register(staging("busy")).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn cached_missing_token_error_is_rechecked() {
+        let first = object_store();
+        let other = independent_client(&first);
+        let old = first.register(staging("old")).await.unwrap().unwrap();
+        let new = other.register(staging("new")).await.unwrap().unwrap();
+        assert!(first.protect(&new, resources("additional")).await.unwrap());
+        let inventory = other.inventory().await.unwrap();
+        assert!(inventory.pins.contains_key(&old));
+        assert!(
+            inventory.pins[&new]
+                .resources
+                .is_superset(&resources("additional"))
+        );
+    }
+
     struct QueuedBackend {
         inner: ObjectPinStore,
-        queue: Arc<tokio::sync::Mutex<()>>,
+        queue: Arc<RemoteQueue>,
         conflicts: Arc<AtomicUsize>,
     }
 
@@ -856,9 +976,9 @@ mod tests {
             &self,
             expected: Self::Version,
             state: PinInventory,
-        ) -> Result<bool, MetadataError> {
+        ) -> Result<Exchange<Self::Version>, MetadataError> {
             let won = self.inner.compare_exchange(expected, state).await?;
-            if !won {
+            if matches!(won, Exchange::Conflict) {
                 self.conflicts.fetch_add(1, Ordering::SeqCst);
             }
             Ok(won)
@@ -869,7 +989,7 @@ mod tests {
     /// store, as if another process kept winning the same CAS.
     struct StuckBackend {
         inner: ObjectPinStore,
-        queue: Arc<tokio::sync::Mutex<()>>,
+        queue: Arc<RemoteQueue>,
     }
 
     #[async_trait]
@@ -888,13 +1008,13 @@ mod tests {
             &self,
             expected: Self::Version,
             state: PinInventory,
-        ) -> Result<bool, MetadataError> {
+        ) -> Result<Exchange<Self::Version>, MetadataError> {
             let stuck = state.pins.values().any(|pin| {
                 pin.resources
                     .contains(&PinResource::StorageObject("stuck".into()))
             });
             if stuck {
-                return Ok(false);
+                return Ok(Exchange::Conflict);
             }
             self.inner.compare_exchange(expected, state).await
         }
@@ -903,7 +1023,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn queued_edit_releases_the_queue_while_backing_off() {
         let inner = object_store();
-        let queue = Arc::new(tokio::sync::Mutex::new(()));
+        let queue = Arc::new(RemoteQueue::default());
         let stuck = Arc::new(StuckBackend {
             inner: inner.clone(),
             queue: queue.clone(),
@@ -1120,9 +1240,9 @@ mod tests {
             &self,
             expected: Self::Version,
             state: PinInventory,
-        ) -> Result<bool, MetadataError> {
+        ) -> Result<Exchange<Self::Version>, MetadataError> {
             let won = self.inner.compare_exchange(expected, state).await?;
-            if !won {
+            if matches!(won, Exchange::Conflict) {
                 self.conflicts.fetch_add(1, Ordering::SeqCst);
             }
             Ok(won)
@@ -1159,6 +1279,11 @@ mod tests {
     #[async_trait]
     impl Backend for UncertainBackend {
         type Version = Option<UpdateVersion>;
+
+        async fn edit(&self, operation: Operation) -> Result<Outcome, MetadataError> {
+            optimistic_edit(self, Some(&self.inner.edits), operation).await
+        }
+
         async fn load(&self) -> Result<(PinInventory, Self::Version), MetadataError> {
             self.inner.load().await
         }
@@ -1166,7 +1291,7 @@ mod tests {
             &self,
             expected: Self::Version,
             state: PinInventory,
-        ) -> Result<bool, MetadataError> {
+        ) -> Result<Exchange<Self::Version>, MetadataError> {
             let inner = self.inner.clone();
             let resume = self.resume.clone();
             let settled = self.settled.clone();
@@ -1193,13 +1318,22 @@ mod tests {
             resume: Arc::new(tokio::sync::Notify::new()),
             settled: Arc::new(tokio::sync::Notify::new()),
         });
+        let seed = remote.register(staging("seed")).await.unwrap().unwrap();
+        remote.release(&seed).await.unwrap();
+        let revision = remote.inventory().await.unwrap().revision;
+        assert!(remote.edits.lock().await.is_some());
         let task = {
             let backend = backend.clone();
-            tokio::spawn(async move { backend.claim_deletions(0, resources("late-delete")).await })
+            tokio::spawn(async move {
+                backend
+                    .claim_deletions(revision, resources("late-delete"))
+                    .await
+            })
         };
         backend.entered.notified().await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
+        assert!(remote.edits.lock().await.is_none());
         backend.resume.notify_one();
         backend.settled.notified().await;
         let inventory = remote.inventory().await.unwrap();
@@ -1284,6 +1418,10 @@ mod tests {
     impl Backend for LosingBackend {
         type Version = Option<UpdateVersion>;
 
+        async fn edit(&self, operation: Operation) -> Result<Outcome, MetadataError> {
+            optimistic_edit(self, Some(&self.inner.edits), operation).await
+        }
+
         async fn load(&self) -> Result<(PinInventory, Self::Version), MetadataError> {
             if self.disconnected.swap(false, Ordering::SeqCst) {
                 return Err(backend("connection lost"));
@@ -1295,13 +1433,14 @@ mod tests {
             &self,
             expected: Self::Version,
             state: PinInventory,
-        ) -> Result<bool, MetadataError> {
-            if !self.inner.compare_exchange(expected, state).await? {
-                return Ok(false);
+        ) -> Result<Exchange<Self::Version>, MetadataError> {
+            let result = self.inner.compare_exchange(expected, state).await?;
+            if matches!(result, Exchange::Conflict) {
+                return Ok(result);
             }
             match self.loss.lock().unwrap().take() {
-                None => Ok(true),
-                Some(Loss::Precondition) => Ok(false),
+                None => Ok(result),
+                Some(Loss::Precondition) => Ok(Exchange::Conflict),
                 Some(Loss::Disconnect) => {
                     self.disconnected.store(true, Ordering::SeqCst);
                     Err(backend("connection lost"))
@@ -1320,6 +1459,9 @@ mod tests {
                 loss: Default::default(),
                 disconnected: Default::default(),
             };
+            let seed = ledger.register(staging("seed")).await.unwrap().unwrap();
+            ledger.release(&seed).await.unwrap();
+            assert!(ledger.inner.edits.lock().await.is_some());
             ledger.lose(loss);
             let pin = ledger.register(staging("pinned")).await.unwrap().unwrap();
             let revision = ledger.inventory().await.unwrap().revision;
