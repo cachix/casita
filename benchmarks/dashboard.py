@@ -827,7 +827,7 @@ def normalize_lifecycle_result(path: pathlib.Path, result: dict[str, Any]) -> di
         scale.update({name: sample[name] for name in
             ("generations", "seed_batch_size", "operations", "working_set_bytes", "cache_bytes", "promotion_reads", "pack_target_bytes", "rtt_ms", "bandwidth_kib_per_connection", "subtree_files", "file_bytes", "path_depth", "concurrency", "variant", "spill_memory_objects", "reader_admission")
             if name in sample})
-        scale.update({name: sample[name] for name in ("batch_width", "pattern", "requests", "ledger_context", "shape", "max_buffered_bytes") if name in sample})
+        scale.update({name: sample[name] for name in ("batch_width", "pattern", "requests", "ledger_context", "shape", "manifest_chunks", "max_buffered_bytes") if name in sample})
         if result.get("result_schema") == "casita.casitar-scaling.v1":
             scale.update({name: sample[name] for name in ("family", "files", "seeded_file_percent")})
             if config.get("import_profile"):
@@ -899,6 +899,14 @@ def normalize_result(path: pathlib.Path) -> dict[str, Any]:
     if result.get("result_schema") == "casita.casitar-scaling.v1" and result.get("complete") is False:
         raise ValueError(f"incomplete Casitar benchmark: {path}")
     result_schema = str(result.get("result_schema", ""))
+    if result_schema == "casita.collection-inventory.v2":
+        from benchmarks.suites.collection_inventory import validate_matrix
+
+        validate_matrix(result)
+        normalized = normalize_lifecycle_result(path, result)
+        for observation in normalized["observations"]:
+            observation["cache_policy"] = "first"
+        return normalized
     if result_schema == "casita.filesystem-outputs.v1":
         return normalize_filesystem_outputs(path, result)
     if result_schema in {"casita.git-import-profile.v1", "casita.pin-growth.v1"}:

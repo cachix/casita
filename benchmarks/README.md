@@ -783,6 +783,70 @@ The output retains record reads, scanned records, spill files and bytes, and
 process RSS. The suite is
 registered in `benchmark all`, revision comparisons and the dashboard.
 
+### Full collection inventory
+
+```console
+$ benchmark run collection-inventory --profile smoke --repetitions 1 --output benchmarks/results/collection-inventory.json
+$ benchmark run collection-inventory --shape large --manifest-chunks 255,256,257,4096 --output benchmarks/results/large-inventory.json
+```
+
+The probe times lock acquisition, logical marking and physical collection
+planning with memory metadata and an in-memory chunked payload store. Spill
+files use the process temporary directory. Setup, plan disposal, a separate
+collection and the retained-data checks run outside the timer. Process peak
+RSS includes those phases.
+
+One live directory has shared edges and one eight-byte file with an elided
+manifest. The other live files use 2,048-byte chunks. Only the prefix before
+FastCDC starts scanning varies. The probe checks the resulting manifests and
+digest distribution before timing.
+
+| Shape | Contents of each manifest-backed live file |
+|---|---|
+| `repeated` | Two copies of a chunk unique to that file |
+| `distinct` | Two chunks unique to that file and position |
+| `shared` | A private chunk followed by a chunk common to every such file |
+| `large` | One file with a configurable number of distinct chunks, alongside the eight-byte file |
+
+Smoke covers 254–257 files for `repeated`, 257 for `distinct` and `shared`,
+and one 257-chunk manifest for `large`. Standard covers 249–252, 254–257 and
+8,192 files for all three two-chunk shapes. With five orphan files and one
+directory, the logical scan has N+6 records, the manifest scan N+5 entries
+and the live set N+1 objects. Each crosses 255, 256 and 257 entries. Standard
+also covers individual manifests of 255, 256, 257 and 4,096 chunks.
+
+The default memory limits include 17 keys, one below, at and one above the
+live-object spill threshold, and a fully in-memory control. The large case
+uses the live-chunk threshold instead, including the small file and directory.
+Other inventories may spill independently. Repeat `--shape` to select workloads.
+`--counts` sets file counts for the two-chunk shapes, `--manifest-chunks` sets
+the large manifest sizes and `--memory-limits` overrides the memory limits.
+
+Every sample checks the exact preview and sweep of five orphan records, five
+manifests and five chunks, the unchanged preview revision, all live records and
+bytes, the exact remaining chunk set and spill cleanup. Named-root and pin-scope
+graph traversal are included in the timing. Their per-key mark inserts are
+outside the inventory batching optimization.
+
+For a stack with membership checks followed by inventory inserts, run from
+the tip with a clean harness and a fixed toolchain.
+
+```console
+$ benchmark revisions upstream=HEAD~2 membership=HEAD~1 candidate=HEAD \
+    --suite collection-inventory --repetitions 6 --require-clean \
+    --output-dir benchmarks/results/collection-inventory-series -- --profile standard
+```
+
+The runner installs the harness's test module temporarily in each checkout,
+builds with `--locked` in separate Cargo targets and checks that the compiler,
+lockfile and probe source match. `execution.json` records the original crate tree,
+the effective crate and probe hashes, the Cargo arguments, executable hashes
+and rotating execution order. The runner checks executable identity and requires
+one audited sample per scheduled case. `series.md` reports the median and range of paired
+planning time ratios and the number of faster rounds for each configuration.
+It includes every round. Compare spill counts, peak spill bytes and process
+RSS alongside timings. Keep raw samples with the local execution ledger.
+
 ### Ordered metadata inventory
 
 The [2026-09-08 ordered-scan investigation](reports/2026-09-08-ordered-scan.md)
@@ -1009,7 +1073,7 @@ $ benchmark revisions \
 Options after `--` belong to the selected suite. The runner supports
 `repository`, `nixpkgs`, `pack-limits`, `pack-index`, `catalog-index`,
 `pack-gc`, `s3-pack`, `s3-pack-index`, `s3-pack-gc`, `s3-path-transfer`,
-`graph-traversal`, `git-scale`, and `gix-odb`. It builds the exact Casita CLI,
+`graph-traversal`, `collection-inventory`, `git-scale`, and `gix-odb`. It builds the exact Casita CLI,
 Rust example, library test probe, or hashed Cargo bench executable required by
 the selected suite. The native Criterion `core-primitives` entrypoint keeps
 Criterion's own result format and is run once per checked-out revision instead
@@ -1037,9 +1101,9 @@ SHA-256 digests, `series.json`
 and `series.md` with values against both the chosen baseline and the preceding
 revision, and one Bencher Metric Format document per revision. A failed sample
 remains visible and prevents that observation from being exported as a valid
-performance point. Builds use one worktree and Cargo target cache so Cargo can
-reuse unchanged dependencies across revisions; a target directory shared
-between distinct worktree paths does not reliably provide that reuse. Each
+performance point. Builds use one worktree and normally share a Cargo target
+cache to reuse dependencies across revisions. The collection inventory suite
+isolates each target to compare builds with the same injected probe. Each
 completed revision artifact is copied aside before the next commit is checked
 out, so timed runs still use exact immutable per-revision executables.
 

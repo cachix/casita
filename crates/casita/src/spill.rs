@@ -430,7 +430,6 @@ impl<K: SpillKey> SpillSet<K> {
     }
 
     /// Whether the set has moved to local storage.
-    #[cfg(test)]
     pub(crate) fn spilled(&self) -> bool {
         self.storage.is_some()
     }
@@ -504,13 +503,19 @@ impl<K: SpillKey> SpillSet<K> {
             }
             let count = keys.len().min(BATCH).min(limit - self.memory.len());
             let (batch, rest) = keys.split_at(count);
-            let present = self.contains_batch(batch).await?;
-            // No flush occurs inside this loop, so the memory set also catches
-            // duplicates first seen in this batch, even at the spill boundary.
-            for (key, present) in batch.iter().zip(present) {
-                let new = !present && self.memory.insert(key.clone());
-                self.len += usize::from(new);
-                inserted.push(new);
+            if self.spilled() {
+                let present = self.contains_batch(batch).await?;
+                // No flush occurs inside this loop, so the memory set also catches
+                // duplicates first seen in this batch, even at the spill boundary.
+                for (key, present) in batch.iter().zip(present) {
+                    let new = !present && self.memory.insert(key.clone());
+                    self.len += usize::from(new);
+                    inserted.push(new);
+                }
+            } else {
+                // Until the first spill, insertion alone reports membership.
+                inserted.extend(batch.iter().map(|key| self.memory.insert(key.clone())));
+                self.len = self.memory.len();
             }
             if self.memory.len() >= limit {
                 self.spill().await?;
@@ -805,6 +810,14 @@ impl<K: SpillKey> FrozenSpillSet<K> {
     /// Whether `key` belongs to this finished set.
     pub(crate) async fn contains(&self, key: &K) -> Result<bool, Error> {
         self.inner.contains(key).await
+    }
+
+    /// Membership in caller order, sharing connections across bounded batches.
+    pub(crate) async fn contains_batch<Q: Borrow<K> + Sync>(
+        &self,
+        keys: &[Q],
+    ) -> Result<Vec<bool>, Error> {
+        self.inner.contains_batch(keys).await
     }
 
     /// At most `limit` keys strictly after `after`, in canonical order.
@@ -1246,7 +1259,7 @@ mod tests {
                 ObjectKey::blob(BlobId::new(Digest::from(digest)))
             })
             .collect();
-        for limit in [1, 17, 1023, 1024, 1025, 4096] {
+        for limit in [1, 17, 38, 255, 256, 257, 1023, 1024, 1025, 4096] {
             let temp = tempfile::tempdir().unwrap();
             let mut set = SpillSet::new(area(&temp, limit), "batched");
             let mut expected = BTreeSet::new();
@@ -1270,6 +1283,7 @@ mod tests {
                         .collect();
                     assert_eq!(set.insert_batch(batch).await.unwrap(), flags);
                     assert_eq!(set.len(), expected.len());
+                    assert_eq!(set.spilled(), expected.len() >= limit);
                     assert!(set.memory.len() < limit);
                 }
             }
@@ -1600,6 +1614,14 @@ mod tests {
             for _ in 0..2 {
                 assert_eq!(set.contains_batch(&queries).await.unwrap(), answers);
             }
+            assert!(
+                set.contains_batch(&[] as &[ObjectKey])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let set = set.freeze().await.unwrap();
+            assert_eq!(set.contains_batch(&queries).await.unwrap(), answers);
             assert!(
                 set.contains_batch(&[] as &[ObjectKey])
                     .await
