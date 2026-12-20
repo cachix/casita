@@ -5,6 +5,10 @@ use casita::experimental::{FilePinStore, PinScope, PinStore};
 use casita::{Repository, RootName};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+#[cfg(target_os = "linux")]
+#[path = "support/wal.rs"]
+mod wal;
+
 fn root() -> RootName {
     "current".parse().unwrap()
 }
@@ -227,6 +231,8 @@ fn process_crashes_release_retained_protection_but_preserve_durable_writes() {
         }
         child.0.kill().unwrap();
         assert!(!child.0.wait().unwrap().success());
+        #[cfg(target_os = "linux")]
+        wal::wait_for_reader_exit(directory.path());
         let durable = std::fs::read_to_string(directory.path().join("ready"))
             .unwrap()
             .parse()
@@ -260,48 +266,4 @@ async fn pins_durable_write(pins: &FilePinStore) -> casita::experimental::PinTok
     .await
     .unwrap()
     .unwrap()
-}
-
-#[test]
-fn retained_pin_releases_after_its_runtime_shuts_down() {
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let reader = runtime.block_on(async {
-        let repo = Repository::local(directory.path()).await.unwrap();
-        let key = repo
-            .import(casita::import::BlobImport::new(
-                &b"runtime independent ownership"[..],
-                root(),
-            ))
-            .await
-            .unwrap();
-        repo.flush().await.unwrap();
-        let session = repo.retained_reader().await.unwrap();
-        session.open(&key).await.unwrap().unwrap()
-    });
-    drop(runtime);
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(async {
-        assert_eq!(
-            ledger(directory.path())
-                .inventory()
-                .await
-                .unwrap()
-                .pins
-                .len(),
-            1
-        );
-    });
-    drop(runtime);
-    drop(reader);
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        assert!(
-            ledger(directory.path())
-                .inventory()
-                .await
-                .unwrap()
-                .pins
-                .is_empty()
-        );
-    });
 }

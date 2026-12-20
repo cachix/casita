@@ -132,7 +132,9 @@ impl Drop for RepositoryLease {
 
 /// Finish releases scheduled by dropped repository sessions and retention holds.
 ///
-/// Call this after dropping the application's holds, before shutting down Tokio.
+/// Call this on the runtime that handled the operations, after dropping the
+/// application's holds and before removing the repository or shutting down
+/// Tokio. Pending releases can still open or create files in the repository.
 /// The CLI does this on both success and failure. This does not release holds
 /// that are still alive. It also waits for admission and publication after caller
 /// cancellation, including catalog maintenance, finalization, and the resulting
