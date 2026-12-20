@@ -1,90 +1,14 @@
 //! A private S3 fixture; application tests never construct Casita backends.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+#[path = "rustfs/server.rs"]
+mod server;
+
+pub use server::Rustfs;
+use std::process::Command;
 
 pub const BUCKET: &str = "casita-application-test";
 
-pub struct Rustfs {
-    child: Child,
-    address: SocketAddr,
-    data: tempfile::TempDir,
-}
-
 impl Rustfs {
-    pub fn start() -> Self {
-        let data = tempfile::tempdir().unwrap();
-        std::fs::create_dir(data.path().join("objects")).unwrap();
-        let address = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let console = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let log = std::fs::File::create(data.path().join("rustfs.log")).unwrap();
-        let child = Command::new("rustfs")
-            .arg("server")
-            .arg(data.path().join("objects"))
-            .arg("--address")
-            .arg(address.to_string())
-            .arg("--console-address")
-            .arg(console.to_string())
-            .env("RUSTFS_ACCESS_KEY", "minio")
-            .env("RUSTFS_SECRET_KEY", "minio123")
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .expect("rustfs from devenv.nix must start");
-        let mut fixture = Self {
-            child,
-            address,
-            data,
-        };
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            if fixture.ready() {
-                return fixture;
-            }
-            if fixture.child.try_wait().unwrap().is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        panic!(
-            "RustFS did not become ready: {}",
-            std::fs::read_to_string(fixture.data.path().join("rustfs.log")).unwrap()
-        );
-    }
-
-    fn ready(&self) -> bool {
-        let Ok(mut stream) = TcpStream::connect_timeout(&self.address, Duration::from_millis(100))
-        else {
-            return false;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-        if stream
-            .write_all(
-                b"GET /minio/health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            )
-            .is_err()
-        {
-            return false;
-        }
-        let mut response = [0; 32];
-        stream
-            .read(&mut response)
-            .is_ok_and(|read| response[..read].starts_with(b"HTTP/1.1 200"))
-    }
-
-    pub fn endpoint(&self) -> String {
-        format!("http://{}", self.address)
-    }
-
     pub async fn create_bucket(&self) {
         let config = aws_sdk_s3::config::Builder::new()
             .endpoint_url(self.endpoint())
@@ -129,12 +53,5 @@ impl Rustfs {
             .env("AWS_SHARED_CREDENTIALS_FILE", &config)
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost");
-    }
-}
-
-impl Drop for Rustfs {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
