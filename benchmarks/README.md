@@ -3424,9 +3424,16 @@ Smoke requires zero rotations at 32,768 files and one at 32,769. Standard
 adds 65,536 and 131,072 files and requires one and three rotations. Warm
 and delta imports must never rotate in this fixture.
 
-Use `--counts` to select a subset. For other counts supply matching
-`--expected-rotations FILES=ROTATIONS,...`. In `benchmark revisions`, the
-selected baseline (the first revision by default) may predate rotation.
+Use `--counts` to select a subset. The rotation check accounts for the
+backend's publication batch size, concurrency and byte budget. At 32,768
+files, `--concurrency 1,16` requires one rotation with a single worker and
+zero with 16. Each candidate sample records its `expected_writer_rotations`.
+
+For other counts or mixed file sizes where the byte budget changes the
+decode group size, supply `--expected-rotations FILES=ROTATIONS,...`.
+An explicit count applies to every candidate workload with that file count.
+In `benchmark revisions`, the selected baseline (the first revision by
+default) may predate rotation.
 Other revisions must emit the expected rotation events. All revisions
 must pass the import, reuse, witness and closure checks.
 
@@ -3444,6 +3451,7 @@ of selected roots can still require substantial space.
 ```sh
 benchmark run git-closure-import-links --profile smoke --output /tmp/git-closure-links.json
 benchmark run git-closure-import-rotation --profile smoke --output /tmp/git-closure-rotation.json
+benchmark run git-closure-import-rotation --counts 32768 --concurrency 1,16 --output /tmp/git-closure-groups.json
 benchmark revisions BASE HEAD --suite git-closure-import-rotation -- --profile smoke
 ```
 

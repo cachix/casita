@@ -141,6 +141,52 @@ class GitClosureBenchmarkTests(unittest.TestCase):
         custom = suite.parse_args([*args, "3", "--expected-rotations", "3=0"])
         self.assertEqual(custom.expected_rotations, {3: 0})
 
+    def test_rotation_waits_for_the_next_decode_group(self):
+        for backend, capacity in [("local", 32768), ("memory", 512)]:
+            for concurrency, budget, last in [
+                (1, 65536, capacity - 2),
+                (16, 1023, capacity - 2),
+                (3, 65536, capacity - 1),
+                (16, 65536, capacity),
+            ]:
+                with self.subTest(backend=backend, concurrency=concurrency, budget=budget):
+                    for writers in (0, 1, 3):
+                        end = last + writers * capacity
+                        self.assertEqual(
+                            [suite.cold_rotations(n, backend, 1024, budget, concurrency)
+                             for n in (end, end + 1)],
+                            [writers, writers + 1],
+                        )
+
+    def test_mixed_rotation_needs_an_override_only_when_group_size_varies(self):
+        args = ["--rotation-profile", "--counts", "32768", "--output", "result.json",
+                "--content", "mixed", "--file-bytes", "2048"]
+        self.assertEqual(suite.parse_args(args).expected_rotations, {32768: 0})
+        limited = [*args, "--max-buffered-bytes", "2048"]
+        with self.assertRaises(SystemExit):
+            suite.parse_args(limited)
+        custom = suite.parse_args([*limited, "--expected-rotations", "32768=1"])
+        self.assertEqual(custom.expected_rotations, {32768: 1})
+
+    def test_rotation_gate_distinguishes_concurrency_in_one_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            probe, output = root / "probe", root / "result.json"
+            write_probe(probe)
+            probe.write_text(probe.read_text().replace(
+                'root="fixture-root",',
+                'root="fixture-root", writer_rotations=int(operation == "cold" and '
+                'os.environ["CASITA_GIT_CLOSURE_CONCURRENCY"] == "1"),'))
+            args = ["--rotation-profile", "--counts", "32768", "--concurrency", "1,16",
+                    "--backend", "local", "--layout", "loose", "--max-buffered-bytes", "67108864",
+                    "--no-build", "--probe-binary", str(probe), "--output", str(output)]
+            self.assertEqual(suite.main(args), 0)
+            rows = json.loads(output.read_text())["samples"]
+            self.assertEqual([(row["concurrency"], row["expected_writer_rotations"])
+                              for row in rows if row["operation"] == "cold"], [(1, 1), (16, 0)])
+            with self.assertRaisesRegex(suite.common.BenchmarkError, "rotated its writer"):
+                suite.main([*args, "--expected-rotations", "32768=0"])
+
     def test_revision_runner_exempts_only_the_selected_baseline_from_rotation_counts(self):
         from unittest import mock
         from benchmarks import revisions

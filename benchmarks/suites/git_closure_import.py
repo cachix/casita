@@ -26,7 +26,25 @@ WORKLOAD = ("backend", "files", "file_bytes", "content", "packed", "concurrency"
 # Per-import resource measurements. Probes that predate them, or platforms
 # without /proc, report none; such pairs are summarized by time alone.
 RESOURCES = ("written_bytes", "peak_rss_bytes")
-ROTATIONS = {32768: 0, 32769: 1, 65536: 1, 131072: 3}
+ROTATION_COUNTS = (32768, 32769, 65536, 131072)
+FRONTIER = 256
+PUBLICATION_BATCH = {"local": 4096, "memory": 64}
+
+
+def decode_group(backend, file_bytes, budget, concurrency):
+    return min(FRONTIER, concurrency, PUBLICATION_BATCH[backend], max(1, budget // file_bytes))
+
+
+def cold_rotations(files, backend, file_bytes, budget, concurrency):
+    """Count rotations before the last blob's decode group starts."""
+    capacity = 8 * PUBLICATION_BATCH[backend]
+    group = decode_group(backend, file_bytes, budget, concurrency)
+    # Two trees precede the blobs. Finish the group containing blob 254
+    # of the last frontier, even when it extends past publication eight.
+    # Later writers span whole frontiers and end at the same group offset.
+    last_group_end = min(FRONTIER, ((FRONTIER - 2 + group - 1) // group) * group)
+    first_writer = capacity - FRONTIER + last_group_end
+    return 0 if files <= first_writer else 1 + (files - first_writer - 1) // capacity
 
 
 def process_peak(exit_peak, rows):
@@ -119,9 +137,9 @@ def parse_args(argv):
     parser.add_argument("--revision-role", choices=("baseline", "candidate"),
                         default="candidate", help=argparse.SUPPRESS)
     parser.add_argument("--counts", type=positive_csv)
-    parser.add_argument("--max-buffered-bytes", type=positive_csv, default=[1023, 1024, 1025, 2047, 2048, 2049])
+    parser.add_argument("--max-buffered-bytes", type=positive_csv)
     parser.add_argument("--layout", choices=("loose", "packed", "both"), default="both")
-    parser.add_argument("--backend", choices=("memory", "local", "both"), default="both")
+    parser.add_argument("--backend", choices=("memory", "local", "both"))
     parser.add_argument("--file-bytes", type=positive_csv, default=[1024])
     parser.add_argument("--concurrency", type=positive_csv, default=[16])
     parser.add_argument("--content", choices=("repeated", "random", "mixed"), default="repeated")
@@ -134,6 +152,9 @@ def parse_args(argv):
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--output", type=pathlib.Path, required=True)
     args = parser.parse_args(argv)
+    args.backend = args.backend or ("local" if args.rotation_profile else "both")
+    if args.max_buffered_bytes is None:
+        args.max_buffered_bytes = [64 * 1024 * 1024] if args.rotation_profile else [1023, 1024, 1025, 2047, 2048, 2049]
     if args.repetitions < 1 or (args.no_build and args.probe_binary is None):
         parser.error("positive repetitions and a probe binary with --no-build are required")
     if min(args.file_bytes) < 8:
@@ -141,11 +162,28 @@ def parse_args(argv):
     if args.revision_role == "baseline" and args.baseline_binary:
         parser.error("a revision baseline cannot be paired with another baseline")
     if args.rotation_profile:
-        args.counts = args.counts or ([32768, 32769] if args.profile == "smoke" else list(ROTATIONS))
+        args.counts = args.counts or list(ROTATION_COUNTS[:2] if args.profile == "smoke" else ROTATION_COUNTS)
         if args.expected_rotations is None:
-            if not set(args.counts) <= ROTATIONS.keys():
+            if not set(args.counts).issubset(ROTATION_COUNTS):
                 parser.error("custom file counts require --expected-rotations")
-            args.expected_rotations = {count: ROTATIONS[count] for count in args.counts}
+            # Mixed fixtures interleave 1 KiB blobs in Git object order.
+            # If the budget can split a group, file count alone cannot
+            # predict where a variable-size group ends.
+            if args.content == "mixed":
+                backend = "local" if args.backend == "both" else args.backend
+                for size, budget in itertools.product(args.file_bytes, args.max_buffered_bytes):
+                    width = max(args.concurrency)
+                    if decode_group(backend, size, budget, width) != decode_group(backend, 1024, budget, width):
+                        parser.error("byte-limited mixed files require --expected-rotations")
+            # Keep the count-only report for single configurations. In a
+            # matrix the same count can require different numbers of writers.
+            if (args.backend != "both"
+                    and len(args.file_bytes) == len(args.max_buffered_bytes) == len(args.concurrency) == 1):
+                args.expected_rotations = {
+                    count: cold_rotations(count, args.backend, args.file_bytes[0],
+                                          args.max_buffered_bytes[0], args.concurrency[0])
+                    for count in args.counts
+                }
     elif args.counts is None:
         args.counts = ([63, 64, 65] if args.profile == "smoke" else
                        [63, 64, 65, 255, 256, 257, 509, 510, 511, 1022, 1023, 10000])
@@ -206,7 +244,7 @@ def main(argv=None):
                       import_memory_measurement="peak_rss_bytes is the resident high-water mark during each import, reset just before it",
                       expected_rotations=args.expected_rotations,
                       witness_policy="each probe declares its own; blob witnesses must match it exactly",
-                      spill_memory_objects=64, metadata_frontier=256,
+                      spill_memory_objects=64, metadata_frontier=FRONTIER,
                       repetitions=args.repetitions, timing="import only; fixture generation and exhaustive audits excluded"))
     with cpu_affinity(args.cpu_affinity), tempfile.TemporaryDirectory(prefix="casita-git-closure-benchmark-") as temporary:
         work = pathlib.Path(temporary)
@@ -224,6 +262,11 @@ def main(argv=None):
             matrix = itertools.product(counts, args.max_buffered_bytes, layouts, backends,
                                        args.file_bytes, args.concurrency, range(args.repetitions))
             for count, budget, packed, backend, file_bytes, concurrency, repetition in matrix:
+                expected_cold = None
+                if args.expected_rotations is not None:
+                    expected_cold = args.expected_rotations[count]
+                elif args.rotation_profile:
+                    expected_cold = cold_rotations(count, backend, file_bytes, budget, concurrency)
                 ordered = variants if repetition % 2 == 0 else list(reversed(variants))
                 for variant, executable in ordered:
                     env = {**os.environ, "CASITA_GIT_CLOSURE_FILES": str(count), "CASITA_GIT_CLOSURE_BYTES": str(budget),
@@ -259,12 +302,15 @@ def main(argv=None):
                                        and (type(row[resource]) is not int or row[resource] < 0)
                                        for resource in ("written_bytes", "writer_rotations"))):
                             raise common.BenchmarkError("wrong benchmark configuration or correctness gate")
-                        if args.expected_rotations is not None and variant == "candidate":
-                            wanted = args.expected_rotations[count] if row["operation"] == "cold" else 0
+                        if expected_cold is not None and variant == "candidate":
+                            wanted = expected_cold if row["operation"] == "cold" else 0
+                            row["expected_writer_rotations"] = wanted
                             if row.get("writer_rotations") != wanted:
                                 raise common.BenchmarkError(
                                     f"{row['operation']} import of {count} files rotated its writer "
-                                    f"{row.get('writer_rotations')!r} times, expected {wanted}")
+                                    f"{row.get('writer_rotations')!r} times, expected {wanted} "
+                                    f"(backend={backend}, concurrency={concurrency}, "
+                                    f"file_bytes={file_bytes}, max_buffered_bytes={budget})")
                         expected = {"cold": (count + 2, 0), "warm": (0, 1),
                                     "subtree-delta": (2, 1), "wide-delta": (2, count)}[row["operation"]]
                         if ((row.get("imported_objects"), row.get("reused_objects")) != expected
