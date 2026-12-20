@@ -1,6 +1,55 @@
-//! Blob manifest wire format and bounded chunk decompression.
+//! Blob manifest decoding, integrity diagnostics and bounded decompression.
+
+use crate::error::{RetryDisposition, wrapped_retry_disposition};
+use object_store::{ObjectMeta, ObjectStoreExt, path::Path};
+use std::{io, time::Duration};
 
 pub(super) use crate::wire::{decode_manifest, encode_manifest};
+
+pub(super) fn invalid(blob: crate::BlobId, reason: impl std::fmt::Display) -> io::Error {
+    io::Error::other(crate::blob::BlobIntegrityError::Manifest {
+        blob,
+        reason: reason.to_string(),
+    })
+}
+
+/// Range rejection on an empty object can surface as a generic store error.
+/// Avoid a second request for failures already known to be unrelated to size.
+#[cold]
+pub(super) fn may_be_empty(error: &object_store::Error) -> bool {
+    if wrapped_retry_disposition(error) != RetryDisposition::Unknown {
+        return false;
+    }
+    // S3 exposes transport errors, but object_store keeps the status of
+    // generic HTTP failures private. A 416 and a 503 can both reach HEAD.
+    #[cfg(feature = "s3")]
+    {
+        let mut cause: &dyn std::error::Error = error;
+        while let Some(source) = cause.source() {
+            if source.is::<object_store::client::HttpError>() {
+                return false;
+            }
+            cause = source;
+        }
+    }
+    true
+}
+
+// A HEAD has its own backend retry budget. Limit the additional wait for
+// optional evidence of damage, even if the original GET exhausted its retries.
+const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cold]
+pub(super) async fn diagnostic_head(
+    store: &super::ChunkedBlobStore,
+    path: &Path,
+) -> io::Result<ObjectMeta> {
+    tokio::time::timeout(DIAGNOSTIC_TIMEOUT, store.object_store.head(path))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "manifest HEAD timed out"))?
+        // A nested NotFound from a diagnostic must never invalidate a retained read.
+        .map_err(|error| io::Error::other(format!("cannot confirm manifest length: {error}")))
+}
 
 /// Zstd-decompress `compressed`, refusing output larger than `limit` bytes so
 /// a malformed or hostile chunk cannot inflate without bound.

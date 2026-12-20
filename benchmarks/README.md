@@ -2735,6 +2735,47 @@ cargo bench --no-default-features --features experimental --bench metadata_verif
 The [metadata buffer report](reports/2026-10-06-metadata-buffers/README.md)
 retains both orders and build and host provenance.
 
+## Verified manifest reads
+
+`verified_manifest_reads` opens and reads 64 prepared blobs through
+authenticated EOF per iteration, one at a time and 64 at a time, through
+`ChunkedBlobStore::open_verified`: the unscoped verified stream, built on
+`open_proof`. Scoped proof streams such as `Repository::open_verified` are not
+measured. Three backends: `memory-loose`, `local-packed` (a flushed local
+packed store) and `memory-get-1ms`, an in-memory store that simulates request
+latency by charging 1 ms per GET or HEAD. Fixture construction and output
+comparisons are outside timing; authentication is inside. Two groups run in
+`benchmark all`:
+
+- `verified_manifest_reads` builds blobs of 0, 1, 2, 63, 64 and 65 1 KiB
+  chunks: a real empty flat manifest, a single self-addressed chunk with no
+  manifest, and both sides of the 64-entry flat/page boundary. The
+  `-legacy-flat` cases rewrite manifests of 65, 256, 257, 320 and 321 chunks
+  flat, as older writers did: the one form whose rows do not all arrive with
+  the verified reader's single manifest request. They cover both sides of the
+  64-row probe window, of one 256-row batch counted from the first row, and of
+  one batch after the window. Each case checks that its manifest has the
+  intended physical form. `memory-get-1ms` runs 0, 1 and 2 chunks with both
+  reader counts, and the larger cases with 64 readers only.
+- `verified_bare_group_reads` stores single chunks of 1, 16,383, 16,384, 16,385
+  and 32,768 bytes, crossing the 16 KiB Bao group boundary, and checks each
+  has no manifest. `memory-get-1ms` runs only 16,384 and 16,385 bytes.
+
+Before timing, every `memory-loose` case counts the requests of one warmed
+verified read of its first blob: it reads the blob twice through a
+request-counting store, asserts both reads made the same requests, and prints
+the second read's manifest GETs, manifest HEADs and total request count.
+Only `memory-loose` is counted. The chunked-store tests assert the manifest
+request counts.
+
+```sh
+cargo bench -p casita --features native,experimental --bench verified_manifest_reads
+cargo bench -p casita --features native,experimental --bench verified_manifest_reads -- --test
+```
+
+The [paired results](reports/2026-12-17-verified-manifest-requests/README.md)
+include per-layout request counts, timings and the build inputs for both versions.
+
 ## Native Git import phase profiling
 
 `git-import-profile` runs the permanent `git-scale` many-object, delta-heavy,

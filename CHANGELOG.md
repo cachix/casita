@@ -160,6 +160,14 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   inserts into the live-payload, live-chunk, manifest, pinned-payload and stale
   inventories. This reduces disk jobs when inventories spill to temporary
   storage. Collection results are unchanged.
+- Verified streaming through `RetainedReader` and SSH proof serving now use one
+  manifest request for every layout the chunked store writes. Single-chunk
+  blobs previously required two manifest requests and flat manifests of 2 to
+  64 chunks required four. Longer legacy flat manifests reuse the first 64
+  rows. Scoped reads through `Repository::open_verified` keep their existing
+  request pattern.
+- Bounded metadata probes now reject responses whose returned range or byte
+  count disagrees with the requested prefix and reported object length.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
@@ -300,6 +308,11 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 - Successful collection no longer schedules a redundant pin-ledger read that
   could recreate a repository directory during teardown.
+
+- Retained verified reads now invalidate cached NAR associations when they
+  detect malformed flat manifests, including zero-byte objects, inconsistent
+  row counts and invalid stored chunk sizes. Backend failures that leave
+  manifest damage unconfirmed preserve cached associations.
 
 - Catalog synchronization preserves flushed and prepared payload changes across
   concurrent publication, retries, and cancellation. Readers capture a coherent
