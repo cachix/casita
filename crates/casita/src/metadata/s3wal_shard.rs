@@ -586,26 +586,6 @@ impl ObjectShardStorage {
         Ok(shard)
     }
 
-    /// A failed refresh preserves the cached prefix. Once fresh bytes
-    /// authenticate, their decode supersedes the cached result entirely.
-    async fn fetch_request<P: Projection>(
-        &self,
-        keys: &[&ObjectKey],
-        request: &mut ShardRequest<'_, P>,
-    ) -> LookupBatch<P> {
-        let shard = match self.fetch(request.reference).await {
-            Ok(shard) => shard,
-            Err(error) => return request.failed(error),
-        };
-        let found = request.decode(keys, &shard);
-        LookupBatch {
-            entries: found.entries,
-            error: found
-                .error
-                .map(|error| shard_corruption(request.reference, error)),
-        }
-    }
-
     pub(super) fn is_cached(&self, reference: &ObjectShardRef) -> bool {
         self.cache
             .lock()
@@ -683,8 +663,8 @@ impl ObjectShardStorage {
         for mut request in requests.into_values() {
             request.prune(&batch);
             if !request.slots.is_empty() {
-                let found = self.fetch_request(keys, &mut request).await;
-                request.scatter(found, &mut batch);
+                let fetched = self.fetch(request.reference).await;
+                request.scatter_fetch(keys, fetched, &mut batch);
             }
         }
         batch
@@ -740,20 +720,21 @@ impl ObjectShardStorage {
 
     /// Refill each available slot with a miss or refresh. The byte budget
     /// applies to declared transfer sizes, with one oversized shard allowed
-    /// when idle. Dropping this lookup drops all unfinished reads.
+    /// when idle. An error drops reads starting at or after its input slot.
+    /// Dropping the lookup drops all unfinished reads.
     async fn read_concurrently<'a, P: Projection>(
         &self,
         keys: &[&ObjectKey],
         requests: impl Iterator<Item = ShardRequest<'a, P>>,
         batch: &mut LookupBatch<P>,
     ) {
-        use futures::stream::{FuturesUnordered, StreamExt};
+        use std::task::Poll;
 
         const MAX_READS: usize = 4;
         const MAX_BYTES: u64 = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES;
 
         let mut queued = requests.peekable();
-        let mut active = FuturesUnordered::new();
+        let mut active = Vec::with_capacity(MAX_READS);
         let mut bytes = 0_u64;
         loop {
             while active.len() < MAX_READS {
@@ -769,19 +750,31 @@ impl ObjectShardStorage {
                 let mut request = queued.next().expect("peeked request");
                 request.prune(batch);
                 bytes += size;
-                active.push(async move {
-                    let found = self.fetch_request(keys, &mut request).await;
-                    (request, found)
-                });
+                let fetch = Box::pin(self.fetch(request.reference));
+                active.push((request, fetch));
             }
-            let Some((request, found)) = active.next().await else {
+            if active.is_empty() {
                 break;
-            };
+            }
+            // Keep each request beside its future so we can drop individual
+            // reads without waiting for them to wake. At most four are polled.
+            let (index, fetched) = std::future::poll_fn(|cx| {
+                for (index, (_, fetch)) in active.iter_mut().enumerate() {
+                    if let Poll::Ready(result) = fetch.as_mut().poll(cx) {
+                        return Poll::Ready((index, result));
+                    }
+                }
+                Poll::Pending
+            })
+            .await;
+            let (mut request, _) = active.remove(index);
             bytes -= request.reference.encoded_bytes;
-            request.scatter(found, batch);
-            if batch.entries.is_empty() {
-                // No earlier slot can supersede the error.
-                break;
+            let previous_len = batch.entries.len();
+            request.scatter_fetch(keys, fetched, batch);
+            if batch.entries.len() < previous_len {
+                // A later read may hold the store permit an earlier one needs.
+                active.retain(|(request, _)| request.slots[0] < batch.entries.len());
+                bytes = active.iter().map(|(r, _)| r.reference.encoded_bytes).sum();
             }
         }
     }
@@ -1898,6 +1891,29 @@ impl<P: Projection> ShardRequest<'_, P> {
                     .partition_point(|&slot| slot < batch.entries.len()),
             );
         }
+    }
+
+    /// A failed refresh preserves the cached prefix. Once fresh bytes
+    /// authenticate, their decode supersedes the cached result entirely.
+    fn scatter_fetch(
+        &mut self,
+        keys: &[&ObjectKey],
+        fetched: FetchResult,
+        batch: &mut LookupBatch<P>,
+    ) {
+        let found = match fetched {
+            Ok(shard) => {
+                let found = self.decode(keys, &shard);
+                LookupBatch {
+                    entries: found.entries,
+                    error: found
+                        .error
+                        .map(|error| shard_corruption(self.reference, error)),
+                }
+            }
+            Err(error) => self.failed(error),
+        };
+        self.scatter(found, batch);
     }
 
     fn scatter(&self, found: LookupBatch<P>, batch: &mut LookupBatch<P>) {

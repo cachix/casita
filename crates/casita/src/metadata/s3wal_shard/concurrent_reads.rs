@@ -159,6 +159,27 @@ async fn a_free_slot_is_reused_while_the_first_get_is_blocked() {
 }
 
 #[tokio::test]
+async fn a_known_error_cancels_reads_beyond_the_verified_prefix() {
+    let shards = [0, 1, 2].map(shard);
+    for [first, second] in [[0, 1], [1, 0]] {
+        let fixture = Fixture::new(&shards);
+        fixture.store(&shards[0]).await;
+        let mut lookup = Box::pin(fixture.lookup(&[0, 1, 2]));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        assert_eq!(fixture.control().pending(), 3);
+        assert!(fixture.finish(first, lookup.as_mut()).await.is_none());
+        let batch = fixture
+            .finish(second, lookup.as_mut())
+            .await
+            .expect("the blocked third read cannot change the result");
+        assert_eq!(batch.entries, [Some(record(0))]);
+        assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
+        assert_eq!(fixture.control().pending(), 1);
+        fixture.control().assert_cancelled();
+    }
+}
+
+#[tokio::test]
 async fn admission_bounds_declared_bytes_and_transfer_count() {
     let limit = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES;
     for (sizes, count) in [
@@ -215,6 +236,54 @@ async fn cancellation_drops_pending_gets_and_retains_verified_entries() {
 }
 
 #[tokio::test]
+async fn cancelling_a_later_read_frees_the_budget_for_a_queued_prefix() {
+    let shards = [0, 1, 2].map(shard);
+    let mut fixture = Fixture::new(&shards);
+    fixture.store(&shards[2]).await;
+    // Shards 0 and 1 fill the budget, but shard 2 answers the first input.
+    fixture.map.objects[0].encoded_bytes = 1;
+    fixture.map.objects[1].encoded_bytes = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES - 1;
+    let mut lookup = Box::pin(fixture.lookup(&[2, 0, 1]));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(fixture.control().pending(), 2);
+    assert!(fixture.finish(0, lookup.as_mut()).await.is_none());
+    let batch = fixture.finish(2, lookup.as_mut()).await.unwrap();
+    assert_eq!(batch.entries, [Some(record(2))]);
+    assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
+    fixture.control().assert_cancelled();
+}
+
+#[tokio::test]
+async fn cancelling_a_shared_read_lets_a_waiter_retry_while_the_prefix_is_blocked() {
+    let shards = [0, 1, 2].map(shard);
+    let fixture = Fixture::new(&shards);
+    fixture.store(&shards[0]).await;
+    fixture.store(&shards[2]).await;
+    let mut leader = Box::pin(fixture.lookup(&[0, 1, 2]));
+    assert!(futures::poll!(&mut leader).is_pending());
+
+    // The waiter shares the registry but can finish its own GET without a gate.
+    let mut reader = fixture.reader.clone();
+    reader.fetch_control = None;
+    let key = record(2);
+    let mut waiter = Box::pin(reader.lookup::<ObjectRecord>(&fixture.map, key.key()));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(reader.stats().get_requests, 3);
+
+    assert!(fixture.finish(1, leader.as_mut()).await.is_none());
+    let std::task::Poll::Ready(result) = futures::poll!(&mut waiter) else {
+        panic!("waiter still blocked on the cancelled download");
+    };
+    assert_eq!(result.unwrap(), Some(record(2)));
+    assert_eq!(reader.stats().get_requests, 4);
+    let batch = fixture.finish(0, leader.as_mut()).await.unwrap();
+    assert_eq!(batch.entries, [Some(record(0))]);
+    assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
+    fixture.control().assert_cancelled();
+    assert!(reader.pending.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn earliest_input_failure_wins_across_completion_orders() {
     let malformed = record(0).with_repeated_link(record(9).key().clone());
     let first =
@@ -223,19 +292,22 @@ async fn earliest_input_failure_wins_across_completion_orders() {
     for failures in [[0, 2], [2, 0]] {
         for order in [[0, 1], [1, 0]] {
             let fixture = Fixture::new(&shards);
-            // Shard 2 is missing from storage. Shard 8 is needed before
-            // either failure, but the final shard is always irrelevant.
-            for index in [0, 2, 3, 4] {
-                fixture.store(&shards[index]).await;
-            }
+            // Shard 2 is missing. Shard 8 precedes either failure in input
+            // order. The reads for 4 and 6 stay blocked until cancellation.
+            fixture.store(&shards[0]).await;
+            fixture.store(&shards[4]).await;
             let keys = [8, 1, 3, 1, failures[0], failures[1], 4, 6, 10];
             let mut lookup = Box::pin(fixture.lookup(&keys));
             assert!(futures::poll!(&mut lookup).is_pending());
             assert_eq!(fixture.control().pending(), 4);
-            for index in [order[0], order[1], 2, 3] {
-                assert!(fixture.finish(index, lookup.as_mut()).await.is_none());
+            assert!(fixture.finish(order[0], lookup.as_mut()).await.is_none());
+            // If record 0 already failed first in input order, the missing
+            // shard is irrelevant. The shard containing record 1 is always needed.
+            if order[0] == 1 || failures[0] == 2 {
+                assert!(fixture.finish(order[1], lookup.as_mut()).await.is_none());
             }
             let batch = fixture.finish(4, lookup.as_mut()).await.unwrap();
+            fixture.control().assert_cancelled();
             assert_eq!(
                 batch.entries,
                 [Some(record(8)), Some(record(1)), None, Some(record(1))]
@@ -303,6 +375,41 @@ async fn first_slot_failure_cancels_outstanding_reads() {
     assert!(batch.entries.is_empty());
     assert_eq!(fixture.reader.stats().get_requests, 4);
     fixture.control().assert_cancelled();
+}
+
+#[tokio::test(start_paused = true)]
+async fn limited_store_drops_later_reads_while_the_prefix_waits_for_a_permit() {
+    use object_store::{
+        limit::LimitStore,
+        memory::InMemory,
+        throttle::{ThrottleConfig, ThrottledStore},
+    };
+    use std::time::Duration;
+
+    let shards = [0, 1, 2, 3].map(shard);
+    for limit in [1, 2] {
+        let mut fixture = Fixture::new(&shards);
+        let config = ThrottleConfig {
+            wait_get_per_call: Duration::from_secs(1),
+            wait_get_per_byte: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let store = LimitStore::new(ThrottledStore::new(InMemory::new(), config), limit);
+        fixture.reader = ObjectShardStorage::new(Arc::new(store), "repo/state".into(), 0);
+        for shard in &shards[1..] {
+            fixture.store(shard).await;
+        }
+        fixture.map.objects[3].encoded_bytes += 1;
+
+        // Shard 0 is missing. Drop both slow reads so shard 3 can acquire a
+        // permit and report its length mismatch before reading the body.
+        let batch = tokio::time::timeout(Duration::from_secs(5), fixture.lookup(&[3, 0, 1, 2]))
+            .await
+            .expect("irrelevant reads held the permits needed by the first input");
+        assert!(batch.entries.is_empty());
+        assert!(matches!(batch.error, Some(MetadataError::Corruption(_))));
+        assert!(fixture.reader.pending.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
