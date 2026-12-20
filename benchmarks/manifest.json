@@ -1923,6 +1923,66 @@
       ]
     },
     {
+      "id": "s3wal-checkpoint-memory",
+      "suite_id": "state-and-publication",
+      "title": "s3wal decoded checkpoint records during traversal, sparse collection, witness recording and replay",
+      "boundaries": {"budget_mib": [8, 16, 32, 64], "four_shard_parents": [48, 511, 512, 513, 1024, 1025], "parent_shards": [3, 4], "order": ["ordered", "interleaved"], "witness_keys": [511, 512, 513], "links_per_parent": [1, 64]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-checkpoint-memory"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-checkpoint-replay",
+      "suite_id": "state-and-publication",
+      "title": "Apply decoded s3wal tails with new checkpoint-gap objects",
+      "boundaries": {"objects": [511, 512, 513], "links": [0, 8], "deltas": [1, 8], "encoded_bytes": [1048575, 1048576, 1048577]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-checkpoint-replay"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-checkpoint-traversal",
+      "suite_id": "state-and-publication",
+      "title": "s3wal checkpoint closure traversal, witness lookups and collection at batch and retention boundaries",
+      "boundaries": {"buffer_capacity_bytes_from_exact": [-1, 0], "walk_widths": [511, 512, 513, 8192], "witness_keys": [511, 512, 513], "links_per_parent": [1, 64], "retained_objects": [1023, 1024, 1025, 2047, 2048, 2049]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-checkpoint-traversal"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-publication-checkpoints",
+      "suite_id": "state-and-publication",
+      "title": "s3wal publication of new, republished and rooted objects after checkpoints of 511/512/513 blobs and of 512-, 8,080-, 8,081-, 8,192- and 131,072-blob corpora",
+      "boundaries": {"batch_sizes": [511, 512, 513], "checkpoint_corpora": [512, 8080, 8081, 8192, 131072], "handles": ["warm", "reopened"]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-publication-checkpoints"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
       "id": "raw-blob-closures",
       "suite_id": "state-and-publication",
       "title": "Raw blob publication without stored closure witnesses",

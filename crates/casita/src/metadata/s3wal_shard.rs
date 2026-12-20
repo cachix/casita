@@ -2,12 +2,14 @@
 //!
 //! Object and named-root shards preserve canonical order so complete
 //! inventories can concatenate them without a global merge. Object shards
-//! contain authenticated blocks and a compact trailing directory; a point
-//! lookup routes map -> shard -> block and decodes at most
-//! [`OBJECT_BLOCK_ENTRIES`] records.
+//! contain authenticated blocks and a compact trailing directory; a lookup
+//! routes map -> shard -> block. Each fetch authenticates the whole shard.
+//! Every read checks the directory and each selected block, including cache
+//! hits. Only the requested fields of matching records are decoded.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,9 +19,15 @@ use object_store::{
     Error as StorageError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path,
 };
 
+use super::closure::{ClosureWitness, WitnessedClosureRecord};
 use crate::Digest;
 use crate::metadata::MetadataError;
-use crate::object::{ObjectKey, ObjectRecord, RootName, RootRecord};
+use crate::object::{BorrowedObjectKey, ObjectKey, ObjectRecord, RootName, RootRecord};
+
+#[cfg(test)]
+pub(super) mod decoded_records;
+#[cfg(test)]
+use decoded_records::DecodedRecordTracker;
 
 const MAP_MAGIC_V1: &[u8; 8] = b"casism01";
 const SHARD_MAGIC_V1: &[u8; 8] = b"casis001";
@@ -33,7 +41,7 @@ const SHARD_DOMAIN: &[u8] = b"casita logical object shard v1\0";
 const ROOT_SHARD_DOMAIN: &[u8] = b"casita logical root shard v1\0";
 const BARRIER_MAGIC_V1: &[u8; 8] = b"casigc01";
 const BARRIER_DOMAIN: &[u8] = b"casita logical shard publication barrier v1\0";
-const OBJECT_BLOCK_ENTRIES: usize = 512;
+pub(super) const OBJECT_BLOCK_ENTRIES: usize = 512;
 const DIGEST_BYTES: usize = 32;
 const TRAILER_BYTES: usize = 8 + 8 + 8 + DIGEST_BYTES;
 pub(super) const DEFAULT_OBJECT_SHARD_TARGET_BYTES: u64 = 8 * 1024 * 1024;
@@ -167,8 +175,46 @@ pub(super) struct MetadataDeletionPause {
 struct ShardCache {
     capacity: usize,
     bytes: usize,
-    values: BTreeMap<Digest, Arc<Vec<u8>>>,
+    values: BTreeMap<Digest, Arc<Bytes>>,
     recency: VecDeque<Digest>,
+}
+
+/// Retain a single response buffer directly. For streamed responses, check
+/// every chunk before appending so a bad body cannot grow past the shard size.
+async fn read_shard_body(
+    object: object_store::GetResult,
+    path: &str,
+    expected: u64,
+) -> Result<Bytes, MetadataError> {
+    let invalid = || {
+        MetadataError::Corruption(format!(
+            "invalid logical shard length at {path}, expected {expected} bytes"
+        ))
+    };
+    let backend = |error| MetadataError::Backend(format!("read logical shard {path}: {error}"));
+    if !(1..=MAX_OBJECT_SHARD_BYTES as u64).contains(&expected)
+        || object.meta.size != expected
+        || object.range != (0..expected)
+    {
+        return Err(invalid());
+    }
+    let object_store::GetResultPayload::Stream(chunks) = object.payload else {
+        // Local files support a single bounded range read.
+        return object.bytes().await.map_err(backend);
+    };
+    let mut remaining = expected;
+    let bounded = chunks.map(|chunk| {
+        let bytes = chunk.map_err(backend)?;
+        remaining = remaining
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(invalid)?;
+        Ok::<_, MetadataError>(bytes)
+    });
+    let bytes = object_store::collect_bytes(bounded, Some(expected)).await?;
+    if remaining != 0 {
+        return Err(invalid());
+    }
+    Ok(bytes)
 }
 
 // Listed keys and pin resources already contain the literal repository
@@ -445,26 +491,113 @@ impl ObjectShardStorage {
         }
     }
 
-    pub(super) async fn lookup(
+    pub(super) async fn lookup<P: Projection>(
         &self,
         map: &StateShardMap,
         key: &ObjectKey,
-    ) -> Result<Option<(ObjectRecord, bool, u64)>, MetadataError> {
+    ) -> Result<Option<P>, MetadataError> {
         let Some(reference) = map.object_shard(key) else {
             return Ok(None);
         };
-        let bytes = self.get(reference).await?;
-        lookup_verified_object_shard(bytes.as_slice(), reference, key)
-            .map_err(|error| shard_corruption(reference, error))
+        self.read_checked(reference, |shard| {
+            lookup_verified_object_shard(shard, reference, key)
+        })
+        .await
+    }
+
+    /// Read each routed shard once. A failed shard only invalidates results
+    /// from its first affected input slot onward, regardless of read order.
+    pub(super) async fn lookup_batch<P: Projection>(
+        &self,
+        map: &StateShardMap,
+        keys: &[&ObjectKey],
+    ) -> LookupBatch<P> {
+        if let [key] = keys {
+            return match self.lookup::<P>(map, key).await {
+                Ok(entry) => LookupBatch::complete(vec![entry]),
+                Err(error) => LookupBatch::failed(error),
+            };
+        }
+        let mut batch = LookupBatch::complete(vec![None; keys.len()]);
+        let mut requests = BTreeMap::<&ObjectKey, ShardRequest<'_>>::new();
+        for (slot, key) in keys.iter().enumerate() {
+            if let Some(reference) = map.object_shard(key) {
+                requests
+                    .entry(&reference.first)
+                    .or_insert_with(|| ShardRequest {
+                        reference,
+                        slots: Vec::new(),
+                    })
+                    .slots
+                    .push(slot);
+            }
+        }
+        for ShardRequest { reference, slots } in requests.into_values() {
+            let slots = &slots[..slots.partition_point(|&slot| slot < batch.entries.len())];
+            if slots.is_empty() {
+                continue;
+            }
+            let requested = slots.iter().map(|slot| keys[*slot]).collect::<Vec<_>>();
+            // Keep the checked prefix if a refresh fails before decoding.
+            // A fresh decode supersedes the cached result in its entirety.
+            let mut prefix = Vec::new();
+            let stored = self
+                .read_checked(reference, |shard| {
+                    prefix = Vec::new();
+                    let decoded =
+                        lookup_verified_object_shard_batch::<P>(shard, reference, &requested);
+                    match decoded.error {
+                        Some(error) => {
+                            prefix = decoded.entries;
+                            Err(error)
+                        }
+                        None => Ok(decoded.entries),
+                    }
+                })
+                .await;
+            let entries = match stored {
+                Ok(entries) => entries,
+                Err(error) => {
+                    batch.fail_at(slots[prefix.len()], error);
+                    prefix
+                }
+            };
+            for (&slot, entry) in slots.iter().zip(entries) {
+                batch.entries[slot] = entry;
+            }
+        }
+        batch
     }
 
     pub(super) async fn read(
         &self,
         reference: &ObjectShardRef,
-    ) -> Result<Vec<(ObjectRecord, bool, u64)>, MetadataError> {
-        let bytes = self.get(reference).await?;
-        decode_verified_object_shard(bytes.as_slice(), reference)
-            .map_err(|error| shard_corruption(reference, error))
+    ) -> Result<Vec<StoredObject>, MetadataError> {
+        self.read_checked(reference, |shard| {
+            decode_verified_object_shard(shard, reference)
+        })
+        .await
+    }
+
+    /// Retry a failed cache read once against authenticated storage bytes.
+    async fn read_checked<T>(
+        &self,
+        reference: &ObjectShardRef,
+        mut decode: impl FnMut(&VerifiedObjectShard) -> io::Result<T>,
+    ) -> Result<T, MetadataError> {
+        if let Some(bytes) = self.cached(reference)? {
+            if let Ok(entries) = VerifiedObjectShard::cached(bytes.clone(), reference)
+                .and_then(|shard| decode(&shard))
+            {
+                self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(entries);
+            }
+            self.cache
+                .lock()
+                .map_err(|_| MetadataError::Poisoned)?
+                .evict(reference.digest, &bytes);
+        }
+        decode(&self.fetch(reference).await?).map_err(|error| shard_corruption(reference, error))
     }
 
     pub(super) async fn lookup_root(
@@ -476,7 +609,7 @@ impl ObjectShardStorage {
             return Ok(None);
         };
         let bytes = self.get_root(reference).await?;
-        lookup_verified_root_shard(bytes.as_slice(), reference, name)
+        lookup_verified_root_shard(&bytes, reference, name)
             .map_err(|error| root_shard_corruption(reference, error))
     }
 
@@ -485,8 +618,41 @@ impl ObjectShardStorage {
         reference: &RootShardRef,
     ) -> Result<Vec<RootRecord>, MetadataError> {
         let bytes = self.get_root(reference).await?;
-        decode_verified_root_shard(bytes.as_slice(), reference)
+        decode_verified_root_shard(&bytes, reference)
             .map_err(|error| root_shard_corruption(reference, error))
+    }
+
+    #[cfg(test)]
+    pub(super) fn damage_cached_birth(&self, shard: &EncodedObjectShard) -> EncodedObjectShard {
+        let mut bytes = shard.bytes.to_vec();
+        let last_birth = encoded_directory(&bytes).unwrap().offset as usize - 8;
+        bytes[last_birth] ^= 1;
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(shard.reference.digest, Arc::new(bytes.clone().into()));
+        EncodedObjectShard {
+            reference: shard.reference.clone(),
+            bytes: bytes.into(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn damage_cached_validation(&self, reference: &ObjectShardRef) {
+        let shard =
+            VerifiedObjectShard::cached(self.cached(reference).unwrap().unwrap(), reference)
+                .unwrap();
+        let blocks = decode_block_directory(&shard, reference).unwrap();
+        let first = &blocks[0];
+        let view = first.view(&shard).unwrap();
+        let end = (first.offset + first.encoded_bytes) as usize;
+        let at = end - view.birth_generations.map_or(0, <[u8]>::len) - view.validated.len();
+        let mut bytes = shard.bytes().to_vec();
+        bytes[at] ^= 1;
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(reference.digest, Arc::new(bytes.into()));
     }
 
     pub(super) async fn put(&self, shard: &EncodedObjectShard) -> Result<(), MetadataError> {
@@ -506,7 +672,7 @@ impl ObjectShardStorage {
                 self.cache
                     .lock()
                     .map_err(|_| MetadataError::Poisoned)?
-                    .insert(shard.reference.digest, Arc::new(shard.bytes.to_vec()));
+                    .insert(shard.reference.digest, Arc::new(shard.bytes.clone()));
                 Ok(())
             }
             Err(error) => Err(MetadataError::Backend(format!(
@@ -532,7 +698,7 @@ impl ObjectShardStorage {
                 self.cache
                     .lock()
                     .map_err(|_| MetadataError::Poisoned)?
-                    .insert(shard.reference.digest, Arc::new(shard.bytes.to_vec()));
+                    .insert(shard.reference.digest, Arc::new(shard.bytes.clone()));
                 Ok(())
             }
             Err(error) => Err(MetadataError::Backend(format!(
@@ -541,39 +707,46 @@ impl ObjectShardStorage {
         }
     }
 
-    async fn shard_bytes(&self, path: &str) -> object_store::Result<Arc<Vec<u8>>> {
-        let object = self.storage.get(&Path::parse(path)?).await?;
-        Ok(Arc::new(object.bytes().await?.to_vec()))
+    async fn shard_bytes(&self, path: &str, expected: u64) -> Result<Arc<Bytes>, MetadataError> {
+        let backend = |error| MetadataError::Backend(format!("read logical shard {path}: {error}"));
+        let object = self
+            .storage
+            .get(&shard_location(path)?)
+            .await
+            .map_err(backend)?;
+        read_shard_body(object, path, expected).await.map(Arc::new)
     }
 
-    async fn get(&self, reference: &ObjectShardRef) -> Result<Arc<Vec<u8>>, MetadataError> {
-        if let Some(bytes) = self
+    /// The cached copy of the shard, if any, without counting a hit.
+    fn cached(&self, reference: &ObjectShardRef) -> Result<Option<Arc<Bytes>>, MetadataError> {
+        Ok(self
             .cache
             .lock()
             .map_err(|_| MetadataError::Poisoned)?
-            .get(reference.digest)
-        {
-            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(bytes);
-        }
+            .get(reference.digest))
+    }
+
+    /// Fetch the shard from storage, verify it as a whole and cache it.
+    async fn fetch(
+        &self,
+        reference: &ObjectShardRef,
+    ) -> Result<VerifiedObjectShard, MetadataError> {
         let path = self.path(reference.digest);
         self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-        let bytes = self.shard_bytes(&path).await.map_err(|error| {
-            MetadataError::Backend(format!("read logical object shard {path}: {error}"))
-        })?;
+        let bytes = self.shard_bytes(&path, reference.encoded_bytes).await?;
         self.metrics
             .get_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        verify_object_shard(bytes.as_slice(), reference)
+        let shard = VerifiedObjectShard::verify(bytes, reference)
             .map_err(|error| shard_corruption(reference, error))?;
         self.cache
             .lock()
             .map_err(|_| MetadataError::Poisoned)?
-            .insert(reference.digest, bytes.clone());
-        Ok(bytes)
+            .insert(reference.digest, shard.0.clone());
+        Ok(shard)
     }
 
-    async fn get_root(&self, reference: &RootShardRef) -> Result<Arc<Vec<u8>>, MetadataError> {
+    async fn get_root(&self, reference: &RootShardRef) -> Result<Arc<Bytes>, MetadataError> {
         if let Some(bytes) = self
             .cache
             .lock()
@@ -585,13 +758,11 @@ impl ObjectShardStorage {
         }
         let path = self.root_path(reference.digest);
         self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
-        let bytes = self.shard_bytes(&path).await.map_err(|error| {
-            MetadataError::Backend(format!("read logical root shard {path}: {error}"))
-        })?;
+        let bytes = self.shard_bytes(&path, reference.encoded_bytes).await?;
         self.metrics
             .get_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        verify_root_shard(bytes.as_slice(), reference)
+        verify_root_shard(&bytes, reference)
             .map_err(|error| root_shard_corruption(reference, error))?;
         self.cache
             .lock()
@@ -824,13 +995,13 @@ impl ShardCache {
         }
     }
 
-    fn get(&mut self, digest: Digest) -> Option<Arc<Vec<u8>>> {
+    fn get(&mut self, digest: Digest) -> Option<Arc<Bytes>> {
         let value = self.values.get(&digest)?.clone();
         self.touch(digest);
         Some(value)
     }
 
-    fn insert(&mut self, digest: Digest, bytes: Arc<Vec<u8>>) {
+    fn insert(&mut self, digest: Digest, bytes: Arc<Bytes>) {
         if bytes.len() > self.capacity {
             return;
         }
@@ -846,6 +1017,19 @@ impl ShardCache {
             if let Some(removed) = self.values.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(removed.len());
             }
+        }
+    }
+
+    /// Drop `digest` if it still maps to `bytes`, which failed verification.
+    fn evict(&mut self, digest: Digest, bytes: &Arc<Bytes>) {
+        if self
+            .values
+            .get(&digest)
+            .is_some_and(|current| Arc::ptr_eq(current, bytes))
+        {
+            self.values.remove(&digest);
+            self.bytes = self.bytes.saturating_sub(bytes.len());
+            self.recency.retain(|candidate| *candidate != digest);
         }
     }
 
@@ -932,6 +1116,20 @@ impl StateShardMap {
         self.roots.get(at).filter(|shard| shard.first <= *name)
     }
 
+    /// Each object shard encodes its entries in blocks of
+    /// [`OBJECT_BLOCK_ENTRIES`], the last possibly partial.
+    #[cfg(test)]
+    pub(super) fn object_blocks(&self) -> usize {
+        self.objects
+            .iter()
+            .map(|shard| {
+                usize::try_from(shard.entries)
+                    .expect("a decoded shard's entries fit in memory")
+                    .div_ceil(OBJECT_BLOCK_ENTRIES)
+            })
+            .sum()
+    }
+
     fn validate(&self) -> io::Result<()> {
         if self.objects.len() > MAX_SHARD_REFS {
             return Err(io::Error::other("too many logical object shard references"));
@@ -943,7 +1141,7 @@ impl StateShardMap {
             if shard.first > shard.last
                 || shard.entries == 0
                 || shard.validated > shard.entries
-                || shard.encoded_bytes == 0
+                || !(1..=MAX_OBJECT_SHARD_BYTES as u64).contains(&shard.encoded_bytes)
                 || previous.as_ref().is_some_and(|last| last >= &shard.first)
             {
                 return Err(io::Error::other("invalid logical object shard reference"));
@@ -966,7 +1164,7 @@ impl StateShardMap {
         for shard in &self.roots {
             if shard.first > shard.last
                 || shard.entries == 0
-                || shard.encoded_bytes == 0
+                || !(1..=MAX_OBJECT_SHARD_BYTES as u64).contains(&shard.encoded_bytes)
                 || previous.as_ref().is_some_and(|last| last >= &shard.first)
             {
                 return Err(io::Error::other("invalid logical root shard reference"));
@@ -1087,16 +1285,104 @@ pub(super) fn decode_state_shard_map(bytes: &[u8]) -> io::Result<StateShardMap> 
     Ok(map)
 }
 
-pub(super) fn encode_object_shard(
-    entries: &[(ObjectRecord, bool, u64)],
-) -> io::Result<EncodedObjectShard> {
+/// Decode only the fields requested by this lookup.
+pub(super) trait Projection: Clone {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self>;
+}
+
+impl Projection for ObjectRecord {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        block.record(at)
+    }
+}
+
+impl Projection for ClosureWitness {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        Ok(block.witness(at))
+    }
+}
+
+/// A witness whose record was structurally checked before updating state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CheckedClosureWitness {
+    pub(super) witness: ClosureWitness,
+}
+
+impl Projection for CheckedClosureWitness {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        ObjectRecord::validate_encoded(block.records[at].bytes).map_err(io::Error::other)?;
+        Ok(Self {
+            witness: block.witness(at),
+        })
+    }
+}
+
+impl Projection for WitnessedClosureRecord {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        Ok(Self {
+            record: block.record(at)?,
+            witness: block.witness(at),
+        })
+    }
+}
+
+impl Projection for StoredObject {
+    fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
+        block.entry(at)
+    }
+}
+
+/// An object record as a s3wal checkpoint shard or state stores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StoredObject {
+    pub(super) record: ObjectRecord,
+    /// The object's closure has a stored validation witness.
+    pub(super) witness: ClosureWitness,
+    /// The generation that first committed this object in its current
+    /// lifetime. Republishing the same record leaves it unchanged, and
+    /// checkpoints, compaction and collection preserve it.
+    pub(super) birth_generation: u64,
+}
+
+impl StoredObject {
+    /// Add a validation witness recorded after this object was stored.
+    pub(super) fn with_witness(mut self, witness: ClosureWitness) -> Self {
+        self.witness = self.witness.merge(witness);
+        self
+    }
+}
+
+#[cfg(test)]
+impl StoredObject {
+    /// An object without a validation witness, born at generation 0.
+    pub(super) fn unvalidated(record: ObjectRecord) -> Self {
+        Self {
+            record,
+            witness: ClosureWitness::Absent,
+            birth_generation: 0,
+        }
+    }
+
+    /// This object, first committed at `birth_generation`.
+    pub(super) fn born_at(mut self, birth_generation: u64) -> Self {
+        self.birth_generation = birth_generation;
+        self
+    }
+
+    /// This object with a validation witness.
+    pub(super) fn witnessed(self) -> Self {
+        self.with_witness(ClosureWitness::Recorded)
+    }
+}
+
+pub(super) fn encode_object_shard(entries: &[StoredObject]) -> io::Result<EncodedObjectShard> {
     if entries.is_empty() {
         return Err(io::Error::other(
             "refusing to encode an empty logical object shard",
         ));
     }
     for pair in entries.windows(2) {
-        if pair[0].0.key() >= pair[1].0.key() {
+        if pair[0].record.key() >= pair[1].record.key() {
             return Err(io::Error::other(
                 "logical object shard records are not strictly ordered",
             ));
@@ -1109,8 +1395,8 @@ pub(super) fn encode_object_shard(
         let block = encode_object_block(chunk);
         let digest = Digest::from(blake3::hash(&block));
         blocks.push(ObjectBlockRef {
-            first: chunk.first().expect("nonempty block").0.key().clone(),
-            last: chunk.last().expect("nonempty block").0.key().clone(),
+            first: chunk.first().expect("nonempty block").record.key().clone(),
+            last: chunk.last().expect("nonempty block").record.key().clone(),
             offset,
             encoded_bytes: block.len() as u64,
             digest,
@@ -1138,12 +1424,17 @@ pub(super) fn encode_object_shard(
     let digest = Digest::from(blake3::hash(&encoded));
     let validated = entries
         .iter()
-        .filter(|(_, validated, _)| *validated)
+        .filter(|entry| entry.witness.is_recorded())
         .count() as u64;
     Ok(EncodedObjectShard {
         reference: ObjectShardRef {
-            first: entries.first().expect("nonempty shard").0.key().clone(),
-            last: entries.last().expect("nonempty shard").0.key().clone(),
+            first: entries
+                .first()
+                .expect("nonempty shard")
+                .record
+                .key()
+                .clone(),
+            last: entries.last().expect("nonempty shard").record.key().clone(),
             digest,
             entries: entries.len() as u64,
             validated,
@@ -1279,72 +1570,235 @@ fn verify_root_shard(bytes: &[u8], reference: &RootShardRef) -> io::Result<()> {
     Ok(())
 }
 
+/// Blocks to check for a key inside the verified directory's outer bounds.
+/// In a gap, either neighbor could hide the key behind a narrowed range.
+fn candidate_blocks(blocks: &[ObjectBlockRef], key: &ObjectKey) -> Range<usize> {
+    let at = blocks.partition_point(|block| block.last < *key);
+    if blocks[at].first > *key {
+        at - 1..at + 1
+    } else {
+        at..at + 1
+    }
+}
+
 #[cfg(test)]
 pub(super) fn lookup_object_shard(
     bytes: &[u8],
     reference: &ObjectShardRef,
     key: &ObjectKey,
-) -> io::Result<Option<(ObjectRecord, bool, u64)>> {
-    verify_object_shard(bytes, reference)?;
-    lookup_verified_object_shard(bytes, reference, key)
+) -> io::Result<Option<StoredObject>> {
+    let shard = VerifiedObjectShard::verify(Arc::new(Bytes::copy_from_slice(bytes)), reference)?;
+    lookup_verified_object_shard(&shard, reference, key)
 }
 
-fn lookup_verified_object_shard(
-    bytes: &[u8],
+fn lookup_verified_object_shard<P: Projection>(
+    shard: &VerifiedObjectShard,
     reference: &ObjectShardRef,
     key: &ObjectKey,
-) -> io::Result<Option<(ObjectRecord, bool, u64)>> {
+) -> io::Result<Option<P>> {
     if key < &reference.first || key > &reference.last {
         return Ok(None);
     }
-    let blocks = decode_block_directory(bytes)?;
-    let at = blocks.partition_point(|block| block.last < *key);
-    let Some(block) = blocks.get(at).filter(|block| block.first <= *key) else {
-        return Ok(None);
-    };
-    let encoded = exact_range(bytes, block.offset, block.encoded_bytes)?;
-    if Digest::from(blake3::hash(encoded)) != block.digest {
-        return Err(io::Error::other("logical object block checksum mismatch"));
+    let blocks = decode_block_directory(shard, reference)?;
+    for index in candidate_blocks(&blocks, key) {
+        let view = blocks[index].view(shard)?;
+        if let Some(at) = view.find(key) {
+            return P::from_block(&view, at).map(Some);
+        }
     }
-    lookup_object_block(encoded, key)
+    Ok(None)
+}
+
+/// The complete input-ordered results, or a verified prefix followed by the
+/// original read error. A miss in the prefix is distinct from a failed read.
+pub(super) struct LookupBatch<P, E = MetadataError> {
+    pub(super) entries: Vec<Option<P>>,
+    pub(super) error: Option<E>,
+}
+
+impl<P, E> LookupBatch<P, E> {
+    pub(super) fn complete(entries: Vec<Option<P>>) -> Self {
+        Self {
+            entries,
+            error: None,
+        }
+    }
+
+    pub(super) fn fail_at(&mut self, slot: usize, error: E) {
+        self.entries.truncate(slot);
+        self.error = Some(error);
+    }
+
+    fn failed(error: E) -> Self {
+        Self {
+            entries: Vec::new(),
+            error: Some(error),
+        }
+    }
+
+    pub(super) fn into_entries(self) -> Result<Vec<Option<P>>, E> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.entries),
+        }
+    }
+
+    pub(super) fn into_results(self) -> impl Iterator<Item = Result<Option<P>, E>> {
+        self.entries.into_iter().map(Ok).chain(self.error.map(Err))
+    }
+
+    /// Keep the terminal miss so the caller can report its parent. A
+    /// previously encountered error belonged to a later input slot.
+    pub(super) fn missing_at(&mut self, slot: usize) {
+        self.entries.truncate(slot + 1);
+        self.error = None;
+    }
+}
+
+/// The requests one routed object shard answers in a batch lookup.
+struct ShardRequest<'a> {
+    reference: &'a ObjectShardRef,
+    /// The result slots of the keys routed to this shard.
+    slots: Vec<usize>,
+}
+
+/// A requested key found in an object block.
+struct BlockHit {
+    /// The index of its record in the block.
+    record: usize,
+    /// The result slot it fills.
+    slot: usize,
+}
+
+fn lookup_verified_object_shard_batch<P: Projection>(
+    shard: &VerifiedObjectShard,
+    reference: &ObjectShardRef,
+    keys: &[&ObjectKey],
+) -> LookupBatch<P, io::Error> {
+    let blocks = match decode_block_directory(shard, reference) {
+        Ok(blocks) => blocks,
+        Err(error) => return LookupBatch::failed(error),
+    };
+    let mut found = LookupBatch::complete(vec![None; keys.len()]);
+    // One bucket per directory entry. Only touched blocks allocate slots.
+    let mut slots_by_block = vec![Vec::new(); blocks.len()];
+    for (slot, key) in keys.iter().enumerate() {
+        if *key < &reference.first || *key > &reference.last {
+            continue;
+        }
+        for slots in &mut slots_by_block[candidate_blocks(&blocks, key)] {
+            slots.push(slot);
+        }
+    }
+    for (block_index, slots) in slots_by_block.into_iter().enumerate() {
+        let Some(&first) = slots.first() else {
+            continue;
+        };
+        if first >= found.entries.len() {
+            continue;
+        }
+        let block = match blocks[block_index].view(shard) {
+            Ok(block) => block,
+            Err(error) => {
+                found.fail_at(first, error);
+                continue;
+            }
+        };
+        let mut hits = slots
+            .into_iter()
+            .filter_map(|slot| {
+                block
+                    .find(keys[slot])
+                    .map(|record| BlockHit { record, slot })
+            })
+            .collect::<Vec<_>>();
+        // Decode each found record once; a key requested more than once
+        // shares its decoding.
+        hits.sort_unstable_by_key(|hit| hit.record);
+        for same_record in hits.chunk_by(|left, right| left.record == right.record) {
+            // Blocks and records are decoded in key order. An earlier input
+            // slot can still supersede a failure from a previous record.
+            let end = found.entries.len();
+            let mut hits = same_record.iter().filter(|hit| hit.slot < end);
+            let Some(first) = hits.next() else { continue };
+            match P::from_block(&block, first.record) {
+                Ok(stored) => {
+                    for hit in hits {
+                        found.entries[hit.slot] = Some(stored.clone());
+                    }
+                    found.entries[first.slot] = Some(stored);
+                }
+                Err(error) => {
+                    let earliest = hits.fold(first.slot, |slot, hit| slot.min(hit.slot));
+                    found.fail_at(earliest, error);
+                }
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]
 pub(super) fn decode_object_shard(
     bytes: &[u8],
     reference: &ObjectShardRef,
-) -> io::Result<Vec<(ObjectRecord, bool, u64)>> {
-    verify_object_shard(bytes, reference)?;
-    decode_verified_object_shard(bytes, reference)
+) -> io::Result<Vec<StoredObject>> {
+    let shard = VerifiedObjectShard::verify(Arc::new(Bytes::copy_from_slice(bytes)), reference)?;
+    decode_verified_object_shard(&shard, reference)
 }
 
 fn decode_verified_object_shard(
-    bytes: &[u8],
+    shard: &VerifiedObjectShard,
     reference: &ObjectShardRef,
-) -> io::Result<Vec<(ObjectRecord, bool, u64)>> {
-    let blocks = decode_block_directory(bytes)?;
+) -> io::Result<Vec<StoredObject>> {
+    let blocks = decode_block_directory(shard, reference)?;
     let capacity = usize::try_from(reference.entries)
         .map_err(|_| io::Error::other("logical object count overflows usize"))?;
     let mut entries = Vec::with_capacity(capacity);
     for block in blocks {
-        let encoded = exact_range(bytes, block.offset, block.encoded_bytes)?;
-        if Digest::from(blake3::hash(encoded)) != block.digest {
-            return Err(io::Error::other("logical object block checksum mismatch"));
+        let view = block.view(shard)?;
+        for at in 0..view.records.len() {
+            entries.push(view.entry(at)?);
         }
-        entries.extend(decode_object_block(encoded)?);
     }
     if entries.len() as u64 != reference.entries
         || entries
             .iter()
-            .filter(|(_, validated, _)| *validated)
+            .filter(|entry| entry.witness.is_recorded())
             .count() as u64
             != reference.validated
-        || entries.first().map(|entry| entry.0.key()) != Some(&reference.first)
-        || entries.last().map(|entry| entry.0.key()) != Some(&reference.last)
     {
         return Err(io::Error::other("logical object shard metadata mismatch"));
     }
     Ok(entries)
+}
+
+/// Object-shard bytes verified against their content address on fetch or
+/// encoded by this process. Every read separately checks the parts it uses.
+#[derive(Clone)]
+struct VerifiedObjectShard(Arc<Bytes>);
+
+impl VerifiedObjectShard {
+    fn verify(bytes: Arc<Bytes>, reference: &ObjectShardRef) -> io::Result<Self> {
+        verify_object_shard(&bytes, reference)?;
+        Ok(Self(bytes))
+    }
+
+    /// The cache holds only bytes verified, or encoded, under the BLAKE3
+    /// digest they are keyed by, but holds root shards too. Recheck what
+    /// distinguishes an object shard of this reference.
+    fn cached(bytes: Arc<Bytes>, reference: &ObjectShardRef) -> io::Result<Self> {
+        if !bytes.starts_with(SHARD_MAGIC_V1) || bytes.len() as u64 != reference.encoded_bytes {
+            return Err(io::Error::other(
+                "cached logical object shard does not match its reference",
+            ));
+        }
+        Ok(Self(bytes))
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 fn verify_object_shard(bytes: &[u8], reference: &ObjectShardRef) -> io::Result<()> {
@@ -1363,89 +1817,159 @@ fn verify_object_shard(bytes: &[u8], reference: &ObjectShardRef) -> io::Result<(
     Ok(())
 }
 
-fn encode_object_block(entries: &[(ObjectRecord, bool, u64)]) -> Vec<u8> {
+fn encode_object_block(entries: &[StoredObject]) -> Vec<u8> {
     let mut encoded = Vec::new();
     encoded.extend_from_slice(BLOCK_MAGIC_V2);
     encoded.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-    for (record, _, _) in entries {
-        put_bytes(&mut encoded, &record.encode());
+    for entry in entries {
+        put_bytes(&mut encoded, &entry.record.encode());
     }
     let mut validated = vec![0_u8; entries.len().div_ceil(8)];
-    for (index, (_, is_validated, _)) in entries.iter().enumerate() {
-        if *is_validated {
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.witness.is_recorded() {
             validated[index / 8] |= 1 << (index % 8);
         }
     }
     encoded.extend_from_slice(&validated);
-    for (_, _, generation) in entries {
-        encoded.extend_from_slice(&generation.to_le_bytes());
+    for entry in entries {
+        encoded.extend_from_slice(&entry.birth_generation.to_le_bytes());
     }
     encoded
 }
 
-fn lookup_object_block(
-    bytes: &[u8],
-    key: &ObjectKey,
-) -> io::Result<Option<(ObjectRecord, bool, u64)>> {
-    for (record, validated, generation) in decode_object_block(bytes)? {
-        match record.key().cmp(key) {
-            std::cmp::Ordering::Less => {}
-            std::cmp::Ordering::Equal => return Ok(Some((record, validated, generation))),
-            std::cmp::Ordering::Greater => return Ok(None),
-        }
-    }
-    Ok(None)
+#[cfg(test)]
+fn lookup_object_block(bytes: &[u8], key: &ObjectKey) -> io::Result<Option<StoredObject>> {
+    let block = ObjectBlockView::parse(bytes)?;
+    block.find(key).map(|at| block.entry(at)).transpose()
 }
 
-fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<(ObjectRecord, bool, u64)>> {
-    let mut input = Input::new(bytes);
-    let magic = input.take(8)?;
-    if magic != BLOCK_MAGIC_V1 && magic != BLOCK_MAGIC_V2 {
-        return Err(io::Error::other("invalid logical object block"));
-    }
-    let count = input.count(OBJECT_BLOCK_ENTRIES, 8)?;
-    let mut entries = Vec::with_capacity(count);
-    for _ in 0..count {
-        let record = ObjectRecord::decode(input.bytes()?).map_err(io::Error::other)?;
-        if entries
-            .last()
-            .is_some_and(|previous: &ObjectRecord| previous.key() >= record.key())
+impl ObjectBlockRef {
+    fn view<'a>(&self, shard: &'a VerifiedObjectShard) -> io::Result<ObjectBlockView<'a>> {
+        #[cfg(test)]
+        DecodedRecordTracker::start_block();
+        let bytes = exact_range(shard.bytes(), self.offset, self.encoded_bytes)?;
+        if Digest::from(blake3::hash(bytes)) != self.digest {
+            return Err(io::Error::other("logical object block checksum mismatch"));
+        }
+        let view = ObjectBlockView::parse(bytes)?;
+        if view.records.first().map(|record| record.key)
+            != Some(BorrowedObjectKey::from_key(&self.first))
+            || view.records.last().map(|record| record.key)
+                != Some(BorrowedObjectKey::from_key(&self.last))
         {
             return Err(io::Error::other(
-                "logical object block records are not strictly ordered",
+                "logical object block does not match its directory range",
             ));
         }
-        entries.push(record);
+        Ok(view)
     }
-    let validated = input.take(count.div_ceil(8))?;
-    if !count.is_multiple_of(8)
-        && validated
-            .last()
-            .is_some_and(|last| last >> (count % 8) != 0)
-    {
-        return Err(io::Error::other(
-            "logical validation bitset has nonzero padding bits",
-        ));
-    }
-    let generations = if magic == BLOCK_MAGIC_V2 {
-        (0..count)
-            .map(|_| input.u64())
-            .collect::<io::Result<Vec<_>>>()?
-    } else {
-        vec![0; count]
-    };
-    input.finish()?;
-    Ok(entries
-        .into_iter()
-        .enumerate()
-        .map(|(index, record)| {
-            (
-                record,
-                validated[index / 8] & (1 << (index % 8)) != 0,
-                generations[index],
-            )
+}
+
+#[cfg(test)]
+fn decode_object_block(bytes: &[u8]) -> io::Result<Vec<StoredObject>> {
+    let block = ObjectBlockView::parse(bytes)?;
+    (0..block.records.len()).map(|at| block.entry(at)).collect()
+}
+
+/// An object block whose framing, key order and trailing columns are checked,
+/// with every record left encoded until [`Self::entry`] decodes it.
+pub(super) struct ObjectBlockView<'a> {
+    /// The block's records, in key order.
+    records: Vec<EncodedRecord<'a>>,
+    validated: &'a [u8],
+    /// Absent from v1 blocks, whose records all have birth generation zero.
+    birth_generations: Option<&'a [u8]>,
+}
+
+/// An object record left encoded, with its key borrowed from the encoding.
+struct EncodedRecord<'a> {
+    key: BorrowedObjectKey<'a>,
+    /// The record's complete encoding, key included.
+    bytes: &'a [u8],
+}
+
+impl<'a> ObjectBlockView<'a> {
+    fn parse(bytes: &'a [u8]) -> io::Result<Self> {
+        let mut input = Input::new(bytes);
+        let magic = input.take(8)?;
+        if magic != BLOCK_MAGIC_V1 && magic != BLOCK_MAGIC_V2 {
+            return Err(io::Error::other("invalid logical object block"));
+        }
+        let count = input.count(OBJECT_BLOCK_ENTRIES, 8)?;
+        let mut records = Vec::<EncodedRecord<'a>>::with_capacity(count);
+        for _ in 0..count {
+            let bytes = input.bytes()?;
+            let previous = records.last().map(|record| record.key);
+            let key = BorrowedObjectKey::from_record(bytes, previous).map_err(io::Error::other)?;
+            if previous.is_some_and(|prior| prior >= key) {
+                return Err(io::Error::other(
+                    "logical object block records are not strictly ordered",
+                ));
+            }
+            records.push(EncodedRecord { key, bytes });
+        }
+        let validated = input.take(count.div_ceil(8))?;
+        if !count.is_multiple_of(8)
+            && validated
+                .last()
+                .is_some_and(|last| last >> (count % 8) != 0)
+        {
+            return Err(io::Error::other(
+                "logical validation bitset has nonzero padding bits",
+            ));
+        }
+        let birth_generations = if magic == BLOCK_MAGIC_V2 {
+            Some(input.take(count * 8)?)
+        } else {
+            None
+        };
+        input.finish()?;
+        Ok(Self {
+            records,
+            validated,
+            birth_generations,
         })
-        .collect())
+    }
+
+    /// The index of the record whose key is `key`, without decoding records.
+    fn find(&self, key: &ObjectKey) -> Option<usize> {
+        let key = BorrowedObjectKey::from_key(key);
+        self.records
+            .binary_search_by(|candidate| candidate.key.cmp(&key))
+            .ok()
+    }
+
+    fn record(&self, at: usize) -> io::Result<ObjectRecord> {
+        let record = ObjectRecord::decode(self.records[at].bytes).map_err(io::Error::other)?;
+        #[cfg(test)]
+        DecodedRecordTracker::track(&record);
+        Ok(record)
+    }
+
+    fn witness(&self, at: usize) -> ClosureWitness {
+        if self.validated[at / 8] & (1 << (at % 8)) != 0 {
+            ClosureWitness::Recorded
+        } else {
+            ClosureWitness::Absent
+        }
+    }
+
+    /// Decode the record at `at`, with its validation and birth generation.
+    fn entry(&self, at: usize) -> io::Result<StoredObject> {
+        let record = self.record(at)?;
+        let birth_generation = self.birth_generations.map_or(0, |birth_generations| {
+            u64::from_le_bytes(
+                birth_generations[at * 8..at * 8 + 8]
+                    .try_into()
+                    .expect("each birth generation is eight bytes"),
+            )
+        });
+        Ok(StoredObject {
+            record,
+            witness: self.witness(at),
+            birth_generation,
+        })
+    }
 }
 
 fn encode_block_directory(blocks: &[ObjectBlockRef]) -> Vec<u8> {
@@ -1462,7 +1986,17 @@ fn encode_block_directory(blocks: &[ObjectBlockRef]) -> Vec<u8> {
     encoded
 }
 
-fn decode_block_directory(bytes: &[u8]) -> io::Result<Vec<ObjectBlockRef>> {
+/// A shard's encoded block directory, as its trailer locates it.
+struct EncodedDirectory<'a> {
+    /// Where the directory begins, which is also where the blocks end.
+    offset: u64,
+    bytes: &'a [u8],
+    /// The digest the trailer records for the directory.
+    digest: Digest,
+}
+
+/// Locate the encoded block directory of shard `bytes`.
+fn encoded_directory(bytes: &[u8]) -> io::Result<EncodedDirectory<'_>> {
     let trailer_start = bytes
         .len()
         .checked_sub(TRAILER_BYTES)
@@ -1473,23 +2007,43 @@ fn decode_block_directory(bytes: &[u8]) -> io::Result<Vec<ObjectBlockRef>> {
     }
     let offset = trailer.u64()?;
     let len = trailer.u64()?;
-    let expected = Digest::try_from(trailer.take(DIGEST_BYTES)?).map_err(io::Error::other)?;
+    let digest = Digest::try_from(trailer.take(DIGEST_BYTES)?).map_err(io::Error::other)?;
     trailer.finish()?;
     let directory = exact_range(bytes, offset, len)?;
     if offset
         .checked_add(len)
         .is_none_or(|end| end != trailer_start as u64)
-        || Digest::from(blake3::hash(directory)) != expected
     {
+        return Err(io::Error::other("invalid logical object directory range"));
+    }
+    Ok(EncodedDirectory {
+        offset,
+        bytes: directory,
+        digest,
+    })
+}
+
+fn decode_block_directory(
+    shard: &VerifiedObjectShard,
+    reference: &ObjectShardRef,
+) -> io::Result<Vec<ObjectBlockRef>> {
+    let directory = encoded_directory(shard.bytes())?;
+    if Digest::from(blake3::hash(directory.bytes)) != directory.digest {
         return Err(io::Error::other(
             "logical object directory checksum mismatch",
         ));
     }
-    let mut input = Input::new(directory);
+    let mut input = Input::new(directory.bytes);
     if input.take(8)? != DIRECTORY_MAGIC_V1 {
         return Err(io::Error::other("invalid logical object block directory"));
     }
     let count = input.count(MAX_SHARD_REFS, 64)?;
+    if count as u64 != reference.entries.div_ceil(OBJECT_BLOCK_ENTRIES as u64) {
+        return Err(io::Error::other("logical object block count mismatch"));
+    }
+    // Keys may have gaps, but the blocks must cover the entire shard body.
+    // Otherwise a lookup could mistake an omitted block for a missing key.
+    let mut next_offset = (8 + DIGEST_BYTES) as u64;
     let mut blocks = Vec::with_capacity(count);
     for _ in 0..count {
         let first = ObjectKey::decode(input.bytes()?).map_err(io::Error::other)?;
@@ -1502,23 +2056,34 @@ fn decode_block_directory(bytes: &[u8]) -> io::Result<Vec<ObjectBlockRef>> {
             digest: Digest::try_from(input.take(DIGEST_BYTES)?).map_err(io::Error::other)?,
         };
         if block.first > block.last
-            || block.offset < (8 + DIGEST_BYTES) as u64
+            || block.offset != next_offset
             || block.encoded_bytes == 0
-            || block
-                .offset
-                .checked_add(block.encoded_bytes)
-                .is_none_or(|end| end > offset)
             || blocks
                 .last()
                 .is_some_and(|previous: &ObjectBlockRef| previous.last >= block.first)
         {
             return Err(io::Error::other("invalid logical object block reference"));
         }
+        next_offset = block
+            .offset
+            .checked_add(block.encoded_bytes)
+            .ok_or_else(|| io::Error::other("logical object block range overflow"))?;
         blocks.push(block);
     }
     input.finish()?;
-    if blocks.is_empty() {
-        return Err(io::Error::other("logical object shard has no blocks"));
+    if next_offset != directory.offset {
+        return Err(io::Error::other(
+            "logical object blocks do not end at the directory",
+        ));
+    }
+    // A narrower directory could report a boundary key missing before
+    // selecting the block whose contents would expose the mismatch.
+    if blocks.first().map(|block| &block.first) != Some(&reference.first)
+        || blocks.last().map(|block| &block.last) != Some(&reference.last)
+    {
+        return Err(io::Error::other(
+            "logical object directory does not match its shard range",
+        ));
     }
     Ok(blocks)
 }
@@ -1630,7 +2195,60 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlobId, NamespaceId};
+    use crate::BlobId;
+    use crate::object::{LogicalEncodingError, MAX_NATIVE_ID_LEN, NamespaceId, NamespaceIdError};
+
+    #[tokio::test]
+    async fn shard_body_preserves_single_buffers_and_bounds_streams() {
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("body");
+        store
+            .put(&path, Bytes::from_static(b"abcd").into())
+            .await
+            .unwrap();
+        let response = |chunks: Vec<Bytes>| async {
+            let mut object = store.get(&path).await.unwrap();
+            object.payload = object_store::GetResultPayload::Stream(
+                stream::iter(chunks.into_iter().map(Ok)).boxed(),
+            );
+            object
+        };
+        let bytes = Bytes::from(vec![1, 2, 3, 4]);
+        let body = read_shard_body(response(vec![bytes.clone()]).await, "body", 4)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ptr(), bytes.as_ptr());
+        let halves = vec![bytes.slice(..2), bytes.slice(2..)];
+        assert_eq!(
+            read_shard_body(response(halves).await, "body", 4)
+                .await
+                .unwrap(),
+            bytes
+        );
+        for chunks in [
+            vec![],
+            vec![bytes.slice(..3)],
+            vec![bytes.clone(), bytes.clone()],
+            vec![bytes.slice(..2), bytes.clone()],
+            vec![Bytes::from_static(b"abcde")],
+        ] {
+            assert!(matches!(
+                read_shard_body(response(chunks).await, "body", 4).await,
+                Err(MetadataError::Corruption(_))
+            ));
+        }
+        let mut partial = store.get(&path).await.unwrap();
+        partial.range = 1..4;
+        assert!(matches!(
+            read_shard_body(partial, "body", 4).await,
+            Err(MetadataError::Corruption(_))
+        ));
+        let wrong_size = store.get(&path).await.unwrap();
+        assert!(matches!(
+            read_shard_body(wrong_size, "body", 5).await,
+            Err(MetadataError::Corruption(_))
+        ));
+    }
 
     fn record(index: u32) -> ObjectRecord {
         let key = ObjectKey::new(
@@ -1649,23 +2267,103 @@ mod tests {
         )
     }
 
+    /// Mixed shard fixture with a witness on every third entry.
+    fn sample_entry(record: ObjectRecord, index: u64) -> StoredObject {
+        StoredObject {
+            record,
+            witness: if index.is_multiple_of(3) {
+                ClosureWitness::Recorded
+            } else {
+                ClosureWitness::Absent
+            },
+            birth_generation: index,
+        }
+    }
+
     #[test]
     fn legacy_object_blocks_receive_generation_zero() {
-        let entries = vec![(record(1), true, 17), (record(2), false, 29)];
+        let entries = vec![
+            StoredObject::unvalidated(record(1)).witnessed().born_at(17),
+            StoredObject::unvalidated(record(2)).born_at(29),
+        ];
         let mut bytes = encode_object_block(&entries);
         bytes[..8].copy_from_slice(BLOCK_MAGIC_V1);
         bytes.truncate(bytes.len() - entries.len() * 8);
         let decoded = decode_object_block(&bytes).unwrap();
-        assert_eq!(decoded, vec![(record(1), true, 0), (record(2), false, 0)]);
+        assert_eq!(
+            decoded,
+            vec![
+                StoredObject::unvalidated(record(1)).witnessed(),
+                StoredObject::unvalidated(record(2))
+            ]
+        );
         let current = encode_object_block(&decoded);
         assert_eq!(decode_object_block(&current).unwrap(), decoded);
+        // Lookups read the same records from the legacy layout.
+        assert_eq!(
+            lookup_object_block(&bytes, record(2).key()).unwrap(),
+            Some(StoredObject::unvalidated(record(2)))
+        );
+        assert_eq!(lookup_object_block(&bytes, record(3).key()).unwrap(), None);
+        // A legacy block carries no generation column to trail its bitset.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(lookup_object_block(&trailing, record(1).key()).is_err());
+    }
+
+    #[test]
+    fn block_lookups_order_borrowed_keys_as_decoded_keys() {
+        // Namespaces that prefix one another or differ only after a shared
+        // prefix, each with native identifiers that do the same.
+        let namespaces = ["a.b.v1", "a.v1", "a.v10", "ab.v1"];
+        let native_ids: [&[u8]; 5] = [&[], &[0], &[0, 0], &[1], &[0xff]];
+        let key = |namespace: &str, native_id: &[u8]| {
+            ObjectKey::new(
+                NamespaceId::try_from(namespace).unwrap(),
+                native_id.to_vec(),
+            )
+            .unwrap()
+        };
+        let mut keys = namespaces
+            .iter()
+            .flat_map(|namespace| native_ids.iter().map(|native_id| key(namespace, native_id)))
+            .collect::<Vec<_>>();
+        keys.sort();
+        // Store every other key, so each absent key falls between two stored
+        // keys that share its namespace or native-identifier prefix.
+        let entries = keys
+            .iter()
+            .step_by(2)
+            .enumerate()
+            .map(|(index, key)| {
+                let payload = BlobId::new(Digest::from(*blake3::hash(key.native_id()).as_bytes()));
+                let record = ObjectRecord::new(key.clone(), payload, 1, Vec::new()).unwrap();
+                sample_entry(record, index as u64)
+            })
+            .collect::<Vec<_>>();
+        let bytes = encode_object_block(&entries);
+        let view = ObjectBlockView::parse(&bytes).unwrap();
+        assert_eq!(view.records.len(), entries.len());
+        for (at, key) in keys.iter().enumerate() {
+            let expected = (at % 2 == 0).then(|| entries[at / 2].clone());
+            assert_eq!(lookup_object_block(&bytes, key).unwrap(), expected, "{key}");
+        }
+        // Encoded order is decoded order, so a misordered pair is rejected.
+        let mut swapped = entries
+            .iter()
+            .map(|entry| entry.record.encode())
+            .collect::<Vec<_>>();
+        swapped.swap(3, 4);
+        assert!(ObjectBlockView::parse(&raw_object_block(&swapped)).is_err());
     }
 
     #[tokio::test]
     async fn listed_shard_keys_match_pins_and_survive_repeated_deletion() {
         let storage = Arc::new(object_store::memory::InMemory::new());
         let shards = ObjectShardStorage::new(storage, Path::parse("test%23/state").unwrap(), 0);
-        let object = encode_object_shard(&[(record(1), true, 1)]).unwrap();
+        let object =
+            encode_object_shard(&[StoredObject::unvalidated(record(1)).witnessed().born_at(1)])
+                .unwrap();
         shards.put(&object).await.unwrap();
         let paths = shards.list_paths().await.unwrap();
         assert_eq!(paths, [shards.path(object.reference.digest)]);
@@ -1698,7 +2396,9 @@ mod tests {
             storage,
             "claimed-writes/online-pins-v1".into(),
         ));
-        let object = encode_object_shard(&[(record(1), true, 1)]).unwrap();
+        let object =
+            encode_object_shard(&[StoredObject::unvalidated(record(1)).witnessed().born_at(1)])
+                .unwrap();
         let root = encode_root_shard(&[root(1)]).unwrap();
         let object_path = shards.path(object.reference.digest);
         let root_path = shards.root_path(root.reference.digest);
@@ -1811,19 +2511,30 @@ mod tests {
     #[test]
     fn object_shard_routes_blocks_and_round_trips_in_key_order() {
         let entries = (0..1_100)
-            .map(|index| (record(index), index % 3 == 0, u64::from(index)))
+            .map(|index| sample_entry(record(index), index.into()))
             .collect::<Vec<_>>();
         let encoded = encode_object_shard(&entries).unwrap();
         let map = StateShardMap {
             objects: vec![encoded.reference.clone()],
             object_count: entries.len() as u64,
-            validated_count: entries.iter().filter(|entry| entry.1).count() as u64,
+            validated_count: entries
+                .iter()
+                .filter(|entry| entry.witness.is_recorded())
+                .count() as u64,
             ..StateShardMap::default()
         };
         let map = decode_state_shard_map(&encode_state_shard_map(&map).unwrap()).unwrap();
-        assert_eq!(map.object_shard(entries[777].0.key()), map.objects.first());
         assert_eq!(
-            lookup_object_shard(&encoded.bytes, &encoded.reference, entries[777].0.key()).unwrap(),
+            map.object_shard(entries[777].record.key()),
+            map.objects.first()
+        );
+        assert_eq!(
+            lookup_object_shard(
+                &encoded.bytes,
+                &encoded.reference,
+                entries[777].record.key()
+            )
+            .unwrap(),
             Some(entries[777].clone())
         );
         assert_eq!(
@@ -1832,9 +2543,524 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn batch_lookup_preserves_order_missing_duplicates_and_block_boundaries() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let shards = ObjectShardStorage::new(storage, "batch/state".into(), 0);
+        let mut map = StateShardMap::default();
+        let entries = (1..=1_026)
+            .map(|index| sample_entry(record(index * 2), index.into()))
+            .collect::<Vec<_>>();
+        for chunk in entries.chunks(513) {
+            let encoded = encode_object_shard(chunk).unwrap();
+            shards.put(&encoded).await.unwrap();
+            map.object_count += encoded.reference.entries;
+            map.validated_count += encoded.reference.validated;
+            map.objects.push(encoded.reference);
+        }
+        assert!(
+            shards
+                .lookup_batch::<StoredObject>(&map, &[])
+                .await
+                .into_entries()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(shards.stats().get_requests, 0);
+        let keys = [
+            2053, 1024, 1022, 1026, 1025, 1027, 1028, 2048, 2050, 2052, 0, 3, 2, 1024,
+        ]
+        .map(|index| record(index).key().clone());
+        let keys = keys.iter().collect::<Vec<_>>();
+        let expected = keys
+            .iter()
+            .map(|key| {
+                entries
+                    .iter()
+                    .find(|entry| entry.record.key() == *key)
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shards
+                .lookup_batch::<StoredObject>(&map, &keys)
+                .await
+                .into_entries()
+                .unwrap(),
+            expected
+        );
+        // A disabled cache proves each routed shard is loaded only once per batch.
+        assert_eq!(shards.stats().get_requests, 2);
+        assert_eq!(
+            shards
+                .lookup_batch::<ClosureWitness>(&map, &keys)
+                .await
+                .into_entries()
+                .unwrap(),
+            expected
+                .iter()
+                .map(|entry| entry.as_ref().map(|entry| entry.witness))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            shards
+                .lookup_batch::<ObjectRecord>(&map, &keys)
+                .await
+                .into_entries()
+                .unwrap(),
+            expected
+                .iter()
+                .map(|entry| entry.as_ref().map(|entry| entry.record.clone()))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            shards
+                .lookup_batch::<WitnessedClosureRecord>(&map, &keys)
+                .await
+                .into_entries()
+                .unwrap(),
+            expected
+                .into_iter()
+                .map(|entry| entry.map(|entry| WitnessedClosureRecord {
+                    record: entry.record,
+                    witness: entry.witness
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn batch_lookup_decodes_a_repeated_record_once() {
+        let linked = record(2);
+        let links = (100..1_100)
+            .map(|index| record(index).key().clone())
+            .collect();
+        let linked = ObjectRecord::new(linked.key().clone(), linked.payload(), 7, links).unwrap();
+        let encoded = encode_object_shard(&[
+            StoredObject::unvalidated(record(1)).born_at(3),
+            StoredObject::unvalidated(linked.clone())
+                .witnessed()
+                .born_at(5),
+        ])
+        .unwrap();
+        let key = linked.key().clone();
+        let absent = record(4).key().clone();
+        let first = record(1).key().clone();
+        let keys = [&key, &absent, &key, &first, &key];
+        let found = lookup_verified_object_shard_batch::<StoredObject>(
+            &verified(&encoded),
+            &encoded.reference,
+            &keys,
+        )
+        .into_entries()
+        .unwrap();
+        assert_eq!(found[1], None);
+        assert_eq!(
+            found[3],
+            Some(StoredObject::unvalidated(record(1)).born_at(3))
+        );
+        let repeated = [0, 2, 4].map(|at| found[at].clone().unwrap());
+        assert!(repeated.iter().all(|entry| {
+            *entry
+                == StoredObject::unvalidated(linked.clone())
+                    .witnessed()
+                    .born_at(5)
+        }));
+        // Every occurrence shares the one decoded link array.
+        assert!(
+            repeated
+                .iter()
+                .all(|entry| entry.record.links().as_ptr() == repeated[0].record.links().as_ptr())
+        );
+    }
+
+    #[test]
+    fn a_malformed_record_preserves_sharing_in_the_verified_prefix() {
+        let bad = record(1).with_repeated_link(record(9).key().clone());
+        let base = record(2);
+        let good = ObjectRecord::new(
+            base.key().clone(),
+            base.payload(),
+            7,
+            vec![record(9).key().clone()],
+        )
+        .unwrap();
+        let shard = encode_object_shard(&[bad, good].map(StoredObject::unvalidated)).unwrap();
+        let reference = &shard.reference;
+        let batch = lookup_verified_object_shard_batch::<ObjectRecord>(
+            &verified(&shard),
+            reference,
+            &[
+                &reference.last,
+                &reference.last,
+                &reference.first,
+                &reference.last,
+            ],
+        );
+        assert!(batch.error.is_some());
+        let [Some(first), Some(second)] = batch.entries.as_slice() else {
+            panic!("expected the two records before the malformed key");
+        };
+        assert_eq!(first.links().as_ptr(), second.links().as_ptr());
+    }
+
+    fn verified(encoded: &EncodedObjectShard) -> VerifiedObjectShard {
+        VerifiedObjectShard::verify(Arc::new(encoded.bytes.clone()), &encoded.reference).unwrap()
+    }
+
+    #[test]
+    fn shard_reads_require_whole_shard_verification() {
+        let encoded = encode_object_shard(&[
+            StoredObject::unvalidated(record(1)).witnessed().born_at(17),
+            StoredObject::unvalidated(record(2)).born_at(19),
+        ])
+        .unwrap();
+        let shard = verified(&encoded);
+        let key = record(1).key().clone();
+        assert_eq!(
+            lookup_verified_object_shard_batch::<StoredObject>(
+                &shard,
+                &encoded.reference,
+                &[&key, &key]
+            )
+            .into_entries()
+            .unwrap(),
+            vec![Some(StoredObject::unvalidated(record(1)).witnessed().born_at(17)); 2],
+        );
+        // Fetch verification covers the final generation beyond the requested record.
+        let blocks = decode_block_directory(&shard, &encoded.reference).unwrap();
+        let mut corrupt = encoded.bytes.to_vec();
+        corrupt[(blocks[0].offset + blocks[0].encoded_bytes - 1) as usize] ^= 1;
+        let verify = |bytes: &[u8], reference: &ObjectShardRef| {
+            VerifiedObjectShard::verify(Arc::new(Bytes::copy_from_slice(bytes)), reference).is_err()
+        };
+        assert!(verify(&corrupt, &encoded.reference));
+        for end in [0, 8, encoded.bytes.len() - 1] {
+            assert!(verify(&encoded.bytes[..end], &encoded.reference));
+        }
+
+        // A cache hit is keyed by content digest but shared with root shards.
+        let cached = |bytes: &[u8], reference: &ObjectShardRef| {
+            VerifiedObjectShard::cached(Arc::new(Bytes::copy_from_slice(bytes)), reference).is_ok()
+        };
+        assert!(cached(&encoded.bytes, &encoded.reference));
+        let root = encode_root_shard(&[RootRecord::new(
+            RootName::try_from("probe").unwrap(),
+            key.clone(),
+        )])
+        .unwrap();
+        let mut reference = encoded.reference.clone();
+        reference.encoded_bytes = root.bytes.len() as u64;
+        assert!(!cached(&root.bytes, &reference));
+        reference.encoded_bytes = encoded.reference.encoded_bytes + 1;
+        assert!(!cached(&encoded.bytes, &reference));
+    }
+
+    /// The directory digest a resealed shard's trailer records.
+    enum DirectoryDigest {
+        /// The true digest of the new directory.
+        Correct,
+        /// This digest instead.
+        Forced(Digest),
+    }
+
+    #[track_caller]
+    fn assert_directory_rejected(bytes: Vec<u8>, reference: &ObjectShardRef, key: &ObjectKey) {
+        let shard = VerifiedObjectShard::verify(Arc::new(bytes.into()), reference).unwrap();
+        assert!(lookup_verified_object_shard::<ObjectRecord>(&shard, reference, key).is_err());
+        assert!(
+            lookup_verified_object_shard_batch::<ClosureWitness>(
+                &shard,
+                reference,
+                &[key, &reference.last],
+            )
+            .into_entries()
+            .is_err()
+        );
+        assert!(decode_verified_object_shard(&shard, reference).is_err());
+    }
+
+    /// Re-encode `encoded` with `blocks` as its directory, recording
+    /// `directory_digest` for it, then seal the result as a well-formed
+    /// shard so whole-shard verification accepts it.
+    fn resealed(
+        encoded: &EncodedObjectShard,
+        blocks: &[ObjectBlockRef],
+        directory_digest: DirectoryDigest,
+    ) -> (Vec<u8>, ObjectShardRef) {
+        let offset = encoded_directory(&encoded.bytes).unwrap().offset;
+        let directory = encode_block_directory(blocks);
+        let digest = match directory_digest {
+            DirectoryDigest::Correct => Digest::from(blake3::hash(&directory)),
+            DirectoryDigest::Forced(digest) => digest,
+        };
+        let mut body = encoded.bytes[8 + DIGEST_BYTES..offset as usize].to_vec();
+        body.extend_from_slice(&directory);
+        body.extend_from_slice(TRAILER_MAGIC_V1);
+        body.extend_from_slice(&offset.to_le_bytes());
+        body.extend_from_slice(&(directory.len() as u64).to_le_bytes());
+        body.extend_from_slice(digest.as_bytes());
+        let mut bytes = SHARD_MAGIC_V1.to_vec();
+        bytes.extend_from_slice(domain_hash(SHARD_DOMAIN, &body).as_bytes());
+        bytes.extend_from_slice(&body);
+        let mut reference = encoded.reference.clone();
+        reference.digest = Digest::from(blake3::hash(&bytes));
+        reference.encoded_bytes = bytes.len() as u64;
+        (bytes, reference)
+    }
+
+    #[test]
+    fn lookups_and_full_reads_reject_inconsistent_directory_and_selected_blocks() {
+        let entries = (1..=600)
+            .map(|index| {
+                let entry = StoredObject::unvalidated(record(index)).born_at(index.into());
+                if index % 2 == 0 {
+                    entry.witnessed()
+                } else {
+                    entry
+                }
+            })
+            .collect::<Vec<_>>();
+        let encoded = encode_object_shard(&entries).unwrap();
+        let blocks = decode_block_directory(&verified(&encoded), &encoded.reference).unwrap();
+        assert_eq!(blocks.len(), 2);
+        let (bytes, reference) = resealed(&encoded, &blocks, DirectoryDigest::Correct);
+        assert_eq!(bytes, encoded.bytes.to_vec(), "resealing is faithful");
+        assert_eq!(reference, encoded.reference);
+
+        let mut wrong_block_digest = blocks.clone();
+        wrong_block_digest[1].digest = Digest::from([7; 32]);
+        let mut wrong_range = blocks.clone();
+        // Same-length key, so only the directory's claim changes.
+        wrong_range[0].last = record(511).key().clone();
+        for ((bytes, reference), message) in [
+            (
+                resealed(
+                    &encoded,
+                    &blocks,
+                    DirectoryDigest::Forced(Digest::from([7; 32])),
+                ),
+                "logical object directory checksum mismatch",
+            ),
+            (
+                resealed(&encoded, &wrong_block_digest, DirectoryDigest::Correct),
+                "logical object block checksum mismatch",
+            ),
+            (
+                resealed(&encoded, &wrong_range, DirectoryDigest::Correct),
+                "logical object block does not match its directory range",
+            ),
+        ] {
+            let shard = VerifiedObjectShard::verify(Arc::new(bytes.into()), &reference).unwrap();
+            let keys = [entries[0].record.key(), entries[599].record.key()];
+            assert_eq!(
+                lookup_verified_object_shard_batch::<ClosureWitness>(&shard, &reference, &keys)
+                    .into_entries()
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+            assert_eq!(
+                decode_verified_object_shard(&shard, &reference)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn lookups_check_both_sides_of_a_directory_gap() {
+        let entries = (1..=514)
+            .map(|index| StoredObject::unvalidated(record(index * 2)))
+            .collect::<Vec<_>>();
+        let encoded = encode_object_shard(&entries).unwrap();
+        let shard = verified(&encoded);
+        let blocks = decode_block_directory(&shard, &encoded.reference).unwrap();
+        let missing = record(1025);
+        let key = missing.key();
+        assert_eq!(
+            lookup_verified_object_shard::<ObjectRecord>(&shard, &encoded.reference, key).unwrap(),
+            None
+        );
+        assert_eq!(
+            lookup_verified_object_shard_batch::<ClosureWitness>(
+                &shard,
+                &encoded.reference,
+                &[key, entries[512].record.key(), key],
+            )
+            .into_entries()
+            .unwrap(),
+            [None, Some(ClosureWitness::Absent), None]
+        );
+
+        // Neither lookup selects the damaged block through another key.
+        let mut narrow_left = blocks.clone();
+        narrow_left[0].last = record(1023).key().clone();
+        let mut narrow_right = blocks;
+        narrow_right[1].first = record(1027).key().clone();
+        for (blocks, key) in [
+            (narrow_left, entries[511].record.key()),
+            (narrow_right, entries[512].record.key()),
+        ] {
+            let (bytes, reference) = resealed(&encoded, &blocks, DirectoryDigest::Correct);
+            let shard = VerifiedObjectShard::verify(Arc::new(bytes.into()), &reference).unwrap();
+            let message = "logical object block does not match its directory range";
+            assert_eq!(
+                lookup_verified_object_shard::<ObjectRecord>(&shard, &reference, key)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+            assert_eq!(
+                lookup_verified_object_shard_batch::<ClosureWitness>(
+                    &shard,
+                    &reference,
+                    &[key, key]
+                )
+                .into_entries()
+                .unwrap_err()
+                .to_string(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn lookups_reject_a_directory_that_omits_a_shard_boundary() {
+        let entries = [1, 2, 3].map(|index| StoredObject::unvalidated(record(index)));
+        let encoded = encode_object_shard(&entries).unwrap();
+        let blocks = decode_block_directory(&verified(&encoded), &encoded.reference).unwrap();
+        let mut narrow_first = blocks.clone();
+        narrow_first[0].first = record(2).key().clone();
+        let mut narrow_last = blocks;
+        narrow_last[0].last = record(2).key().clone();
+
+        for (blocks, key) in [
+            (narrow_first, &encoded.reference.first),
+            (narrow_last, &encoded.reference.last),
+        ] {
+            let (bytes, reference) = resealed(&encoded, &blocks, DirectoryDigest::Correct);
+            assert_directory_rejected(bytes, &reference, key);
+        }
+    }
+
+    #[test]
+    fn lookups_reject_incomplete_block_directories() {
+        let entries = (1..=1025)
+            .map(|index| StoredObject::unvalidated(record(index)))
+            .collect::<Vec<_>>();
+        let encoded = encode_object_shard(&entries).unwrap();
+        let blocks = decode_block_directory(&verified(&encoded), &encoded.reference).unwrap();
+        let check = |directory: &[ObjectBlockRef], count| {
+            let (bytes, mut reference) = resealed(&encoded, directory, DirectoryDigest::Correct);
+            reference.entries = count;
+            assert_directory_rejected(bytes, &reference, entries[512].record.key());
+        };
+
+        let count = encoded.reference.entries;
+        let mut omitted = blocks.clone();
+        omitted.remove(1);
+        check(&omitted, count);
+        // Even a matching block count cannot excuse unreferenced bytes.
+        check(&omitted, 513);
+        check(&blocks, 1024);
+        check(&blocks, 1537);
+
+        let mut overlap = blocks.clone();
+        overlap[0].encoded_bytes += 1;
+        check(&overlap, count);
+        overlap[0].encoded_bytes = u64::MAX;
+        check(&overlap, count);
+        let mut leading_gap = blocks.clone();
+        leading_gap[0].offset += 1;
+        leading_gap[0].encoded_bytes -= 1;
+        check(&leading_gap, count);
+        let mut trailing_gap = blocks;
+        trailing_gap[2].encoded_bytes -= 1;
+        check(&trailing_gap, count);
+    }
+
+    /// A v2 object block of already encoded records, none validated.
+    fn raw_object_block(records: &[Vec<u8>]) -> Vec<u8> {
+        let mut block = BLOCK_MAGIC_V2.to_vec();
+        block.extend_from_slice(&(records.len() as u64).to_le_bytes());
+        for record in records {
+            put_bytes(&mut block, record);
+        }
+        block.resize(block.len() + records.len().div_ceil(8), 0);
+        for generation in 0..records.len() as u64 {
+            block.extend_from_slice(&generation.to_le_bytes());
+        }
+        block
+    }
+
+    #[test]
+    fn block_lookups_decode_only_the_selected_record() {
+        let invalid = record(3)
+            .with_repeated_link(record(9).key().clone())
+            .encode();
+        let bytes = raw_object_block(&[record(1).encode(), record(2).encode(), invalid]);
+        assert_eq!(
+            lookup_object_block(&bytes, record(2).key()).unwrap(),
+            Some(StoredObject::unvalidated(record(2)).born_at(1))
+        );
+        assert_eq!(lookup_object_block(&bytes, record(4).key()).unwrap(), None);
+        assert!(lookup_object_block(&bytes, record(3).key()).is_err());
+        let block = ObjectBlockView::parse(&bytes).unwrap();
+        let at = block.find(record(3).key()).unwrap();
+        assert_eq!(
+            ClosureWitness::from_block(&block, at).unwrap(),
+            ClosureWitness::Absent
+        );
+        assert!(CheckedClosureWitness::from_block(&block, at).is_err());
+        assert!(ObjectRecord::from_block(&block, at).is_err());
+        assert!(WitnessedClosureRecord::from_block(&block, at).is_err());
+        assert!(decode_object_block(&bytes).is_err());
+    }
+
+    #[test]
+    fn block_lookups_check_every_key_without_decoding_records() {
+        let lookup = |records: &[Vec<u8>]| {
+            lookup_object_block(&raw_object_block(records), record(1).key())
+                .unwrap_err()
+                .to_string()
+        };
+        for records in [
+            [record(2).encode(), record(1).encode()],
+            [record(1).encode(), record(1).encode()],
+        ] {
+            assert_eq!(
+                lookup(&records),
+                "logical object block records are not strictly ordered"
+            );
+        }
+        let mut long_native_id = Vec::new();
+        put_bytes(&mut long_native_id, b"bench.logical.v1");
+        put_bytes(&mut long_native_id, &[0; MAX_NATIVE_ID_LEN + 1]);
+        assert_eq!(
+            lookup(&[record(1).encode(), long_native_id]),
+            LogicalEncodingError::LengthLimit {
+                declared: (MAX_NATIVE_ID_LEN + 1) as u64,
+                limit: MAX_NATIVE_ID_LEN
+            }
+            .to_string()
+        );
+        for (namespace, error) in [
+            (b"invalid".as_slice(), NamespaceIdError::InvalidSyntax),
+            (b"invalid.v\xff", NamespaceIdError::NonAscii),
+        ] {
+            let mut invalid = Vec::new();
+            put_bytes(&mut invalid, namespace);
+            put_bytes(&mut invalid, &[2]);
+            assert_eq!(lookup(&[record(1).encode(), invalid]), error.to_string());
+        }
+    }
+
     #[test]
     fn object_blocks_reject_truncation_and_trailing_bytes() {
-        let bytes = encode_object_block(&[(record(1), true, 17)]);
+        let bytes =
+            encode_object_block(&[StoredObject::unvalidated(record(1)).witnessed().born_at(17)]);
         for end in 0..bytes.len() {
             assert!(
                 decode_object_block(&bytes[..end]).is_err(),
@@ -1858,11 +3084,17 @@ mod tests {
 
     #[test]
     fn shard_and_map_corruption_are_rejected() {
-        let encoded = encode_object_shard(&[(record(1), true, 17)]).unwrap();
+        let encoded =
+            encode_object_shard(&[StoredObject::unvalidated(record(1)).witnessed().born_at(17)])
+                .unwrap();
         let mut corrupt = encoded.bytes.to_vec();
         let at = corrupt.len() / 2;
         corrupt[at] ^= 1;
         assert!(lookup_object_shard(&corrupt, &encoded.reference, record(1).key()).is_err());
+
+        let mut impossible = encoded.reference.clone();
+        impossible.entries = u64::MAX;
+        assert!(decode_object_shard(&encoded.bytes, &impossible).is_err());
 
         let map = StateShardMap {
             objects: vec![encoded.reference],
@@ -1940,7 +3172,7 @@ mod tests {
     async fn immutable_storage_uses_one_cold_get_then_the_bounded_cache() {
         let storage = Arc::new(object_store::memory::InMemory::new());
         let entries = (0..1_100)
-            .map(|index| (record(index), index % 3 == 0, u64::from(index)))
+            .map(|index| sample_entry(record(index), index.into()))
             .collect::<Vec<_>>();
         let encoded = encode_object_shard(&entries).unwrap();
         let map = StateShardMap {
@@ -1955,16 +3187,207 @@ mod tests {
 
         let reader = ObjectShardStorage::new(storage, "repo/state".into(), encoded.bytes.len() * 2);
         assert_eq!(
-            reader.lookup(&map, entries[700].0.key()).await.unwrap(),
+            reader
+                .lookup::<StoredObject>(&map, entries[700].record.key())
+                .await
+                .unwrap(),
             Some(entries[700].clone())
         );
         assert_eq!(
-            reader.lookup(&map, entries[701].0.key()).await.unwrap(),
+            reader
+                .lookup::<StoredObject>(&map, entries[701].record.key())
+                .await
+                .unwrap(),
             Some(entries[701].clone())
         );
         assert_eq!(reader.stats().get_requests, 1);
         assert_eq!(reader.stats().cache_hits, 1);
         assert_eq!(reader.stats().get_bytes, encoded.bytes.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn shard_writes_cache_the_original_encoded_buffers() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let object = encode_object_shard(&[StoredObject::unvalidated(record(1))]).unwrap();
+        let roots = encode_root_shard(&[root(1)]).unwrap();
+        let capacity = object.bytes.len() + roots.bytes.len();
+        let shards = ObjectShardStorage::new(storage, "writes".into(), capacity);
+
+        shards.put(&object).await.unwrap();
+        shards.put_root(&roots).await.unwrap();
+
+        let mut cache = shards.cache.lock().unwrap();
+        let cached = cache.get(object.reference.digest).unwrap();
+        assert_eq!(cached.as_ptr(), object.bytes.as_ptr());
+        assert_eq!(cached.len(), object.bytes.len());
+        let cached = cache.get(roots.reference.digest).unwrap();
+        assert_eq!(cached.as_ptr(), roots.bytes.as_ptr());
+        assert_eq!(cached.len(), roots.bytes.len());
+    }
+
+    #[test]
+    fn stale_eviction_preserves_replacement_bytes() {
+        let mut cache = ShardCache::new(100);
+        let digest = Digest::from([1; 32]);
+        let original = Arc::new(Bytes::from_static(&[1]));
+        let replacement = Arc::new(Bytes::from_static(&[1]));
+        cache.insert(digest, original.clone());
+        cache.insert(digest, replacement.clone());
+        cache.evict(digest, &original);
+        assert!(Arc::ptr_eq(&cache.get(digest).unwrap(), &replacement));
+        assert_eq!(cache.bytes, 1);
+    }
+
+    #[tokio::test]
+    async fn checked_reads_replace_a_cached_shard_damaged_in_memory() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let entries = (0..1_100)
+            .map(|index| sample_entry(record(index), index.into()))
+            .collect::<Vec<_>>();
+        let encoded = encode_object_shard(&entries).unwrap();
+        let reference = &encoded.reference;
+        let map = StateShardMap {
+            objects: vec![reference.clone()],
+            object_count: entries.len() as u64,
+            validated_count: reference.validated,
+            ..StateShardMap::default()
+        };
+        let blocks = decode_block_directory(&verified(&encoded), &encoded.reference).unwrap();
+        let last = blocks.last().unwrap();
+        let last_count = entries.len() % OBJECT_BLOCK_ENTRIES;
+        let first = &entries[entries.len() - last_count];
+        let births = (last.offset + last.encoded_bytes) as usize - last_count * 8;
+        let validation = births - last_count.div_ceil(8);
+        // Block magic, count and record length precede the first record.
+        let payload = last.offset as usize + 24 + first.record.key().encode().len();
+        let directory_digest_entry = encoded.bytes.len() - TRAILER_BYTES - 1;
+        // Each bit flip preserves framing. When the directory is damaged,
+        // select an intact block so only the directory check detects it.
+        for at in [births, validation, payload, directory_digest_entry] {
+            let selected = if at == directory_digest_entry {
+                &entries[0]
+            } else {
+                first
+            };
+            let shards = ObjectShardStorage::new(
+                storage.clone(),
+                "repo/state".into(),
+                encoded.bytes.len() * 2,
+            );
+            shards.put(&encoded).await.unwrap();
+            let mut damaged = encoded.bytes.to_vec();
+            damaged[at] ^= 1;
+            let damaged = Arc::new(Bytes::from(damaged));
+            shards
+                .cache
+                .lock()
+                .unwrap()
+                .insert(reference.digest, damaged.clone());
+
+            // Lookups need only the selected block, but always check the directory.
+            if at != directory_digest_entry {
+                assert_eq!(
+                    shards
+                        .lookup::<StoredObject>(&map, entries[3].record.key())
+                        .await
+                        .unwrap(),
+                    Some(entries[3].clone())
+                );
+                assert_eq!(shards.stats().get_requests, 0);
+            }
+            shards.reset_stats();
+            // A full read rejects it, fetches the shard again and caches that.
+            assert_eq!(shards.read(reference).await.unwrap(), entries);
+            assert_eq!(shards.stats().get_requests, 1);
+            assert_eq!(shards.read(reference).await.unwrap(), entries);
+            assert_eq!(shards.stats().get_requests, 1);
+            assert_eq!(shards.stats().cache_hits, 1);
+
+            shards.reset_stats();
+            shards
+                .cache
+                .lock()
+                .unwrap()
+                .insert(reference.digest, damaged.clone());
+            let keys = [entries[3].record.key(), selected.record.key()];
+            for _ in 0..2 {
+                let found = shards
+                    .lookup_batch::<ClosureWitness>(&map, &keys)
+                    .await
+                    .into_entries()
+                    .unwrap();
+                assert_eq!(found, [Some(entries[3].witness), Some(selected.witness)]);
+            }
+            assert_eq!(shards.stats().get_requests, 1);
+            assert_eq!(shards.stats().cache_hits, 1);
+
+            shards.reset_stats();
+            shards
+                .cache
+                .lock()
+                .unwrap()
+                .insert(reference.digest, damaged);
+            for _ in 0..2 {
+                let found = shards
+                    .lookup_batch::<StoredObject>(&map, &[selected.record.key()])
+                    .await
+                    .into_entries()
+                    .unwrap();
+                assert_eq!(found, [Some(selected.clone())]);
+            }
+            assert_eq!(shards.stats().get_requests, 1);
+            assert_eq!(shards.stats().cache_hits, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn full_reads_of_an_inconsistent_stored_shard_fail_after_one_fetch() {
+        let storage = Arc::new(object_store::memory::InMemory::new());
+        let entries = (1..=600)
+            .map(|index| StoredObject::unvalidated(record(index)))
+            .collect::<Vec<_>>();
+        let encoded = encode_object_shard(&entries).unwrap();
+        let mut blocks = decode_block_directory(&verified(&encoded), &encoded.reference).unwrap();
+        blocks[1].digest = Digest::from([7; 32]);
+        let (bytes, reference) = resealed(&encoded, &blocks, DirectoryDigest::Correct);
+
+        let inconsistent = EncodedObjectShard {
+            reference: reference.clone(),
+            bytes: bytes.into(),
+        };
+        let shards = ObjectShardStorage::new(storage, "repo/state".into(), 1 << 20);
+        shards.put(&inconsistent).await.unwrap();
+        // The cached copy fails, so the read fetches the shard once, which
+        // fails the same way: the error is reported, not retried.
+        assert!(matches!(
+            shards.read(&reference).await,
+            Err(MetadataError::Corruption(message)) if message.contains("block checksum mismatch")
+        ));
+        assert_eq!(shards.stats().get_requests, 1);
+        assert_eq!(shards.stats().cache_hits, 0);
+
+        let map = StateShardMap {
+            objects: vec![reference.clone()],
+            object_count: reference.entries,
+            ..StateShardMap::default()
+        };
+        shards.reset_stats();
+        // Only selected blocks need checking during lookup.
+        let first = entries.first().unwrap();
+        assert_eq!(
+            shards
+                .lookup_batch::<StoredObject>(&map, &[first.record.key()])
+                .await
+                .into_entries()
+                .unwrap(),
+            [Some(first.clone())]
+        );
+        assert_eq!(shards.stats().get_requests, 0);
+        assert!(matches!(
+            shards.lookup_batch::<StoredObject>(&map, &[&reference.last]).await.into_entries(),
+            Err(MetadataError::Corruption(message)) if message.contains("block checksum mismatch")
+        ));
+        assert_eq!(shards.stats().get_requests, 1);
     }
 
     #[test]
@@ -1982,8 +3405,8 @@ mod tests {
         let mut max_shard_bytes = 0_usize;
         let mut last_shard = None;
         for index in 0..entries {
-            let entry = (record(index), index % 3 == 0, u64::from(index));
-            let encoded_bytes = entry.0.encode().len() as u64 + 9;
+            let entry = sample_entry(record(index), index.into());
+            let encoded_bytes = entry.record.encode().len() as u64 + 9;
             if !pending.is_empty()
                 && pending_bytes.saturating_add(encoded_bytes) > DEFAULT_OBJECT_SHARD_TARGET_BYTES
             {
