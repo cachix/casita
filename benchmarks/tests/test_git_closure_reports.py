@@ -45,6 +45,15 @@ def selected(workload, dimensions):
 
 
 class GitClosureReportTests(unittest.TestCase):
+    def test_archived_probes_can_use_git_without_claiming_a_clean_checkout(self):
+        common = git_closure_import.common
+        with mock.patch.object(common, "command_version", return_value=None), \
+                mock.patch.object(common, "run_checked") as checked:
+            metadata = common.environment_metadata(pathlib.Path.cwd())
+        checked.assert_not_called()
+        self.assertIsNone(metadata["casita_revision"])
+        self.assertIsNone(metadata["casita_worktree_dirty"])
+
     def test_revision_reports_keep_every_closure_workload_distinct(self):
         for suite_id, write_probe, forwarded, operations, dimensions in SUITES:
             with self.subTest(suite=suite_id), tempfile.TemporaryDirectory() as directory:

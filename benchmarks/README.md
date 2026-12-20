@@ -475,6 +475,21 @@ for results and limits.
 It gates active catalog bytes and complete release, covering both sides of the
 former cumulative 64 MiB history limit. It is included in `benchmark all`.
 
+`benchmark run mutation-rotation --output results.json` publishes 7, 8, 9, 16
+and 17 batches of 64 blobs, four times, through one long session, a new session
+every eight publications, or `MutationSession::rotate` every eight
+publications. `--profile smoke`, which `benchmark all` uses, publishes 7, 8 and
+9 batches once; `--counts` and `--repetitions` override either profile. A
+mutation-start hook counts admissions and, in its eligible state, runs real
+collection. Each process checks the peak objects pinned by one
+writer, the admission count, exact bytes after collection and an empty pin
+inventory once released; timing excludes these audits. Pass
+`--probe-binary LIB_TEST --no-build` to reuse a release library test executable.
+The `casita.mutation-rotation.v1` results keep publication count, writer mode
+and collection eligibility separate in revision comparisons. Each revision
+must include the library probe. Compare two such revisions with
+`benchmark revisions BASE HEAD --suite mutation-rotation -- --profile smoke`.
+
 `benchmark run output-import --profile smoke --output results.json` measures the
 same raw output staging path used by Obrador. It compares a mutation session and
 metadata publication for every output with one session and one atomic publication
@@ -3300,9 +3315,27 @@ resulting closure outside the timed region. The suite is included in
 `benchmark all`; both memory and local persistent backends run by default.
 Memory cases use a 64-object publication limit; local cases use the production
 limit, recorded in each sample. Both use a 64-object in-memory spill threshold.
+The standard profile includes 509/510/511 and 1022/1023 files, plus two tree
+objects, to exercise the memory backend around eight-publication writer
+boundaries. Finishing a decoded group can extend a writer past the boundary;
+these counts use the suite's small default byte budgets. A wide tree can pin
+all its child keys at once, so these cases measure boundary overhead rather
+than asserting a fixed memory cap.
 Each sample also reports `blob_witnesses`, the stored witnesses among every
 blob imported so far, which must match the probe's declared
-[witness policy](#git-witness-policies) exactly.
+[witness policy](#git-witness-policies) exactly. On Linux, `written_bytes` is
+what the probe process passed to write calls during the import, including
+payload, metadata and pin ledger writes. `peak_rss_bytes` is its resident
+high-water mark during the import: the probe resets the mark through
+`/proc/self/clear_refs` just before each import and reports none if it cannot,
+so the peak starts from what the fixture and earlier operations left resident.
+Before each reset the probe saves `prior_peak_rss_bytes`. The harness takes the
+maximum of these readings, the import peaks and GNU time's final reading for
+the whole-process `max_rss_bytes`, including setup and verification. Paired
+summaries give the median and range of each resource's paired reductions
+when every pair has readings and every baseline is positive. `writer_rotations`
+counts the writer rotations each import performed, from the importer's
+`tracing` events.
 
 ```sh
 benchmark run git-closure-import --profile smoke --output /tmp/git-closure-smoke.json
@@ -3314,9 +3347,16 @@ benchmark run git-closure-import --counts 256 --max-buffered-bytes 67108864 --fi
 `--layout loose|packed|both` selects Git source layout. Repeated contents are
 highly compressible and differ by file index, encouraging Git pack deltas.
 Random contents use a deterministic xorshift sequence; mixed workloads use a
-large file every 16 entries and 1 KiB files otherwise. Source generation and
-Git packing are outside import timing. Cold means a fresh Casita destination,
-not a cold operating-system page cache.
+large file every 16 entries and 1 KiB files otherwise. Cold imports start
+with a fresh Casita destination. The probe does not clear the operating
+system's page cache.
+
+The shared fixture for `git-closure-import`, `git-closure-import-small-files`
+and `git-closure-import-rotation` now writes loose blobs in-process with
+gix. Earlier versions spawned Git for each blob. Git still builds the
+trees and packs. Setup runs outside the import timer, but can affect
+allocator and cache state. Use the same fixture on both sides of a
+comparison, including when revisiting older results.
 
 For comparisons, preserve the baseline integration-test executable and supply
 `--baseline-binary /path/to/baseline --probe-binary /path/to/candidate --no-build`.
@@ -3372,6 +3412,76 @@ paired reduction of 31% (23% to 44%), as the stored blob witnesses fell from
 16384 to none. Wide deltas probe every present blob either way and stayed
 within noise: a median 3% reduction, with pairs from 26% slower to 9% faster.
 The host was shared.
+
+### Git closure writer rotation
+
+`git-closure-import-rotation` imports 1 KiB files from a loose source into a
+local repository. Two trees and 32,766 files fill eight publications of
+4,096 objects. The writer finishes that 16-object decode group before
+rotating. The next group starts at file 32,769. The suite manifest passes
+`--rotation-profile` automatically, both standalone and in `benchmark all`.
+Smoke requires zero rotations at 32,768 files and one at 32,769. Standard
+adds 65,536 and 131,072 files and requires one and three rotations. Warm
+and delta imports must never rotate in this fixture.
+
+Use `--counts` to select a subset. For other counts supply matching
+`--expected-rotations FILES=ROTATIONS,...`. In `benchmark revisions`, the
+selected baseline (the first revision by default) may predate rotation.
+Other revisions must emit the expected rotation events. All revisions
+must pass the import, reuse, witness and closure checks.
+
+`git-closure-import-links` isolates publications triggered by the link
+limit. Seven, eight or nine trees share already stored blobs. Each tree
+has one fewer link than the limit, exactly that many, or one more. With
+one tree per decode group, only the ninth tree at or above the limit
+requires a new writer. Smoke uses a limit of 64 and standard uses 4,096
+in the same importer that normally publishes at 1,000,000 links. The
+probe checks reuse, rotations and complete witnessed closures after
+collection. Rotation limits the publication history on one writer.
+Individual wide trees, a group's remaining objects and the final proof
+of selected roots can still require substantial space.
+
+```sh
+benchmark run git-closure-import-links --profile smoke --output /tmp/git-closure-links.json
+benchmark run git-closure-import-rotation --profile smoke --output /tmp/git-closure-rotation.json
+benchmark revisions BASE HEAD --suite git-closure-import-rotation -- --profile smoke
+```
+
+For paired measurements, compare the rotation change with its parent to
+isolate rotation, then with the upstream base to measure the whole change
+set. Use the same source reopening window and the same measurement code
+in all three builds. In isolated baseline checkouts, replace the permanent
+workload in `crates/casita/tests/git_closure_import.rs` with the candidate's
+version. Copy from the doc comment on `process_written_bytes` through the
+closing brace and newline of `run_git_closure_benchmark`. This block is the
+input to `probe_sha256`. Leave each revision's witness policy and library
+unchanged. Record the probe patch, source revisions, common lockfile,
+toolchain, flags and executable digests in the build manifests.
+
+```sh
+# In each checkout, use a separate target directory and save the reported executable.
+CARGO_TARGET_DIR="$PWD/target" cargo test --locked --release -p casita \
+  --no-default-features --features native,git,experimental \
+  --test git_closure_import --no-run --message-format=json
+# In the candidate checkout, use the same tmpfs and allowed CPUs for both runs.
+for base in parent upstream; do
+  TMPDIR=/dev/shm benchmark run git-closure-import-rotation --profile standard \
+    --repetitions 5 --cpu-affinity 0,1,2,3 --no-build \
+    --baseline-binary "/path/to/$base" --probe-binary /path/to/candidate \
+    --output "/tmp/git-closure-rotation-$base.json"
+  gzip -k "/tmp/git-closure-rotation-$base.json"
+done
+```
+
+Keep compressed raw samples and build manifests together in the local
+results archive under `benchmarks/results/`. Commit the report and its
+build and result fingerprints. Report the median and range across
+alternating pairs for each count, including any regressions at the first
+rotation.
+
+The [writer rotation report](reports/2026-12-17-git-closure-rotation/README.md)
+compares both baselines with the 32 MiB source window. It separates the
+cold import's peak RSS from the peak over all four operations and audits.
 
 ## Git closure audit
 

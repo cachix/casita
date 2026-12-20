@@ -1,0 +1,49 @@
+{
+  "command": [
+    "cargo",
+    "test",
+    "--release",
+    "--locked",
+    "-p",
+    "casita",
+    "--no-default-features",
+    "--features",
+    "native,git,experimental",
+    "--test",
+    "git_closure_import",
+    "--no-run",
+    "--message-format=json"
+  ],
+  "rustc_version": "rustc 1.96.0 (ac68faa20 2026-05-25)\nbinary: rustc\ncommit-hash: ac68faa20c58cbccd01ee7208bf3b6e93a7d7f96\ncommit-date: 2026-05-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.96.0\nLLVM version: 22.1.2",
+  "rustflags": "",
+  "lockfile_sha256": "f502c5beac0845e47084920e219c86823cf385e57df59ca531647a9244327bda",
+  "probe_sha256": "a65adae4deb928aa24a0310decc728bc5ee00ede880dd73bd9d31a1d0c46186f",
+  "builds": {
+    "upstream": {
+      "measured_commit": "39db612a0f4824a455e1e1e30c1fdefe62b48e61",
+      "source_sha256": "e8d87d5cb840f7ae957eae7008a11b04b08ca03d5103b44944eec19cd3e48f68",
+      "test_source_sha256": "53e09ffd627f6318e65a3d05ea92a1042a14c65c2c4b47af180797905b28a348",
+      "executable_sha256": "66a0446b4a748043f2bc1a78093f359fb59ca02f051718cbebfec32fdba6e161"
+    },
+    "parent": {
+      "measured_commit": "0d72c82488af0fee7cbeff7436ea7aac72ff761b",
+      "source_sha256": "15b5c8b446e07cfb3b88039efb2672400d5058562db3354931419eded43beb0e",
+      "test_source_sha256": "fdeb320adc39509509ac6da6e9737cd0f0da946ebe011475e1e65000837f9b0c",
+      "executable_sha256": "2b7df921525971e7922cd6a033bfdeb969076f181d4fe190e5e3db497560a5f8"
+    },
+    "candidate": {
+      "measured_commit": "fe2c12d7d19e0118b89872769bb5751c4b769216",
+      "source_sha256": "2364534e5e83c216feae48e2e870556a420902551435ba0261d08c7d37eb60b3",
+      "test_source_sha256": "b142abdd94ddade73c1f9dc472c0b60bc401f408604e134ad25bc9f1085837f3",
+      "executable_sha256": "46173402d5d4fa0626235749fc83e8a7d2d135fd9248ea65875275cd3de6c632"
+    }
+  },
+  "results_sha256": {
+    "paired-parent-131072.json": "15cf325b325f244958d46728d5860d34c86f916f0e97ed472d6e8ea9f76e03cc",
+    "paired-parent-32768.json": "40df4c7cac0d69554fd0e9fedfe077f00829b0f65c98512bc589bef7b3d7e54d",
+    "paired-parent-65536.json": "8166701a9a0c820506307ab4ab5dd3807ea499ddbda94bf295f8fdaadd709e15",
+    "paired-upstream-131072.json": "494d1a0e744886a56de844e9fddceea53981359a3dbd9491d25b1239527a48ed",
+    "paired-upstream-32768.json": "a99a1ca0a31cd044760d619068b45b34fd5e3c793e00b1c9eab796604b731925",
+    "paired-upstream-65536.json": "ed5bf7acafa77f945ef8167be1642795359c9ec4f2af94a3232c5dc7b391403a"
+  }
+}

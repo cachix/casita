@@ -64,6 +64,30 @@ class AllSuiteTests(unittest.TestCase):
         self.assertEqual(workload[workload.index("--counts") + 1], "16384")
         self.assertEqual(workload[workload.index("--file-bytes") + 1], "64")
 
+    def test_rotation_closure_imports_straddle_the_first_local_writer_rotation(self):
+        from benchmarks.suites.git_closure_import import parse_args
+
+        commands = runner.build_commands(["git-closure-import", "git-closure-import-rotation"],
+                                         pathlib.Path("/build"))
+        self.assertEqual(len(commands), 1)
+        entry, = [entry for entry in cli.entrypoints() if entry["id"] == "git-closure-import-rotation"]
+        for profile, expected in [("smoke", {32768: 0, 32769: 1}),
+                                  ("standard", {32768: 0, 32769: 1, 65536: 1, 131072: 3})]:
+            args = runner.suite_arguments(entry["id"], pathlib.Path("/binaries"), profile, 1)
+            self.assertIn("/binaries/git_closure_import", args)
+            for options in (args, ["--profile", profile]):
+                parsed = parse_args([*entry["default_arguments"], *options, "--output", "result.json"])
+                self.assertEqual(parsed.backend, "local")
+                self.assertEqual(parsed.counts, list(expected))
+                self.assertEqual(parsed.expected_rotations, expected)
+
+    def test_link_rotation_uses_the_git_library_probe(self):
+        commands = runner.build_commands(["git-closure-import-links"], pathlib.Path("/build"))
+        self.assertTrue(any("--lib" in command and "--all-features" in command for command in commands))
+        args = runner.suite_arguments("git-closure-import-links", pathlib.Path("/binaries"), "smoke", 1)
+        self.assertIn("/binaries/casita-lib-test", args)
+        self.assertIn("--no-build", args)
+
     def test_git_closure_audit_builds_and_receives_its_custom_format_probe(self):
         commands = runner.build_commands(["git-closure-audit"], pathlib.Path("/build"))
         self.assertEqual(len(commands), 1)

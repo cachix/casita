@@ -25,6 +25,19 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   input before decoding. Closure witnesses are committed in batches of at most
   `max_batch_objects`, and only once the whole selection is proven complete.
   Repeating an interrupted import completes them.
+- `GitClosureImport::with_cancellation_check` stops an import cooperatively
+  between discovery, decoding and object publication batches, between decoded
+  objects, and before completeness marking. Once marking starts, the importer
+  stops polling for cancellation. The experimental API returns
+  `GitClosureImportError::Cancelled` on cancellation. The application API
+  reports the non-retryable `ErrorKind::Cancelled`.
+  Partially imported records stay unrooted without completeness marks, and
+  repeating the import reuses any that collection has not removed.
+- `MutationSession::rotate` replaces a session's staging pin and payload batch
+  within the same admitted operation, releasing what earlier publications
+  pinned without repeating mutation-start maintenance or discovery. Callers
+  retain published objects independently first. A failed or cancelled
+  rotation keeps the original session.
 
 - `MutationSession::stage_object_reader_with_size` verifies an exact-length
   source while writing it, avoiding a verification reread of the stored payload.
@@ -185,6 +198,11 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   retries once from storage.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
+- `Repository::import` limits how many Git closure publications accumulate
+  on one staging pin. After eight publications it finishes the current
+  decoded group and replaces the writer if another group arrives. A read
+  hold protects earlier publications. Imports into a caller's
+  `MutationSession` keep that session's writer.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
   larger individual chunks run alone. A lone chunk of at most 4 KiB
   is hashed inline.

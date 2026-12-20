@@ -38,8 +38,12 @@ chosen path too.
 
 ## Active operations also retain data
 
-Mutation sessions protect staged payloads until publication finishes or the
-session ends. A retention hold keeps the snapshot it read usable while other
+Mutation sessions protect staged payloads during publication. The current
+writer retains published objects until the next successful rotation or until
+the session is dropped. Publish a root or acquire a retention hold before
+either event to keep unrooted objects live.
+
+A retention hold keeps the snapshot it read usable while other
 writers and collection proceed. Collection preserves these pinned lifetimes
 while removing unrelated garbage.
 

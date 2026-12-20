@@ -39,12 +39,14 @@ class SuiteBuildSpec:
     supports_no_build: bool = True
     supports_report: bool = True
     records_revision: bool = False
+    revision_role_option: str | None = None
 
 
 SUITE_BUILD_SPECS = {
     "git-closure-import": SuiteBuildSpec(
         ("test", "--release", "--no-default-features", "--features", "native,git,experimental", "--test", "git_closure_import", "--no-run", "--message-format=json"),
         "--probe-binary", "git_closure_import", cargo_json_test="git_closure_import", supports_report=False,
+        revision_role_option="--revision-role",
     ),
     "git-closure-audit": SuiteBuildSpec(
         ("test", "--release", "--no-default-features", "--features", "native,git,experimental", "--test", "git_closure_custom_formats", "--no-run", "--message-format=json"),
@@ -185,6 +187,10 @@ SUITE_BUILD_SPECS["git-ingest-scheduling"] = SuiteBuildSpec(
 )
 SUITE_BUILD_SPECS["git-import-profile"] = SUITE_BUILD_SPECS["git-ingest-scheduling"]
 SUITE_BUILD_SPECS["git-closure-import-small-files"] = SUITE_BUILD_SPECS["git-closure-import"]
+SUITE_BUILD_SPECS["git-closure-import-rotation"] = SUITE_BUILD_SPECS["git-closure-import"]
+SUITE_BUILD_SPECS["git-closure-import-links"] = dataclasses.replace(
+    SUITE_BUILD_SPECS["git-ingest-scheduling"], supports_report=False,
+)
 SUITE_BUILD_SPECS["git-ingest-concurrency"] = SuiteBuildSpec(
     ("build", "--release", "--features", "cli,git", "--bin", "casita"),
     "--casita-bin", "casita", relative_artifact="release/casita",
@@ -221,6 +227,7 @@ SUITE_BUILD_SPECS["held-catalog-gc"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["catalog-marking"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["cleanup-batches"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["mutation-catalog"] = SUITE_BUILD_SPECS["metadata-collection"]
+SUITE_BUILD_SPECS["mutation-rotation"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["filesystem-outputs"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["filesystem-reuse"] = dataclasses.replace(SUITE_BUILD_SPECS["repository"], records_revision=False)
 SUITE_BUILD_SPECS["output-import"] = SUITE_BUILD_SPECS["metadata-collection"]
@@ -286,6 +293,7 @@ CONTROLLED_SUITE_OPTIONS = {
     "--helper",
     "--html",
     "--baseline-helper",
+    "--baseline-binary",
     "--keep-work",
     "--no-build",
     "--output",
@@ -294,6 +302,7 @@ CONTROLLED_SUITE_OPTIONS = {
     "--report",
     "--require-clean",
     "--probe-binary",
+    "--revision-role",
 }
 
 
@@ -832,10 +841,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
                 output = artifact_dir / f"{revision.label}-round-{round_index + 1:03d}.json"
+                forwarded = suite_arguments
+                if build_spec.revision_role_option:
+                    role = "baseline" if revision.label == baseline else "candidate"
+                    forwarded = [*suite_arguments, build_spec.revision_role_option, role]
                 exit_code = invoke_suite(
                     args.suite,
                     build_spec,
-                    suite_arguments,
+                    forwarded,
                     revision,
                     binaries[revision.label],
                     output,
