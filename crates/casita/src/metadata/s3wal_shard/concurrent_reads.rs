@@ -16,9 +16,18 @@ pub(super) struct FetchControl {
     blocked: Mutex<BTreeMap<Digest, Transfer>>,
     hits_before_fetch: std::sync::OnceLock<u64>,
     replacement: Option<Arc<Bytes>>,
+    pause_registration: Option<(Digest, Arc<tokio::sync::Notify>)>,
 }
 
 impl FetchControl {
+    pub(super) async fn before_registration(&self, reference: &ObjectShardRef) {
+        if let Some((digest, resume)) = &self.pause_registration
+            && *digest == reference.digest
+        {
+            resume.notified().await;
+        }
+    }
+
     fn assert_cancelled(&self) {
         for transfer in self.blocked.lock().unwrap().values_mut() {
             assert!(transfer.release.is_closed());
@@ -180,6 +189,206 @@ async fn a_known_error_cancels_reads_beyond_the_verified_prefix() {
 }
 
 #[tokio::test]
+async fn queued_miss_uses_a_shard_cached_by_another_lookup() {
+    let shards = [0, 1, 2, 3, 4].map(shard);
+    let fixture = Fixture::new(&shards);
+    for shard in &shards {
+        fixture.store(shard).await;
+    }
+    let keys = [0, 1, 2, 3, 4];
+    let mut lookup = Box::pin(fixture.lookup(&keys));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(fixture.control().pending(), 4);
+
+    let mut other = Box::pin(fixture.lookup(&[4]));
+    assert!(futures::poll!(&mut other).is_pending());
+    let hit = fixture.finish(4, other.as_mut()).await.unwrap();
+    assert_eq!(hit.into_entries().unwrap(), [Some(record(4))]);
+
+    for index in 0..3 {
+        assert!(fixture.finish(index, lookup.as_mut()).await.is_none());
+    }
+    assert_eq!(fixture.reader.stats().get_requests, 5);
+    let batch = fixture.finish(3, lookup.as_mut()).await.unwrap();
+    assert_eq!(batch.into_entries().unwrap(), keys.map(|i| Some(record(i))));
+    assert_eq!(fixture.reader.stats().cache_hits, 1);
+}
+
+#[tokio::test]
+async fn admitted_miss_uses_a_shard_cached_before_transfer_registration() {
+    let shards = [0, 1, 2, 3, 4].map(shard);
+    let mut fixture = Fixture::new(&shards);
+    for shard in &shards {
+        fixture.store(shard).await;
+    }
+    let mut other = Fixture {
+        reader: fixture.reader.clone(),
+        map: fixture.map.clone(),
+    };
+    other.reader.fetch_control = Some(Arc::default());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    Arc::get_mut(fixture.reader.fetch_control.as_mut().unwrap())
+        .unwrap()
+        .pause_registration = Some((shards[4].reference.digest, resume.clone()));
+
+    let keys = [0, 1, 2, 3, 4];
+    let mut lookup = Box::pin(fixture.lookup(&keys));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(fixture.control().pending(), 4);
+    let mut filling = Box::pin(other.lookup(&[4]));
+    assert!(futures::poll!(&mut filling).is_pending());
+
+    // Admit the fifth shard while its other reader is still downloading it.
+    assert!(fixture.finish(0, lookup.as_mut()).await.is_none());
+    let filled = other.finish(4, filling.as_mut()).await.unwrap();
+    assert_eq!(filled.into_entries().unwrap(), [Some(record(4))]);
+    resume.notify_one();
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(fixture.reader.stats().get_requests, 5);
+    for index in [1, 2] {
+        assert!(fixture.finish(index, lookup.as_mut()).await.is_none());
+    }
+    let batch = fixture.finish(3, lookup.as_mut()).await.unwrap();
+    assert_eq!(batch.into_entries().unwrap(), keys.map(|i| Some(record(i))));
+    assert_eq!(fixture.reader.stats().cache_hits, 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_download_with_a_poisoned_cache_releases_the_waiter() {
+    let fixture = Fixture::new(&[shard(0)]);
+    let mut owner = Box::pin(fixture.lookup(&[0]));
+    let mut waiter = Box::pin(fixture.lookup(&[0]));
+    assert!(futures::poll!(&mut owner).is_pending());
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(fixture.reader.stats().get_requests, 1);
+
+    let cache = &fixture.reader.cache;
+    let panic = std::panic::catch_unwind(|| {
+        let _guard = cache.lock().unwrap();
+        panic!("poison the cache during the shared download");
+    });
+    assert!(panic.is_err());
+    drop(owner);
+    fixture.control().assert_cancelled();
+
+    let std::task::Poll::Ready(batch) = futures::poll!(&mut waiter) else {
+        panic!("waiter still blocked on the cancelled download");
+    };
+    assert!(matches!(batch.error, Some(MetadataError::Poisoned)));
+    assert!(cache.is_poisoned());
+    assert_eq!(fixture.reader.stats().get_requests, 1);
+}
+
+#[tokio::test]
+async fn late_waiter_reuses_the_first_waiters_completed_retry() {
+    let shard = shard(0);
+    let fixture = Fixture::new(std::slice::from_ref(&shard));
+    fixture.store(&shard).await;
+    let mut leader = Box::pin(fixture.lookup(&[0]));
+    assert!(futures::poll!(&mut leader).is_pending());
+
+    let mut reader = fixture.reader.clone();
+    reader.fetch_control = None;
+    let key = record(0);
+    let lookup = || reader.lookup::<ObjectRecord>(&fixture.map, key.key());
+    let mut first = Box::pin(lookup());
+    let mut late = Box::pin(lookup());
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut late).is_pending());
+    drop(leader);
+    fixture.control().assert_cancelled();
+
+    // Poll the second waiter only after the replacement GET has unregistered.
+    assert_eq!(first.await.unwrap(), Some(record(0)));
+    assert!(reader.cache.lock().unwrap().pending.is_empty());
+    assert_eq!(late.await.unwrap(), Some(record(0)));
+    assert_eq!(reader.stats().get_requests, 2);
+    assert_eq!(reader.stats().cache_hits, 1);
+}
+
+#[tokio::test]
+async fn refresh_waiter_still_requires_storage_after_owner_cancellation() {
+    let shard = shard(0);
+    let fixture = Fixture::new(std::slice::from_ref(&shard));
+    let mut leader = Box::pin(fixture.lookup(&[0]));
+    assert!(futures::poll!(&mut leader).is_pending());
+
+    // The waiter observes damage and joins the existing storage transfer.
+    let mut reader = fixture.reader.clone();
+    reader.fetch_control = None;
+    reader.damage_cached_birth(&shard);
+    let key = record(0);
+    let mut waiter = Box::pin(reader.lookup::<ObjectRecord>(&fixture.map, key.key()));
+    assert!(futures::poll!(&mut waiter).is_pending());
+    assert_eq!(reader.stats().get_requests, 1);
+    drop(leader);
+    fixture.control().assert_cancelled();
+
+    // A good cache replacement cannot fulfill the outstanding refresh.
+    reader
+        .cache
+        .lock()
+        .unwrap()
+        .insert(shard.reference.digest, Arc::new(shard.bytes.clone()));
+    assert!(matches!(waiter.await, Err(MetadataError::Backend(_))));
+    assert_eq!(reader.stats().get_requests, 2);
+    assert_eq!(reader.stats().cache_hits, 0);
+}
+
+#[tokio::test]
+async fn damage_discovered_on_refill_keeps_only_the_unresolved_suffix_active() {
+    let last = 1000 + OBJECT_BLOCK_ENTRIES as u32;
+    let entries = (1000..=last)
+        .map(record)
+        .map(StoredObject::unvalidated)
+        .collect::<Vec<_>>();
+    let wide = encode_object_shard(&entries).unwrap();
+    let shards = [shard(0), shard(1), shard(2), shard(3), wide];
+    let fixture = Fixture::new(&shards);
+    fixture.store(&shards[0]).await;
+    let keys = [1000, 1, last, 0, 2, 3];
+    let mut lookup = Box::pin(fixture.lookup(&keys));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(fixture.control().pending(), 4);
+    fixture.reader.damage_cached_birth(&shards[4]);
+    assert!(fixture.finish(0, lookup.as_mut()).await.is_none());
+    assert_eq!(fixture.reader.stats().get_requests, 5);
+    let batch = fixture
+        .finish(1, lookup.as_mut())
+        .await
+        .expect("the first cached block precedes the error, but its refresh does not");
+    assert_eq!(batch.entries, [Some(record(1000))]);
+    assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
+    fixture.control().assert_cancelled();
+}
+
+#[tokio::test]
+async fn queued_refresh_still_reads_storage_after_cache_replacement() {
+    let shards = [0, 1, 2, 3, 4].map(shard);
+    let mut fixture = Fixture::new(&shards);
+    for shard in &shards[..4] {
+        fixture.store(shard).await;
+    }
+    // Only the cache has a valid replacement for the damaged fifth shard.
+    fixture.reader.damage_cached_birth(&shards[4]);
+    Arc::get_mut(fixture.reader.fetch_control.as_mut().unwrap())
+        .unwrap()
+        .replacement = Some(Arc::new(shards[4].bytes.clone()));
+
+    let mut lookup = Box::pin(fixture.lookup(&[0, 1, 2, 3, 4]));
+    assert!(futures::poll!(&mut lookup).is_pending());
+    assert_eq!(fixture.control().pending(), 4);
+    for index in 0..3 {
+        assert!(fixture.finish(index, lookup.as_mut()).await.is_none());
+    }
+    assert_eq!(fixture.reader.stats().get_requests, 5);
+    assert!(fixture.finish(3, lookup.as_mut()).await.is_none());
+    let batch = fixture.finish(4, lookup.as_mut()).await.unwrap();
+    assert_eq!(batch.entries, [0, 1, 2, 3].map(|i| Some(record(i))));
+    assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
+}
+
+#[tokio::test]
 async fn admission_bounds_declared_bytes_and_transfer_count() {
     let limit = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES;
     for (sizes, count) in [
@@ -280,7 +489,7 @@ async fn cancelling_a_shared_read_lets_a_waiter_retry_while_the_prefix_is_blocke
     assert_eq!(batch.entries, [Some(record(0))]);
     assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
     fixture.control().assert_cancelled();
-    assert!(reader.pending.lock().unwrap().is_empty());
+    assert!(reader.cache.lock().unwrap().pending.is_empty());
 }
 
 #[tokio::test]
@@ -446,7 +655,7 @@ async fn limited_store_drops_later_reads_while_the_prefix_waits_for_a_permit() {
             .expect("irrelevant reads held the permits needed by the first input");
         assert!(batch.entries.is_empty());
         assert!(matches!(batch.error, Some(MetadataError::Corruption(_))));
-        assert!(fixture.reader.pending.lock().unwrap().is_empty());
+        assert!(fixture.reader.cache.lock().unwrap().pending.is_empty());
     }
 }
 
@@ -483,7 +692,7 @@ async fn limited_store_releases_permits_and_waiters_take_over_cancelled_reads() 
             .into_entries()
             .unwrap();
         assert_eq!(results, [3, 2, 1, 0].map(|key| Some(record(key))));
-        assert!(fixture.reader.pending.lock().unwrap().is_empty());
+        assert!(fixture.reader.cache.lock().unwrap().pending.is_empty());
         let mut permits = Vec::new();
         for _ in 0..limit {
             let mut read = Box::pin(store.get(&path));
@@ -517,7 +726,7 @@ async fn overlapping_reads_share_only_active_transfers_and_scatter_errors_in_inp
     assert!(matches!(left.error, Some(MetadataError::Backend(_))));
     assert!(matches!(right.error, Some(MetadataError::Backend(_))));
     assert_eq!(fixture.reader.stats().coalesced_reads, 3);
-    assert!(fixture.reader.pending.lock().unwrap().is_empty());
+    assert!(fixture.reader.cache.lock().unwrap().pending.is_empty());
 
     fixture.store(&shards[1]).await;
     let mut retry = Box::pin(fixture.lookup(&[1]));

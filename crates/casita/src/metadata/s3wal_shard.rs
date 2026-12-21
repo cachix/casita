@@ -165,7 +165,6 @@ pub(super) struct ObjectShardStorage {
     pub(super) pins: Arc<dyn super::PinStore>,
     cache: Arc<Mutex<ShardCache>>,
     metrics: Arc<ObjectShardMetrics>,
-    pending: Arc<PendingFetches>,
     // Only operation-scoped clones carry this cell. Cached metadata views and
     // the long-lived store never keep abandoned write candidates pinned.
     write_pin: Option<Arc<tokio::sync::OnceCell<super::DataPinLease>>>,
@@ -202,17 +201,32 @@ struct FetchKey {
 type FetchResult = Result<VerifiedObjectShard, MetadataError>;
 // A lone reader needs only the map entry. Allocate a channel when a
 // second reader actually needs to wait for the transfer.
-type PendingFetches = Mutex<BTreeMap<FetchKey, Option<broadcast::Sender<FetchResult>>>>;
+type PendingFetches = BTreeMap<FetchKey, Option<broadcast::Sender<FetchResult>>>;
+
+enum Acquisition<'a> {
+    Cached(Arc<Bytes>),
+    Wait(broadcast::Receiver<FetchResult>),
+    Download(PendingFetch<'a>),
+}
+
+/// Only fresh storage results can be shared with a caller repairing damage.
+enum ShardRead {
+    Cached(Arc<Bytes>),
+    Downloaded(VerifiedObjectShard),
+}
 
 struct PendingFetch<'a> {
-    pending: &'a PendingFetches,
+    cache: &'a Mutex<ShardCache>,
     key: Option<FetchKey>,
 }
 
 impl PendingFetch<'_> {
     fn unregister(&mut self) -> Option<broadcast::Sender<FetchResult>> {
         let key = self.key.take()?;
-        self.pending.lock().ok()?.remove(&key)?
+        // A stranded sender would keep waiters asleep. Recover the guard
+        // only for cleanup and leave the cache poisoned for future reads.
+        let mut cache = self.cache.lock().unwrap_or_else(|error| error.into_inner());
+        cache.pending.remove(&key).flatten()
     }
 }
 
@@ -223,6 +237,7 @@ impl Drop for PendingFetch<'_> {
 }
 
 struct ShardCache {
+    pending: PendingFetches,
     capacity: usize,
     bytes: usize,
     values: BTreeMap<Digest, Arc<Bytes>>,
@@ -285,7 +300,6 @@ impl ObjectShardStorage {
             prefix: Arc::new(prefix),
             cache: Arc::new(Mutex::new(ShardCache::new(cache_bytes))),
             metrics: Arc::new(ObjectShardMetrics::default()),
-            pending: Arc::default(),
             write_pin: None,
             #[cfg(test)]
             deletion_pause: Arc::default(),
@@ -635,35 +649,39 @@ impl ObjectShardStorage {
         }
         // Resolve every hit before a miss or refresh can evict another
         // shard in this batch. Only unresolved requests need storage.
-        requests.retain(|_, request| {
-            let cached = self.read_cached(request.reference, |shard| {
-                let found = request.decode(keys, shard);
-                let verified = found.entries.len();
-                request.scatter(LookupBatch::complete(found.entries), &mut batch);
-                request.slots.drain(..verified);
-                match found.error {
-                    Some(error) => Err(error),
-                    None => Ok(()),
-                }
+        let (first, mut queued) = {
+            let mut pending = requests.into_values().filter_map(|request| {
+                let read = match self.cached(request.reference) {
+                    Ok(None) => {
+                        return Some(QueuedFetch {
+                            request,
+                            policy: ReadPolicy::UseCache,
+                        });
+                    }
+                    Ok(Some(bytes)) => Ok(ShardRead::Cached(bytes)),
+                    Err(error) => Err(error),
+                };
+                request.resolve(self, keys, &mut batch, read)
             });
-            match cached {
-                Ok(None) => return true,
-                Ok(Some(())) => {}
-                Err(error) => request.scatter(LookupBatch::failed(error), &mut batch),
+            let Some(first) = pending.next() else {
+                return batch;
+            };
+            (first, pending.collect::<VecDeque<_>>())
+        };
+        // A single fetch needs neither a queue allocation nor a boxed future.
+        if queued.is_empty() {
+            let mut pending = Some(first);
+            while let Some(mut next) = pending {
+                next.request.prune(&batch);
+                if next.request.slots.is_empty() {
+                    break;
+                }
+                let read = self.fetch(next.request.reference, next.policy).await;
+                pending = next.request.resolve(self, keys, &mut batch, read);
             }
-            false
-        });
-        if requests.len() > 1 {
-            self.read_concurrently(keys, requests.into_values(), &mut batch)
-                .await;
-            return batch;
-        }
-        for mut request in requests.into_values() {
-            request.prune(&batch);
-            if !request.slots.is_empty() {
-                let fetched = self.fetch(request.reference).await;
-                request.scatter_fetch(keys, fetched, &mut batch);
-            }
+        } else {
+            queued.push_front(first);
+            self.read_concurrently(keys, queued, &mut batch).await;
         }
         batch
     }
@@ -678,20 +696,18 @@ impl ObjectShardStorage {
         .await
     }
 
-    /// Return a checked hit, or evict damaged bytes and request a fetch.
-    fn read_cached<T>(
+    /// Check a cache candidate outside the lock. Evict only the copy we checked.
+    fn decode_cached<T>(
         &self,
         reference: &ObjectShardRef,
+        bytes: Arc<Bytes>,
         decode: impl FnOnce(&VerifiedObjectShard) -> io::Result<T>,
-    ) -> Result<Option<T>, MetadataError> {
-        let Some(bytes) = self.cached(reference)? else {
-            return Ok(None);
-        };
+    ) -> Result<CacheRead<T>, MetadataError> {
         if let Ok(entries) =
             VerifiedObjectShard::cached(bytes.clone(), reference).and_then(|shard| decode(&shard))
         {
             self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(entries));
+            return Ok(CacheRead::Hit(entries));
         }
         #[cfg(test)]
         if let Some(control) = &self.fetch_control {
@@ -701,7 +717,7 @@ impl ObjectShardStorage {
             .lock()
             .map_err(|_| MetadataError::Poisoned)?
             .evict(reference.digest, &bytes);
-        Ok(None)
+        Ok(CacheRead::Damaged)
     }
 
     /// Retry a failed cache read once against authenticated storage bytes.
@@ -710,10 +726,20 @@ impl ObjectShardStorage {
         reference: &ObjectShardRef,
         mut decode: impl FnMut(&VerifiedObjectShard) -> io::Result<T>,
     ) -> Result<T, MetadataError> {
-        if let Some(entries) = self.read_cached(reference, &mut decode)? {
-            return Ok(entries);
+        let mut policy = ReadPolicy::UseCache;
+        loop {
+            match self.fetch(reference, policy).await? {
+                ShardRead::Cached(bytes) => {
+                    match self.decode_cached(reference, bytes, &mut decode)? {
+                        CacheRead::Hit(entries) => return Ok(entries),
+                        CacheRead::Damaged => policy = ReadPolicy::Refresh,
+                    }
+                }
+                ShardRead::Downloaded(shard) => {
+                    return decode(&shard).map_err(|error| shard_corruption(reference, error));
+                }
+            }
         }
-        decode(&self.fetch(reference).await?).map_err(|error| shard_corruption(reference, error))
     }
 
     /// Refill each available slot with a miss or refresh. The byte budget
@@ -721,10 +747,10 @@ impl ObjectShardStorage {
     /// when idle. After an error, skip queued reads and drop active reads
     /// whose first unresolved slot is at or after the failing input slot.
     /// Dropping the lookup drops all unfinished reads.
-    async fn read_concurrently<'a, P: Projection>(
+    async fn read_concurrently<P: Projection>(
         &self,
         keys: &[&ObjectKey],
-        requests: impl Iterator<Item = ShardRequest<'a>>,
+        mut queued: VecDeque<QueuedFetch<'_>>,
         batch: &mut LookupBatch<P>,
     ) {
         use std::task::Poll;
@@ -732,25 +758,28 @@ impl ObjectShardStorage {
         const MAX_READS: usize = 4;
         const MAX_BYTES: u64 = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES;
 
-        let mut queued = requests.peekable();
-        let mut active = Vec::with_capacity(MAX_READS);
-        let mut bytes = 0_u64;
+        let mut active: Vec<(ShardRequest<'_>, _)> = Vec::with_capacity(MAX_READS);
         loop {
+            // A later read may hold the store permit an earlier one needs.
+            if batch.error.is_some() {
+                active.retain(|(request, _)| request.first_unresolved_slot() < batch.entries.len());
+            }
+            let mut bytes: u64 = active.iter().map(|(r, _)| r.reference.encoded_bytes).sum();
             while active.len() < MAX_READS {
-                let Some(next) = queued.peek() else { break };
-                if next.first_unresolved_slot() >= batch.entries.len() {
-                    queued.next();
+                let Some(next) = queued.front() else { break };
+                if next.request.first_unresolved_slot() >= batch.entries.len() {
+                    queued.pop_front();
                     continue;
                 }
-                let size = next.reference.encoded_bytes;
+                let size = next.request.reference.encoded_bytes;
                 if !active.is_empty() && bytes.saturating_add(size) > MAX_BYTES {
                     break;
                 }
-                let mut request = queued.next().expect("peeked request");
-                request.prune(batch);
+                let mut next = queued.pop_front().expect("peeked request");
+                next.request.prune(batch);
                 bytes += size;
-                let fetch = Box::pin(self.fetch(request.reference));
-                active.push((request, fetch));
+                let fetch = Box::pin(self.fetch(next.request.reference, next.policy));
+                active.push((next.request, fetch));
             }
             if active.is_empty() {
                 break;
@@ -767,13 +796,10 @@ impl ObjectShardStorage {
             })
             .await;
             let (request, _) = active.remove(index);
-            bytes -= request.reference.encoded_bytes;
-            let previous_len = batch.entries.len();
-            request.scatter_fetch(keys, fetched, batch);
-            if batch.entries.len() < previous_len {
-                // A later read may hold the store permit an earlier one needs.
-                active.retain(|(request, _)| request.first_unresolved_slot() < batch.entries.len());
-                bytes = active.iter().map(|(r, _)| r.reference.encoded_bytes).sum();
+            if let Some(refresh) = request.resolve(self, keys, batch, fetched) {
+                // A late cache hit may have verified only a prefix. Reapply the
+                // error cutoff to the remaining slots before starting storage.
+                queued.push_front(refresh);
             }
         }
     }
@@ -904,39 +930,67 @@ impl ObjectShardStorage {
             .get(reference.digest))
     }
 
-    /// Share one physical transfer among overlapping readers of this store.
-    /// Only active transfers occupy the registry. Cancellation closes the
-    /// channel without a result so another reader can take over.
-    async fn fetch(&self, reference: &ObjectShardRef) -> FetchResult {
+    /// Choose between a cache hit, joining a transfer, and registering a
+    /// download under one lock. A completed download publishes its bytes
+    /// before removing its registration, so a miss cannot slip between them.
+    fn acquire(
+        &self,
+        reference: &ObjectShardRef,
+        policy: ReadPolicy,
+    ) -> Result<Acquisition<'_>, MetadataError> {
         use std::collections::btree_map::Entry;
 
         let key = FetchKey {
             digest: reference.digest,
             encoded_bytes: reference.encoded_bytes,
         };
-        loop {
-            let mut waiter = {
-                let mut pending = self.pending.lock().map_err(|_| MetadataError::Poisoned)?;
-                match pending.entry(key) {
-                    Entry::Occupied(entry) => entry
-                        .into_mut()
-                        .get_or_insert_with(|| broadcast::Sender::new(1))
-                        .subscribe(),
-                    Entry::Vacant(entry) => {
-                        entry.insert(None);
-                        break;
+        let mut cache = self.cache.lock().map_err(|_| MetadataError::Poisoned)?;
+        if matches!(policy, ReadPolicy::UseCache)
+            && let Some(bytes) = cache.get(key.digest)
+        {
+            return Ok(Acquisition::Cached(bytes));
+        }
+        Ok(match cache.pending.entry(key) {
+            Entry::Occupied(entry) => Acquisition::Wait(
+                entry
+                    .into_mut()
+                    .get_or_insert_with(|| broadcast::Sender::new(1))
+                    .subscribe(),
+            ),
+            Entry::Vacant(entry) => {
+                entry.insert(None);
+                Acquisition::Download(PendingFetch {
+                    cache: &self.cache,
+                    key: Some(key),
+                })
+            }
+        })
+    }
+
+    /// Only the transfer owner downloads. A cancelled owner closes the
+    /// channel, so waiters repeat the entire acquisition with their own policy.
+    async fn fetch(
+        &self,
+        reference: &ObjectShardRef,
+        policy: ReadPolicy,
+    ) -> Result<ShardRead, MetadataError> {
+        #[cfg(test)]
+        if let Some(control) = &self.fetch_control {
+            control.before_registration(reference).await;
+        }
+
+        let mut registration = loop {
+            match self.acquire(reference, policy)? {
+                Acquisition::Cached(bytes) => return Ok(ShardRead::Cached(bytes)),
+                Acquisition::Wait(mut waiter) => {
+                    if let Ok(result) = waiter.recv().await {
+                        #[cfg(test)]
+                        self.metrics.coalesced_reads.fetch_add(1, Ordering::Relaxed);
+                        return result.map(ShardRead::Downloaded);
                     }
                 }
-            };
-            if let Ok(result) = waiter.recv().await {
-                #[cfg(test)]
-                self.metrics.coalesced_reads.fetch_add(1, Ordering::Relaxed);
-                return result;
+                Acquisition::Download(registration) => break registration,
             }
-        }
-        let mut registration = PendingFetch {
-            pending: &self.pending,
-            key: Some(key),
         };
         let result = self.download(reference).await;
         // Unregister before sending so late subscribers can never miss
@@ -944,7 +998,7 @@ impl ObjectShardStorage {
         if let Some(sender) = registration.unregister() {
             let _ = sender.send(result.clone());
         }
-        result
+        result.map(ShardRead::Downloaded)
     }
 
     async fn get_root(&self, reference: &RootShardRef) -> Result<Arc<Bytes>, MetadataError> {
@@ -1189,6 +1243,7 @@ impl ObjectShardStorage {
 impl ShardCache {
     fn new(capacity: usize) -> Self {
         Self {
+            pending: BTreeMap::new(),
             capacity,
             bytes: 0,
             values: BTreeMap::new(),
@@ -1853,6 +1908,25 @@ impl<P, E> LookupBatch<P, E> {
     }
 }
 
+enum CacheRead<T> {
+    Hit(T),
+    Damaged,
+}
+
+#[derive(Clone, Copy)]
+enum ReadPolicy {
+    /// An ordinary miss may have been filled since the initial cache pass.
+    UseCache,
+    /// A failed cache check requires authenticated storage bytes.
+    Refresh,
+}
+
+/// A shard with unresolved slots after a cache lookup.
+struct QueuedFetch<'a> {
+    request: ShardRequest<'a>,
+    policy: ReadPolicy,
+}
+
 /// The requests one routed object shard answers in a batch lookup.
 struct ShardRequest<'a> {
     reference: &'a ObjectShardRef,
@@ -1860,12 +1934,59 @@ struct ShardRequest<'a> {
     slots: Vec<usize>,
 }
 
-impl ShardRequest<'_> {
+impl<'a> ShardRequest<'a> {
     fn first_unresolved_slot(&self) -> usize {
         *self
             .slots
             .first()
             .expect("a pending read has unresolved slots")
+    }
+
+    /// Scatter a verified prefix immediately. A damaged cache candidate
+    /// leaves only the unresolved suffix for a storage refresh.
+    fn resolve<P: Projection>(
+        mut self,
+        storage: &ObjectShardStorage,
+        keys: &[&ObjectKey],
+        batch: &mut LookupBatch<P>,
+        read: Result<ShardRead, MetadataError>,
+    ) -> Option<QueuedFetch<'a>> {
+        let found = match read {
+            Ok(ShardRead::Cached(bytes)) => {
+                let cached = storage.decode_cached(self.reference, bytes, |shard| {
+                    let found = self.decode(keys, shard);
+                    let verified = found.entries.len();
+                    self.scatter(LookupBatch::complete(found.entries), batch);
+                    self.slots.drain(..verified);
+                    match found.error {
+                        Some(error) => Err(error),
+                        None => Ok(()),
+                    }
+                });
+                match cached {
+                    Ok(CacheRead::Hit(())) => return None,
+                    Ok(CacheRead::Damaged) => {
+                        return Some(QueuedFetch {
+                            request: self,
+                            policy: ReadPolicy::Refresh,
+                        });
+                    }
+                    Err(error) => LookupBatch::failed(error),
+                }
+            }
+            Ok(ShardRead::Downloaded(shard)) => {
+                let found = self.decode(keys, &shard);
+                LookupBatch {
+                    entries: found.entries,
+                    error: found
+                        .error
+                        .map(|error| shard_corruption(self.reference, error)),
+                }
+            }
+            Err(error) => LookupBatch::failed(error),
+        };
+        self.scatter(found, batch);
+        None
     }
 
     fn decode<P: Projection>(
@@ -1888,27 +2009,6 @@ impl ShardRequest<'_> {
                     .partition_point(|&slot| slot < batch.entries.len()),
             );
         }
-    }
-
-    fn scatter_fetch<P: Projection>(
-        &self,
-        keys: &[&ObjectKey],
-        fetched: FetchResult,
-        batch: &mut LookupBatch<P>,
-    ) {
-        let found = match fetched {
-            Ok(shard) => {
-                let found = self.decode(keys, &shard);
-                LookupBatch {
-                    entries: found.entries,
-                    error: found
-                        .error
-                        .map(|error| shard_corruption(self.reference, error)),
-                }
-            }
-            Err(error) => LookupBatch::failed(error),
-        };
-        self.scatter(found, batch);
     }
 
     fn scatter<P>(&self, found: LookupBatch<P>, batch: &mut LookupBatch<P>) {
