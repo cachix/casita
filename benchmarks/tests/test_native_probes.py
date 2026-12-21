@@ -98,7 +98,8 @@ class NativeProbeTests(unittest.TestCase):
                     suite.main(arguments + [str(binary)])
                 self.assertFalse(output.exists())
             for field, value in (("r1_nested_l256_unwitnessed_c4_spill1280_shard_reads 4", "8"),
-                                 ("r128_common32_l64_unwitnessed_c8192_shard_reads 14", "21"),
+                                 ("r64_common63_l64_unwitnessed_c4096_shard_reads 3", "10"),
+                                 ("r128_common32_l64_unwitnessed_c8192_shard_reads 11", "14"),
                                  ("r512_independent_l1_unwitnessed_c8192_shard_reads 5", "3080"),
                                  ("r513_independent_l1_unwitnessed_c8192_shard_reads 8", "15"),
                                  ("r512_independent_l1_unwitnessed_c131072_shard_gets 8", "1")):

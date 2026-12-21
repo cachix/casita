@@ -173,6 +173,7 @@ impl MetadataSnapshot for CountingSnapshot {
 #[derive(Default)]
 struct LinkOwnership {
     links: Vec<std::sync::Weak<[ObjectKey]>>,
+    decoded_arrays: usize,
     before_read: Vec<usize>,
     links_before_read: Vec<usize>,
 }
@@ -189,6 +190,7 @@ impl LinkOwnership {
             // decoded arrays so only its references affect these counts.
             let record = ObjectRecord::decode(&found.record().encode()).unwrap();
             if !record.links().is_empty() {
+                self.decoded_arrays += 1;
                 self.links.push(record.weak_links());
             }
             *found = WitnessedClosureRecord::new(record, found.witness());
@@ -1143,6 +1145,65 @@ async fn nested_targets_outlive_a_lookup_only_when_needed() {
     }
 }
 
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn partially_overlapping_siblings_decode_each_shared_directory_once() {
+    let repository = memory_repository();
+    let session = repository.mutation_session().await.unwrap();
+    let mut shared = Vec::new();
+    let mut staged = vec![session.stage_blob(b"leaf").await.unwrap()];
+    let mut changes = Vec::new();
+    for index in 0..15 {
+        let name = format!("shared-{index}");
+        let directory = Directory::try_from_iter([(component(&name), file(b"leaf"))]).unwrap();
+        shared.push((
+            component(&name),
+            Node::Directory {
+                digest: directory.digest(),
+                size: directory.size(),
+            },
+        ));
+        let child = session.stage_directory(&directory).await.unwrap();
+        changes.push(set(&name, child.record().key()));
+        staged.push(child);
+    }
+    session.publish(staged, changes).await.unwrap();
+
+    // Fill a target group with 256 different lists of 16 links each.
+    let mut roots = Vec::new();
+    let mut staged = Vec::new();
+    for index in 0..256 {
+        let body = format!("private-{index}");
+        let mut entries = shared.clone();
+        entries.push((component("private"), file(body.as_bytes())));
+        let directory = Directory::try_from_iter(entries).unwrap();
+        let parent = session.stage_directory(&directory).await.unwrap();
+        roots.push(parent.record().key().clone());
+        staged.push(parent);
+        staged.push(session.stage_blob(body.as_bytes()).await.unwrap());
+    }
+    session.publish_unrooted(staged).await.unwrap();
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    snapshot.ownership = Some(Mutex::default());
+    let mut peaks = closure::TraversalPeaks::default();
+    let mut verifier = repository.closure_verifier();
+    verifier.peaks = Some(&mut peaks);
+    let mut verified = Vec::new();
+    let outcome = verify_closures_together(
+        verifier,
+        &snapshot,
+        &BTreeMap::new(),
+        &roots,
+        Some(&mut verified),
+    )
+    .await;
+    assert_eq!(outcome, JointWalk::Complete);
+    assert_eq!(verified, roots);
+    let ownership = snapshot.ownership.unwrap().into_inner().unwrap();
+    assert_eq!(ownership.decoded_arrays, 256 + 15);
+    assert_eq!(peaks.target_slots, 256 + 15);
+}
+
 #[tokio::test]
 async fn overlapping_siblings_reuse_a_queued_overlay_record() {
     let repository = memory_repository();
@@ -1184,8 +1245,8 @@ async fn overlapping_siblings_reuse_a_queued_overlay_record() {
     .await;
     assert_eq!(outcome, JointWalk::Complete);
     assert_eq!(verified, roots);
-    // Only the first pair resolves the staged target's stored witness.
-    assert_eq!(*snapshot.contacts.lock().unwrap(), 2);
+    // The first pair resolves the staged target once. The next pair reuses it.
+    assert_eq!(*snapshot.contacts.lock().unwrap(), 1);
 }
 
 #[tokio::test]

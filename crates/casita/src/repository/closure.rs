@@ -626,7 +626,7 @@ async fn walk_closures<PS: BlobStore>(
                 snapshot,
                 overlay,
                 links: record.links(),
-                records: TargetRecords::Leading(leading.records),
+                records: TargetRecords::Grouped(leading),
             };
             if let Err(error) = format
                 .verify_links(
@@ -652,8 +652,8 @@ async fn walk_closures<PS: BlobStore>(
                 queue
                     .push((Some(record.key().clone()), target.clone()))
                     .await?;
-                if let Some(Some(found)) = leading.records.get(position) {
-                    carried.offer(target, found, leading.witnesses[position]);
+                if let Some(found) = leading.get(position) {
+                    carried.offer(target, found.record(), found.witness());
                 }
             }
             // Later lookups only inspect the unprocessed suffix.
@@ -764,10 +764,26 @@ pub(super) struct RepositoryDirectLinkView<'a, PS> {
     pub(super) records: TargetRecords<'a>,
 }
 
+/// A parent's leading links mapped into the group's distinct records.
+#[derive(Clone, Copy)]
+pub(super) struct LeadingTargets<'a> {
+    indices: &'a [usize],
+    records: &'a [Option<WitnessedClosureRecord>],
+}
+
+impl LeadingTargets<'_> {
+    fn get(&self, position: usize) -> Option<&WitnessedClosureRecord> {
+        let &index = self.indices.get(position)?;
+        self.records[index].as_ref()
+    }
+}
+
 /// Records a direct link view already holds for its object's targets.
 pub(super) enum TargetRecords<'a> {
     /// Every committed record, keyed by object. Staged records still win.
     All(&'a HashMap<ObjectKey, ObjectRecord>),
+    /// A resolved prefix sharing records with sibling objects.
+    Grouped(LeadingTargets<'a>),
     /// Records aligned with the object's leading links, already resolved
     /// against the overlay. Links past the prefix are looked up when asked
     /// for, so a short prefix never makes an existing target look absent;
@@ -785,6 +801,11 @@ impl<PS: BlobStore> DirectLinkView for RepositoryDirectLinkView<'_, PS> {
             TargetRecords::All(records) => {
                 if !self.overlay.contains_key(key) {
                     return Ok(records.get(key).cloned());
+                }
+            }
+            TargetRecords::Grouped(leading) => {
+                if let Some(found) = leading.get(position) {
+                    return Ok(Some(found.record().clone()));
                 }
             }
             TargetRecords::Leading(leading) => {

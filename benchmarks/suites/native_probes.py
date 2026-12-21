@@ -149,14 +149,17 @@ ROOTING_READS = {
        for width, reads in ((255, 4), (256, 4), (257, 5), (4095, 33), (4096, 34), (4097, 39))},
     **{rooting_case(1, "nested", 256, corpus=4, spill=budget): (reads, 0)
        for budget, reads in ((1279, 5), (1280, 4), (1281, 4))},
+    # Each group covers up to 64 distinct lists of 64 links. Shared keys
+    # occupy one lookup slot and can be carried into the next group.
     **{rooting_case(roots, children, 64, corpus=roots * 64): (reads, 0)
-       for roots, independent, common in ((63, 10, 10), (65, 11, 11), (127, 18, 11), (129, 19, 12))
+       for roots, independent, common in ((63, 10, 3), (65, 11, 4), (127, 18, 4), (129, 19, 5))
        for children, reads in (("independent", independent), ("common63", common), ("shared", 3))},
-    **{rooting_case(64, children, 64, corpus=4096): (3 if children == "shared" else 10, 0)
-       for children in ("independent", "common1", "common32", "common63", "shared", "sliding")},
+    **{rooting_case(64, children, 64, corpus=4096): (reads, 0)
+       for children, reads in (("independent", 10), ("common1", 10), ("common32", 7),
+                               ("common63", 3), ("shared", 3), ("sliding", 3))},
     **{rooting_case(128, children, 64): (reads, 0)
-       for children, reads in (("independent", 18), ("common1", 18), ("common32", 14),
-                               ("common63", 11), ("shared", 3), ("sliding", 15))},
+       for children, reads in (("independent", 18), ("common1", 18), ("common32", 11),
+                               ("common63", 4), ("shared", 3), ("sliding", 4))},
     rooting_case(1, "nested", 128, corpus=128, spill=1024): (5, 0),
     rooting_case(1, "nested", 128, corpus=128): (4, 0),
     rooting_case(1, "nested_independent", 128, corpus=16384, spill=1024): (96, 0),

@@ -4,13 +4,6 @@ use std::ops::Range;
 
 use super::*;
 
-/// The records of an object's leading links, each with the stored closure
-/// witness the walk reads for it.
-pub(super) struct LeadingTargets<'a> {
-    pub(super) records: &'a [Option<ObjectRecord>],
-    pub(super) witnesses: &'a [ClosureWitness],
-}
-
 /// The direct-target records of consecutive frontier objects, read together.
 #[derive(Default)]
 pub(super) struct TargetGroup {
@@ -18,9 +11,9 @@ pub(super) struct TargetGroup {
     first: usize,
     /// What each covered position's targets resolved to, in frontier order.
     spans: Vec<TargetSpan>,
-    records: Vec<Option<ObjectRecord>>,
-    /// The stored closure witness beside each record.
-    witnesses: Vec<ClosureWitness>,
+    /// Map each link in a span to its distinct target, in link order.
+    indices: Vec<usize>,
+    records: Vec<Option<WitnessedClosureRecord>>,
 }
 
 /// What one frontier object's direct targets resolved to.
@@ -48,8 +41,8 @@ impl TargetGroup {
     pub(super) fn leading(&self, position: usize) -> Result<LeadingTargets<'_>, &ObjectKey> {
         match &self.spans[position - self.first] {
             TargetSpan::Present(span) => Ok(LeadingTargets {
-                records: &self.records[span.clone()],
-                witnesses: &self.witnesses[span.clone()],
+                indices: &self.indices[span.clone()],
+                records: &self.records,
             }),
             TargetSpan::Missing(missing) => Err(missing),
             TargetSpan::Unread => unreachable!("only covered positions have records"),
@@ -78,6 +71,8 @@ impl TargetGroup {
             return Self::read_one(snapshot, overlay, audit, first, links(first)).await;
         }
         let mut keys = Vec::new();
+        let mut positions = HashMap::new();
+        let mut indices = Vec::new();
         let mut covered = Vec::new();
         // Siblings often share the same canonical links. Reuse their slice
         // without cloning the records or expanding a key per incoming edge.
@@ -91,12 +86,20 @@ impl TargetGroup {
             let span = match shared.entry(targets) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    if keys.len() + targets.len() > CLOSURE_TARGETS {
+                    // Bound the index array even for heavily overlapping lists.
+                    // Ask the backend to decode each key once, in first-use order.
+                    if indices.len() + targets.len() > CLOSURE_TARGETS {
                         break;
                     }
-                    let start = keys.len();
-                    keys.extend_from_slice(targets);
-                    entry.insert(start..keys.len()).clone()
+                    let start = indices.len();
+                    for target in targets {
+                        let index = positions.entry(target).or_insert_with(|| {
+                            keys.push(target.clone());
+                            keys.len() - 1
+                        });
+                        indices.push(*index);
+                    }
+                    entry.insert(start..indices.len()).clone()
                 }
             };
             covered.push(Some(span));
@@ -122,13 +125,18 @@ impl TargetGroup {
             .into_iter()
             .map(|span| match span {
                 None => TargetSpan::Unread,
-                Some(span) => match found[span.clone()].iter().position(Option::is_none) {
-                    Some(offset) => TargetSpan::Missing(keys[span.start + offset].clone()),
+                Some(span) => match indices[span.clone()].iter().find(|&&i| found[i].is_none()) {
+                    Some(&i) => TargetSpan::Missing(keys[i].clone()),
                     None => TargetSpan::Present(span),
                 },
             })
             .collect();
-        Ok(Self::resolved(first, spans, found))
+        Ok(Self {
+            first,
+            spans,
+            indices,
+            records: found,
+        })
     }
 
     /// Check a single object's links in bounded slices, retaining the first.
@@ -150,14 +158,14 @@ impl TargetGroup {
             };
             if let Some(offset) = found.iter().position(Option::is_none) {
                 let spans = vec![TargetSpan::Missing(slice[offset].clone())];
-                return Ok(Self::resolved(first, spans, Vec::new()));
+                return Ok(Self::single(first, spans, Vec::new()));
             }
             if leading.is_empty() {
                 leading = found;
             }
         }
         let spans = vec![TargetSpan::Present(0..leading.len())];
-        Ok(Self::resolved(first, spans, leading))
+        Ok(Self::single(first, spans, leading))
     }
 
     /// Direct-link checks need only the records. After a speculative
@@ -174,37 +182,27 @@ impl TargetGroup {
         for link in links {
             if overlay_record(snapshot, overlay, link).await?.is_none() {
                 let spans = vec![TargetSpan::Missing(link.clone())];
-                return Ok(Self::resolved(first, spans, Vec::new()));
+                return Ok(Self::single(first, spans, Vec::new()));
             }
         }
-        Ok(Self::resolved(
+        Ok(Self::single(
             first,
             vec![TargetSpan::Present(0..leading.len())],
             leading,
         ))
     }
 
-    /// A group over resolved targets, keeping each record's witness beside it.
-    fn resolved(
+    /// A single object's canonical links are already distinct.
+    fn single(
         first: usize,
         spans: Vec<TargetSpan>,
-        found: Vec<Option<WitnessedClosureRecord>>,
+        records: Vec<Option<WitnessedClosureRecord>>,
     ) -> Self {
-        let mut records = Vec::with_capacity(found.len());
-        let mut witnesses = Vec::with_capacity(found.len());
-        for found in found {
-            witnesses.push(
-                found
-                    .as_ref()
-                    .map_or(ClosureWitness::Absent, WitnessedClosureRecord::witness),
-            );
-            records.push(found.map(WitnessedClosureRecord::into_record));
-        }
         Self {
             first,
             spans,
+            indices: (0..records.len()).collect(),
             records,
-            witnesses,
         }
     }
 
