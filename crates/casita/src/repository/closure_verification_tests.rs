@@ -50,6 +50,7 @@ struct CountingSnapshot {
     contact_limit: Option<usize>,
     unreadable_witness: Option<ObjectKey>,
     omit_record: Option<ObjectKey>,
+    witnessed_rows: Option<Mutex<Vec<ObjectKey>>>,
     #[cfg(feature = "s3")]
     ownership: Option<Mutex<LinkOwnership>>,
 }
@@ -65,6 +66,7 @@ impl CountingSnapshot {
             contact_limit: None,
             unreadable_witness: None,
             omit_record: None,
+            witnessed_rows: None,
             #[cfg(feature = "s3")]
             ownership: None,
         }
@@ -158,13 +160,23 @@ impl MetadataSnapshot for CountingSnapshot {
         {
             return Err(MetadataError::Corruption("unreadable target".into()));
         }
+        let found = self.inner.witnessed_object_batch(keys).await?;
+        if let Some(rows) = &self.witnessed_rows {
+            rows.lock().unwrap().extend(
+                found
+                    .iter()
+                    .flatten()
+                    .filter(|entry| entry.witness().is_recorded())
+                    .map(|entry| entry.record().key().clone()),
+            );
+        }
         #[cfg(feature = "s3")]
         if let Some(ownership) = &self.ownership {
-            let mut found = self.inner.witnessed_object_batch(keys).await?;
+            let mut found = found;
             ownership.lock().unwrap().observe(&mut found);
             return Ok(found);
         }
-        self.inner.witnessed_object_batch(keys).await
+        Ok(found)
     }
 }
 
@@ -1148,12 +1160,12 @@ async fn nested_targets_outlive_a_lookup_only_when_needed() {
     }
 }
 
-#[cfg(feature = "s3")]
-#[tokio::test]
-async fn partially_overlapping_siblings_decode_each_shared_directory_once() {
-    let repository = memory_repository();
+async fn overlapping_directories<SS: MetadataStore + 'static>(
+    repository: &Repository<MemoryBlobStore, SS>,
+) -> (Vec<ObjectKey>, Vec<ObjectKey>) {
     let session = repository.mutation_session().await.unwrap();
     let mut shared = Vec::new();
+    let mut children = Vec::new();
     let mut staged = vec![session.stage_blob(b"leaf").await.unwrap()];
     let mut changes = Vec::new();
     for index in 0..15 {
@@ -1167,6 +1179,7 @@ async fn partially_overlapping_siblings_decode_each_shared_directory_once() {
             },
         ));
         let child = session.stage_directory(&directory).await.unwrap();
+        children.push(child.record().key().clone());
         changes.push(set(&name, child.record().key()));
         staged.push(child);
     }
@@ -1186,26 +1199,70 @@ async fn partially_overlapping_siblings_decode_each_shared_directory_once() {
         staged.push(session.stage_blob(body.as_bytes()).await.unwrap());
     }
     session.publish_unrooted(staged).await.unwrap();
-    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
-    snapshot.ownership = Some(Mutex::default());
+    (roots, children)
+}
+
+async fn assert_overlapping_walk<SS: MetadataStore + 'static>(
+    repository: &Repository<MemoryBlobStore, SS>,
+    snapshot: &CountingSnapshot,
+    roots: &[ObjectKey],
+) {
     let mut peaks = closure::TraversalPeaks::default();
     let mut verifier = repository.closure_verifier();
     verifier.peaks = Some(&mut peaks);
     let mut verified = Vec::new();
     let outcome = verify_closures_together(
         verifier,
-        &snapshot,
+        snapshot,
         &BTreeMap::new(),
-        &roots,
+        roots,
         Some(&mut verified),
     )
     .await;
     assert_eq!(outcome, JointWalk::Complete);
     assert_eq!(verified, roots);
-    let ownership = snapshot.ownership.unwrap().into_inner().unwrap();
-    assert_eq!(ownership.decoded_arrays, 256 + 15);
     assert_eq!(peaks.target_records, 256 + 15);
     assert_eq!(peaks.target_indices, CLOSURE_TARGETS);
+}
+
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn partially_overlapping_siblings_decode_each_shared_directory_once() {
+    let repository = memory_repository();
+    let (roots, _) = overlapping_directories(&repository).await;
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    snapshot.ownership = Some(Mutex::default());
+    assert_overlapping_walk(&repository, &snapshot, &roots).await;
+    let ownership = snapshot.ownership.unwrap().into_inner().unwrap();
+    assert_eq!(ownership.decoded_arrays, 256 + 15);
+}
+
+#[tokio::test]
+async fn sqlite_returns_each_witnessed_directory_once_for_overlapping_siblings() {
+    let directory = tempfile::tempdir().unwrap();
+    let metadata = crate::TursoMetadataStore::open(directory.path().join("state.sqlite"))
+        .await
+        .unwrap();
+    let repository = Repository::new(MemoryBlobStore::new(), metadata);
+    let (roots, mut children) = overlapping_directories(&repository).await;
+    let mut snapshot = CountingSnapshot::new(repository.metadata().snapshot().await.unwrap());
+    snapshot.witnessed_rows = Some(Mutex::default());
+    assert_overlapping_walk(&repository, &snapshot, &roots).await;
+
+    // SQLite decodes each matching row, including duplicate input keys.
+    // Only the shared directories have stored witnesses in this fixture.
+    let mut rows = snapshot
+        .witnessed_rows
+        .take()
+        .unwrap()
+        .into_inner()
+        .unwrap();
+    assert_eq!(rows.len(), 15);
+    rows.sort_unstable();
+    children.sort_unstable();
+    assert_eq!(rows, children);
+    drop(snapshot);
+    repository.flush().await.unwrap();
 }
 
 #[tokio::test]
