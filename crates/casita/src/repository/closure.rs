@@ -5,7 +5,7 @@ mod targets;
 use super::*;
 use crate::metadata::check_batch_length;
 use crate::spill::MembershipCheck;
-use targets::TargetGroup;
+use targets::{LeadingTargets, TargetGroup};
 
 /// Semantic result of checking one object's complete forward graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +50,10 @@ pub(super) struct TraversalPeaks {
     pub(super) carried_records: usize,
     pub(super) carried_keys: usize,
     pub(super) queued: usize,
-    pub(super) target_slots: usize,
+    /// Distinct keys in the group's record table, including missing entries.
+    pub(super) target_records: usize,
+    /// Link positions indexed across distinct sibling lists. Identical lists share a span.
+    pub(super) target_indices: usize,
 }
 
 impl<PS, SS> Repository<PS, SS> {
@@ -609,7 +612,8 @@ async fn walk_closures<PS: BlobStore>(
                 .await?;
                 #[cfg(test)]
                 if let Some(peaks) = peaks.as_deref_mut() {
-                    peaks.target_slots = peaks.target_slots.max(targets.slots());
+                    peaks.target_records = peaks.target_records.max(targets.record_count());
+                    peaks.target_indices = peaks.target_indices.max(targets.index_count());
                 }
             }
             let leading = match targets.leading(position) {
@@ -653,7 +657,7 @@ async fn walk_closures<PS: BlobStore>(
                     .push((Some(record.key().clone()), target.clone()))
                     .await?;
                 if let Some(found) = leading.get(position) {
-                    carried.offer(target, found.record(), found.witness());
+                    carried.offer(target, found);
                 }
             }
             // Later lookups only inspect the unprocessed suffix.
@@ -704,13 +708,10 @@ impl CarriedRecords {
     }
 
     /// Hold a queued target's record, if it fits the budget.
-    fn offer(&mut self, key: &ObjectKey, record: &ObjectRecord, witness: ClosureWitness) {
-        let keys = 1 + record.links().len();
+    fn offer(&mut self, key: &ObjectKey, found: &WitnessedClosureRecord) {
+        let keys = 1 + found.record().links().len();
         if self.keys + keys <= self.budget {
-            self.records.insert(
-                key.clone(),
-                WitnessedClosureRecord::new(record.clone(), witness),
-            );
+            self.records.insert(key.clone(), found.clone());
             self.keys += keys;
         }
     }
@@ -764,25 +765,11 @@ pub(super) struct RepositoryDirectLinkView<'a, PS> {
     pub(super) records: TargetRecords<'a>,
 }
 
-/// A parent's leading links mapped into the group's distinct records.
-#[derive(Clone, Copy)]
-pub(super) struct LeadingTargets<'a> {
-    indices: &'a [usize],
-    records: &'a [Option<WitnessedClosureRecord>],
-}
-
-impl LeadingTargets<'_> {
-    fn get(&self, position: usize) -> Option<&WitnessedClosureRecord> {
-        let &index = self.indices.get(position)?;
-        self.records[index].as_ref()
-    }
-}
-
 /// Records a direct link view already holds for its object's targets.
 pub(super) enum TargetRecords<'a> {
     /// Every committed record, keyed by object. Staged records still win.
     All(&'a HashMap<ObjectKey, ObjectRecord>),
-    /// A resolved prefix sharing records with sibling objects.
+    /// A resolved prefix from the closure walk, possibly shared with siblings.
     Grouped(LeadingTargets<'a>),
     /// Records aligned with the object's leading links, already resolved
     /// against the overlay. Links past the prefix are looked up when asked

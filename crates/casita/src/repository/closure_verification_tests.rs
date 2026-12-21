@@ -1123,7 +1123,10 @@ async fn nested_targets_outlive_a_lookup_only_when_needed() {
         assert_eq!(peaks.carried_keys, CLOSURE_TARGETS);
         assert_eq!(peaks.carried_records, CLOSURE_TARGETS / 2);
         assert_eq!(peaks.queued, CLOSURE_TARGETS + 1);
-        assert_eq!(peaks.target_slots, CLOSURE_TARGETS);
+        assert_eq!(peaks.target_records, CLOSURE_TARGETS);
+        // Each parent fills a group on its own. Only the children need
+        // an index, and all of them share the same one-link slice.
+        assert!(peaks.target_indices <= 1);
         let ownership = snapshot.ownership.unwrap().into_inner().unwrap();
         assert_eq!(&ownership.before_read[..3], &[0, parents.len(), live]);
         let live_links = if parents.len() == 1 {
@@ -1201,7 +1204,8 @@ async fn partially_overlapping_siblings_decode_each_shared_directory_once() {
     assert_eq!(verified, roots);
     let ownership = snapshot.ownership.unwrap().into_inner().unwrap();
     assert_eq!(ownership.decoded_arrays, 256 + 15);
-    assert_eq!(peaks.target_slots, 256 + 15);
+    assert_eq!(peaks.target_records, 256 + 15);
+    assert_eq!(peaks.target_indices, CLOSURE_TARGETS);
 }
 
 #[tokio::test]
@@ -1322,7 +1326,7 @@ async fn reread_siblings_report_the_first_parent_of_a_missing_link() {
         assert_eq!(peaks.carried_records, budget / 2);
         assert_eq!(peaks.carried_keys, 2 * (budget / 2));
         assert_eq!(peaks.queued, 2);
-        assert_eq!(peaks.target_slots, 2);
+        assert_eq!(peaks.target_records, 2);
         let lookups = snapshot.lookups();
         assert_eq!(
             status,
