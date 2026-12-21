@@ -620,7 +620,7 @@ impl ObjectShardStorage {
             };
         }
         let mut batch = LookupBatch::complete(vec![None; keys.len()]);
-        let mut requests = BTreeMap::<&ObjectKey, ShardRequest<'_, P>>::new();
+        let mut requests = BTreeMap::<&ObjectKey, ShardRequest<'_>>::new();
         for (slot, key) in keys.iter().enumerate() {
             if let Some(reference) = map.object_shard(key) {
                 requests
@@ -628,7 +628,6 @@ impl ObjectShardStorage {
                     .or_insert_with(|| ShardRequest {
                         reference,
                         slots: Vec::new(),
-                        prefix: Vec::new(),
                     })
                     .slots
                     .push(slot);
@@ -639,19 +638,18 @@ impl ObjectShardStorage {
         requests.retain(|_, request| {
             let cached = self.read_cached(request.reference, |shard| {
                 let found = request.decode(keys, shard);
-                if let Some(error) = found.error {
-                    request.prefix = found.entries;
-                    return Err(error);
+                let verified = found.entries.len();
+                request.scatter(LookupBatch::complete(found.entries), &mut batch);
+                request.slots.drain(..verified);
+                match found.error {
+                    Some(error) => Err(error),
+                    None => Ok(()),
                 }
-                Ok(found.entries)
             });
             match cached {
                 Ok(None) => return true,
-                Ok(Some(entries)) => request.scatter(LookupBatch::complete(entries), &mut batch),
-                Err(error) => {
-                    let failed = request.failed(error);
-                    request.scatter(failed, &mut batch);
-                }
+                Ok(Some(())) => {}
+                Err(error) => request.scatter(LookupBatch::failed(error), &mut batch),
             }
             false
         });
@@ -720,12 +718,13 @@ impl ObjectShardStorage {
 
     /// Refill each available slot with a miss or refresh. The byte budget
     /// applies to declared transfer sizes, with one oversized shard allowed
-    /// when idle. An error drops reads starting at or after its input slot.
+    /// when idle. After an error, skip queued reads and drop active reads
+    /// whose first unresolved slot is at or after the failing input slot.
     /// Dropping the lookup drops all unfinished reads.
     async fn read_concurrently<'a, P: Projection>(
         &self,
         keys: &[&ObjectKey],
-        requests: impl Iterator<Item = ShardRequest<'a, P>>,
+        requests: impl Iterator<Item = ShardRequest<'a>>,
         batch: &mut LookupBatch<P>,
     ) {
         use std::task::Poll;
@@ -739,7 +738,7 @@ impl ObjectShardStorage {
         loop {
             while active.len() < MAX_READS {
                 let Some(next) = queued.peek() else { break };
-                if next.slots[0] >= batch.entries.len() {
+                if next.first_unresolved_slot() >= batch.entries.len() {
                     queued.next();
                     continue;
                 }
@@ -767,13 +766,13 @@ impl ObjectShardStorage {
                 Poll::Pending
             })
             .await;
-            let (mut request, _) = active.remove(index);
+            let (request, _) = active.remove(index);
             bytes -= request.reference.encoded_bytes;
             let previous_len = batch.entries.len();
             request.scatter_fetch(keys, fetched, batch);
             if batch.entries.len() < previous_len {
                 // A later read may hold the store permit an earlier one needs.
-                active.retain(|(request, _)| request.slots[0] < batch.entries.len());
+                active.retain(|(request, _)| request.first_unresolved_slot() < batch.entries.len());
                 bytes = active.iter().map(|(r, _)| r.reference.encoded_bytes).sum();
             }
         }
@@ -1855,16 +1854,21 @@ impl<P, E> LookupBatch<P, E> {
 }
 
 /// The requests one routed object shard answers in a batch lookup.
-struct ShardRequest<'a, P> {
+struct ShardRequest<'a> {
     reference: &'a ObjectShardRef,
-    /// The result slots of the keys routed to this shard.
+    /// Only unresolved slots, in input order.
     slots: Vec<usize>,
-    /// Verified results preceding a damaged record, retained until refresh.
-    prefix: Vec<Option<P>>,
 }
 
-impl<P: Projection> ShardRequest<'_, P> {
-    fn decode(
+impl ShardRequest<'_> {
+    fn first_unresolved_slot(&self) -> usize {
+        *self
+            .slots
+            .first()
+            .expect("a pending read has unresolved slots")
+    }
+
+    fn decode<P: Projection>(
         &self,
         keys: &[&ObjectKey],
         shard: &VerifiedObjectShard,
@@ -1877,14 +1881,7 @@ impl<P: Projection> ShardRequest<'_, P> {
         lookup_verified_object_shard_batch(shard, self.reference, &requested)
     }
 
-    fn failed(&mut self, error: MetadataError) -> LookupBatch<P> {
-        LookupBatch {
-            entries: std::mem::take(&mut self.prefix),
-            error: Some(error),
-        }
-    }
-
-    fn prune(&mut self, batch: &LookupBatch<P>) {
+    fn prune<P>(&mut self, batch: &LookupBatch<P>) {
         if batch.error.is_some() {
             self.slots.truncate(
                 self.slots
@@ -1893,10 +1890,8 @@ impl<P: Projection> ShardRequest<'_, P> {
         }
     }
 
-    /// A failed refresh preserves the cached prefix. Once fresh bytes
-    /// authenticate, their decode supersedes the cached result entirely.
-    fn scatter_fetch(
-        &mut self,
+    fn scatter_fetch<P: Projection>(
+        &self,
         keys: &[&ObjectKey],
         fetched: FetchResult,
         batch: &mut LookupBatch<P>,
@@ -1911,12 +1906,12 @@ impl<P: Projection> ShardRequest<'_, P> {
                         .map(|error| shard_corruption(self.reference, error)),
                 }
             }
-            Err(error) => self.failed(error),
+            Err(error) => LookupBatch::failed(error),
         };
         self.scatter(found, batch);
     }
 
-    fn scatter(&self, found: LookupBatch<P>, batch: &mut LookupBatch<P>) {
+    fn scatter<P>(&self, found: LookupBatch<P>, batch: &mut LookupBatch<P>) {
         for (&slot, result) in self.slots.iter().zip(found.into_results()) {
             if slot >= batch.entries.len() {
                 break;

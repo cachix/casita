@@ -322,6 +322,44 @@ async fn earliest_input_failure_wins_across_completion_orders() {
 }
 
 #[tokio::test]
+async fn verified_prefix_survives_cancelling_a_queued_or_active_refresh() {
+    enum RefreshState {
+        Queued,
+        Active,
+    }
+
+    let last = 1000 + OBJECT_BLOCK_ENTRIES as u32;
+    let entries = (1000..=last)
+        .map(record)
+        .map(StoredObject::unvalidated)
+        .collect::<Vec<_>>();
+    let wide = encode_object_shard(&entries).unwrap();
+    for state in [RefreshState::Queued, RefreshState::Active] {
+        let mut fixture = Fixture::new(&[shard(0), wide.clone()]);
+        let reads = match state {
+            RefreshState::Queued => {
+                fixture.map.objects[0].encoded_bytes = 2 * DEFAULT_OBJECT_SHARD_TARGET_BYTES;
+                1
+            }
+            RefreshState::Active => 2,
+        };
+        fixture.reader.damage_cached_birth(&wide);
+        let keys = [1000, 0, last];
+        let mut lookup = Box::pin(fixture.lookup(&keys));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        assert_eq!(fixture.control().pending(), reads);
+        let batch = fixture
+            .finish(0, lookup.as_mut())
+            .await
+            .expect("only the last slot needs a refresh");
+        assert_eq!(batch.entries, [Some(record(1000))]);
+        assert!(matches!(batch.error, Some(MetadataError::Backend(_))));
+        assert_eq!(fixture.reader.stats().get_requests, reads as u64);
+        fixture.control().assert_cancelled();
+    }
+}
+
+#[tokio::test]
 async fn failed_refresh_preserves_prefix_and_concurrent_replacement() {
     let entries = (0..=OBJECT_BLOCK_ENTRIES as u32)
         .map(record)
