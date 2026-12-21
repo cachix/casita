@@ -18,7 +18,7 @@
 //! data used by mutations and stable reads during physical collection.
 
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
@@ -133,13 +133,33 @@ CREATE TABLE IF NOT EXISTS ingest_cache (
 /// recreated or re-imported.
 const REPOSITORY_USER_VERSION: i64 = 6;
 
+/// The same absolute UTF-8 name must reach Turso and the file guards.
+/// Resolving the final symlink would silently change the sidecar names.
+struct DatabasePath(String);
+
+impl DatabasePath {
+    fn resolve(path: impl AsRef<Path>) -> Result<Self, DurabilityError> {
+        let path = std::path::absolute(path)?;
+        let name = path.into_os_string().into_string().map_err(|name| {
+            crate::metadata::MetadataError::InvalidMetadata(format!(
+                "Turso database path is not valid UTF-8: {}",
+                Path::new(&name).display()
+            ))
+        })?;
+        Ok(Self(name))
+    }
+
+    fn as_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
 /// A Turso database shared by persistent repository-state components.
 ///
 /// Handles to one database share the engine within a process. Each handle
 /// serializes writes on its own connection and serves concurrent reads
 /// from a small pool of independent connections.
 pub struct TursoDb {
-    path: PathBuf,
     writer: Arc<tokio::sync::Mutex<Connection>>,
     idle_readers: Arc<Mutex<Vec<Connection>>>,
     /// Last: the engine and its connections keep a descriptor of the database
@@ -151,7 +171,7 @@ pub struct TursoDb {
 
 impl TursoDb {
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.files.path()
     }
     /// The database and WAL this handle commits through.
     pub(crate) fn files(&self) -> &Arc<DatabaseFiles> {
@@ -163,7 +183,8 @@ impl TursoDb {
     /// Turso's asynchronous open and schema setup are driven to completion
     /// here; query execution remains fully async.
     ///
-    /// `path` must be valid UTF-8 because Turso's builder takes a `&str`.
+    /// Relative paths are resolved against the working directory at open.
+    /// The resulting absolute path must be valid UTF-8 for Turso's builder.
     /// Use one path for the database and its WAL. Directory symlinks that
     /// resolve to the same location work. A different canonical directory
     /// (such as a bind mount) or filename for a live database is rejected
@@ -174,13 +195,7 @@ impl TursoDb {
     /// rather than on a runtime worker.
     #[tracing::instrument(name = "state.turso.open", skip_all)]
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, Error> {
-        let path = path.as_ref().to_path_buf();
-        let path_str = path.to_str().ok_or_else(|| {
-            Error::from(format!(
-                "Turso database path is not valid UTF-8: {}",
-                path.display()
-            ))
-        })?;
+        let path = DatabasePath::resolve(path)?;
 
         // Hold SQLite's locks before the engine touches the files, so no
         // client interferes with opening or initializing them. Turso's
@@ -188,12 +203,11 @@ impl TursoDb {
         // (`OpenFlags::NoLock`); if it took one, every open here would fail.
         let (files, writer) = DatabaseFiles::open(
             &path,
-            || build_database(path_str),
-            |database| futures::executor::block_on(open_writer(database, &path)),
+            || build_database(&path),
+            |database| futures::executor::block_on(open_writer(database, path.as_path())),
         )?;
 
         Ok(Arc::new(Self {
-            path,
             writer: Arc::new(tokio::sync::Mutex::new(writer)),
             idle_readers: Arc::new(Mutex::new(Vec::new())),
             files: Arc::new(files),
@@ -357,7 +371,9 @@ impl TursoDb {
 
 impl std::fmt::Debug for TursoDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TursoDb").field("path", &self.path).finish()
+        f.debug_struct("TursoDb")
+            .field("path", &self.path())
+            .finish()
     }
 }
 
@@ -370,9 +386,9 @@ async fn query_i64(conn: &Connection, sql: &str) -> Result<i64, Error> {
         .get(0)?)
 }
 
-fn build_database(path_str: &str) -> Result<Database, turso::Error> {
+fn build_database(path: &DatabasePath) -> Result<Database, turso::Error> {
     futures::executor::block_on(async {
-        let builder = Builder::new_local(path_str);
+        let builder = Builder::new_local(&path.0);
         // Windows coordinates the shared WAL through the IOCP backend:
         // the default syscall backend does not implement the byte-range
         // locking and shutdown checkpointing a second process needs.

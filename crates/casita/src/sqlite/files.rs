@@ -75,6 +75,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use turso::{Connection, Database};
 
+use super::DatabasePath;
 use crate::error::Error;
 use crate::metadata::MetadataError;
 
@@ -85,7 +86,7 @@ pub(crate) enum DurabilityError {
     /// [`MetadataError::ForeignSqliteLock`],
     /// [`MetadataError::DatabaseReplaced`], or
     /// [`MetadataError::InvalidMetadata`] for a second filename of a
-    /// database this process already has open.
+    /// database this process already has open or a path Turso cannot represent.
     Condition(MetadataError),
     /// The check itself failed.
     Io(io::Error),
@@ -280,11 +281,11 @@ impl DatabaseFiles {
     /// Protect both files before building the engine and publish it only
     /// after verifying that the first writer still uses the files at these paths.
     pub(super) fn open(
-        path: &Path,
+        path: &DatabasePath,
         build: impl Fn() -> Result<Database, turso::Error>,
         connect: impl FnOnce(&Database) -> Result<Connection, Error>,
     ) -> Result<(Self, Connection), Error> {
-        let paths = Paths::of(path);
+        let paths = Paths::of(path.as_path());
         let fence = Fence::shared(&paths)?;
         Self::attach(paths, fence, build, connect)
     }
@@ -351,6 +352,10 @@ impl DatabaseFiles {
             },
             writer,
         ))
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.paths.database
     }
 
     pub(super) fn database(&self) -> &Database {
@@ -458,7 +463,7 @@ impl Fence {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         fences.retain(|fence| fence.strong_count() > 0);
         // Resolve directory aliases even when the database itself has gone.
-        let database = std::path::absolute(&paths.database)?;
+        let database = &paths.database;
         let location = match (database.parent(), database.file_name()) {
             (Some(parent), Some(name)) => parent.canonicalize()?.join(name),
             _ => {
@@ -922,11 +927,12 @@ mod tests {
     fn first_open_rejects_a_replaced_wal_before_writer_setup() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
+        let resolved = DatabasePath::resolve(&path).unwrap();
         let log = Paths::of(&path).log;
         let result = DatabaseFiles::open(
-            &path,
+            &resolved,
             || {
-                let database = super::super::build_database(path.to_str().unwrap())?;
+                let database = super::super::build_database(&resolved)?;
                 replace_with_copy(&log);
                 Ok(database)
             },
@@ -945,10 +951,11 @@ mod tests {
     fn first_open_rejects_a_copy_of_the_new_wal() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
+        let resolved = DatabasePath::resolve(&path).unwrap();
         let paths = Paths::of(&path);
         let result = DatabaseFiles::open(
-            &path,
-            || super::super::build_database(path.to_str().unwrap()),
+            &resolved,
+            || super::super::build_database(&resolved),
             |database| {
                 let writer =
                     futures::executor::block_on(super::super::open_writer(database, &path))?;
@@ -1191,10 +1198,11 @@ mod tests {
     fn waiting_opener_reclaims_locks_after_a_failed_first_connection() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
+        let resolved = DatabasePath::resolve(&path).unwrap();
         let paths = Paths::of(&path);
-        let build = || super::super::build_database(path.to_str().unwrap());
+        let build = || super::super::build_database(&resolved);
         let mut waiting = None;
-        let failure = DatabaseFiles::open(&path, build, |database| {
+        let failure = DatabaseFiles::open(&resolved, build, |database| {
             let _connection = database.connect()?;
             waiting = Some(Fence::shared(&paths)?);
             Err(Error::Io(io::Error::other("connection setup failed")))
@@ -1222,11 +1230,12 @@ mod tests {
     fn waiting_opener_never_builds_on_an_invalidated_fence() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("casita.sqlite");
+        let resolved = DatabasePath::resolve(&path).unwrap();
         let paths = Paths::of(&path);
         let mut waiting = None;
         let failure = DatabaseFiles::open(
-            &path,
-            || super::super::build_database(path.to_str().unwrap()),
+            &resolved,
+            || super::super::build_database(&resolved),
             |database| {
                 let writer =
                     futures::executor::block_on(super::super::open_writer(database, &path))?;
