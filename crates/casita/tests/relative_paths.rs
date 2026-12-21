@@ -4,7 +4,10 @@
 use std::env;
 use std::time::Duration;
 
-use casita::experimental::{MetadataMutation, MetadataStore as _, TursoMetadataStore};
+use casita::experimental::{
+    MetadataMutation, MetadataStore as _, Repository, RepositoryError, RepositoryProfile,
+    TursoMetadataStore, flush_repository_leases,
+};
 
 #[path = "support/worker.rs"]
 mod worker;
@@ -38,6 +41,130 @@ fn run_child(test: &str) -> tempfile::TempDir {
     .wait(Duration::from_secs(60));
     assert!(std::fs::read_dir(elsewhere).unwrap().next().is_none());
     dir
+}
+
+#[tokio::test]
+async fn changing_directory_preserves_collector_exclusion() {
+    const TEST: &str = "changing_directory_preserves_collector_exclusion";
+    if env::var(CHILD).as_deref() != Ok(TEST) {
+        let dir = run_child(TEST);
+        assert!(dir.path().join("repo/gc.lock").exists());
+        return;
+    }
+
+    let local = Repository::local("repo").await.unwrap().into_erased();
+    let profile = RepositoryProfile::local("repo").await.unwrap();
+    let composed = Repository::memory()
+        .unwrap()
+        .with_profile(profile)
+        .into_erased();
+    let configured = Repository::memory()
+        .unwrap()
+        .with_fs_coordination("repo")
+        .into_erased();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("repo/gc.lock")
+        .unwrap();
+    lock.lock().unwrap();
+
+    env::set_current_dir("elsewhere").unwrap();
+    for (name, repository) in [
+        ("local", &local),
+        ("profile", &composed),
+        ("configured", &configured),
+    ] {
+        let result = repository.try_collect().await;
+        assert!(
+            matches!(result, Err(RepositoryError::Busy(_))),
+            "{name}: {result:?}"
+        );
+    }
+    drop(lock);
+    local.try_collect().await.unwrap();
+    drop(local);
+    flush_repository_leases().await.unwrap();
+}
+
+#[tokio::test]
+async fn traversal_spills_stay_under_the_configured_root() {
+    use casita::experimental::SpillLimits;
+
+    const TEST: &str = "traversal_spills_stay_under_the_configured_root";
+    if env::var(CHILD).as_deref() != Ok(TEST) {
+        let dir = run_child(TEST);
+        assert!(dir.path().join("repo/spill").is_dir());
+        return;
+    }
+
+    let repository = Repository::memory().unwrap().with_fs_coordination("repo");
+    let mutation = repository.mutation_session().await.unwrap();
+    let mut staged = Vec::new();
+    for byte in 0..4 {
+        staged.push(mutation.stage_blob(&[byte]).await.unwrap());
+    }
+    mutation.publish_unrooted(staged).await.unwrap();
+    drop(mutation);
+
+    env::set_current_dir("elsewhere").unwrap();
+    let repository = repository.with_spill_limits(SpillLimits {
+        max_memory_objects: 1,
+        ..SpillLimits::default()
+    });
+    let report = repository.fsck().await.unwrap();
+    assert!(report.is_healthy());
+    assert!(report.spill.files_opened > 0);
+    drop(repository);
+    flush_repository_leases().await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_root_keeps_the_original_working_directory() {
+    const TEST: &str = "empty_root_keeps_the_original_working_directory";
+    if env::var(CHILD).as_deref() != Ok(TEST) {
+        let dir = run_child(TEST);
+        assert!(dir.path().join(DB).exists());
+        return;
+    }
+
+    let repository = Repository::local("").await.unwrap();
+    env::set_current_dir("elsewhere").unwrap();
+    repository.try_collect().await.unwrap();
+    drop(repository);
+    flush_repository_leases().await.unwrap();
+}
+
+/// A builder returning Self cannot report an unavailable working directory
+/// immediately. It must not silently choose a different root on first use.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn unavailable_working_directory_fails_closed() {
+    use casita::experimental::Error;
+
+    const TEST: &str = "unavailable_working_directory_fails_closed";
+    const CHECKED: &str = "missing-directory-checked";
+    if env::var(CHILD).as_deref() != Ok(TEST) {
+        let dir = run_child(TEST);
+        // An --exact filter matching zero tests also exits successfully.
+        assert!(dir.path().join(CHECKED).is_file());
+        assert!(!dir.path().join("repo").exists());
+        return;
+    }
+
+    let original = env::current_dir().unwrap();
+    let removed = original.join("removed");
+    std::fs::create_dir(&removed).unwrap();
+    env::set_current_dir(&removed).unwrap();
+    std::fs::remove_dir(removed).unwrap();
+    let repository = Repository::memory().unwrap().with_fs_coordination("repo");
+    env::set_current_dir(original).unwrap();
+    let error = repository.try_collect().await.unwrap_err();
+    assert!(
+        matches!(error, RepositoryError::Payload(Error::Io(ref io)) if io.kind() == std::io::ErrorKind::NotFound),
+        "{error:?}"
+    );
+    std::fs::write(CHECKED, []).unwrap();
 }
 
 #[tokio::test]
