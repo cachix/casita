@@ -80,6 +80,25 @@ snapshots reject fallible reads, including buffered rows and the cached
 generation. The cached revision and payload catalog remain accessible.
 On a `restart_required` error, restart every process using the repository.
 
+To inspect the state, copy `casita.sqlite` together with `casita.sqlite-wal`
+to another directory and open the copy. Stop every Casita process using
+the repository first or take a consistent filesystem snapshot. Files copied
+one after the other while Casita commits may not form a readable database.
+
+## Choose a repository path
+
+Casita resolves a relative repository root or database path against the
+working directory once at open. An empty local root selects that directory.
+Changing directories later leaves the open database, its WAL, payloads,
+collector lock, pressure checks and traversal spills in their original
+locations. A custom profile captures its coordination and spill directory
+when you call `with_fs_coordination`.
+
+The absolute Turso database path must be valid UTF-8. Even a relative name
+such as `casita.sqlite` fails with `MetadataError::InvalidMetadata`
+(`invalid_input`) if the working directory contains non-UTF-8 bytes. In
+that case, provide an absolute UTF-8 path to the repository.
+
 Use the same database path in every process. A hard link or symlink to
 `casita.sqlite` alone gives it a different path for its WAL. Casita rejects
 that second name in the same process with `invalid_input` and leaves the
@@ -88,12 +107,6 @@ the database and WAL together and is supported. A bind mount or renamed
 directory with a different canonical path also counts as a second name.
 Close all handles before moving a repository. If the original path disappears,
 the next file check on an existing handle reports `restart_required`.
-
-To inspect the state, copy `casita.sqlite` together with `casita.sqlite-wal`
-to another directory and open the copy. Take the copy with every Casita
-process using the repository stopped, or from a consistent filesystem
-snapshot: files copied one after the other while Casita commits may not form
-a database SQLite can read.
 
 ## Respond to a failed integrity check
 

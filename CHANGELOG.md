@@ -397,6 +397,12 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   now returns `MetadataError::InvalidMetadata` (`InvalidInput`, `Never`)
   without disrupting existing handles. Directory symlinks, which keep the
   database and WAL together, still work.
+- Casita resolves relative database paths and local repository roots once
+  at open. Changing the working directory no longer invalidates live handles
+  or redirects the collector lock or traversal spills. The absolute Turso
+  database path must be valid UTF-8, including the working directory used
+  to resolve a relative name. Otherwise opening returns
+  `MetadataError::InvalidMetadata` (`InvalidInput`, `Never`).
 - NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
   archive decoder occupied a blocking worker while waiting on the consumer,
   which needs that pool to store the archive; with one worker, a 32 MiB file
