@@ -700,6 +700,33 @@ Additional coverage is available through:
   pass must flush committed state the same number of times regardless of how
   much it deletes, an idle pass must not flush, and the reopened repository
   must pass `fsck`.
+- `build-cache-retention` runs on a local Casita repository without a compiler
+  or external build tool. It compares a full snapshot hold with `retain_only`
+  on three results from caches of 1,024 and 4,096 evictable names. Each build
+  has 15 distinct deterministic 4 KiB files and a directory linking them.
+  Every file and directory has a cache name. The first directory also has
+  a permanent release name. Each conditional commit checks that every new
+  name is absent and publishes 512 cache entries with their policies.
+  Timings separate publication (excluding staging), narrowing, eviction
+  under sustained simulated 75% disk usage, checkout and final vacuum.
+  The probe checks the surviving names, policies and logical object counts,
+  verifies all 45 checked-out files byte for byte after eviction and runs
+  `fsck` after reopening. Iterations alternate the order of the two holds.
+  See the [standalone release measurements](reports/2026-12-23-build-cache-retention/README.md).
+  Reproduce with `benchmark run build-cache-retention --iterations 2
+  --repetitions 3 --output benchmarks/results/build-cache-retention.json`
+  or `benchmark all --suites build-cache-retention,root-eviction --profile smoke`.
+- `root-eviction` measures publication separately from pressure
+  eviction and vacuum for 1 to 4,096 evictable names. It also times a pressure
+  pass over 4,096 permanent names and checks that all survive.
+  Sixteen build names share an artifact. One permanent root keeps
+  the first artifact live. Cases cover batch growth, the 256-root cap and the
+  1,024-name scan page boundary. A fixed 75% usage probe keeps pressure active.
+  Each eviction case checks the release and vacuum counts, reopens the store, checks
+  the surviving root, object and policy inventory, and runs `fsck`.
+  Reproduce with `benchmark run root-eviction --iterations 1 --repetitions 3
+  --output benchmarks/results/root-eviction.json` or
+  `benchmark all --suites root-eviction --profile smoke`.
 - `metadata-durability`: Turso commit latency from empty commits to 16384-object
   batches, with the production `fsync` against the drive-cache flush of
   `PRAGMA fullfsync`, which is what flushing every commit would cost on Apple

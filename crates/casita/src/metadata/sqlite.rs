@@ -988,7 +988,7 @@ impl TursoMetadataStore {
     async fn commit_impl(
         &self,
         expected: Option<RepositoryRevision>,
-        mutation: MetadataMutation,
+        mut mutation: MetadataMutation,
     ) -> Result<CommitResult, MetadataError> {
         use crate::repository::CollectionPhase;
 
@@ -1034,13 +1034,7 @@ impl TursoMetadataStore {
                         .map_err(state_as_database)?;
 
                     let next_revision = fresh_revision(Some(actual)).map_err(state_as_database)?;
-                    let root_policy_changes = mutation
-                        .root_changes()
-                        .map(|change| match change {
-                            RootChange::Set { name, .. } => (name.clone(), true),
-                            RootChange::Remove { name } => (name.clone(), false),
-                        })
-                        .collect::<Vec<_>>();
+                    let refresh = mutation.prepare_root_policies();
                     let mut result = CommitResult {
                         revision: next_revision,
                         objects_inserted: 0,
@@ -1089,7 +1083,7 @@ impl TursoMetadataStore {
                         }
                         let mut newly_named = Vec::new();
                         for change in mutation.roots.into_values() {
-                            if let RootChange::Set { target, .. } = &change {
+                            if let Some(target) = change.target() {
                                 newly_named.push(target.clone());
                             }
                             result.roots_changed += apply_root_tx(&transaction, change)
@@ -1116,7 +1110,7 @@ impl TursoMetadataStore {
                     apply_metadata_tx(&transaction, mutation.records)
                         .await
                         .map_err(state_as_database)?;
-                    refresh_root_policies_tx(&transaction, root_policy_changes)
+                    refresh_root_policies_tx(&transaction, refresh)
                         .await
                         .map_err(state_as_database)?;
                     transaction
@@ -1342,7 +1336,7 @@ async fn apply_root_tx(
     change: RootChange,
 ) -> Result<usize, MetadataError> {
     match change {
-        RootChange::Set { name, target } => {
+        RootChange::Set { name, target } | RootChange::SetWithRetention { name, target, .. } => {
             if read_record_tx(transaction, &target).await?.is_none() {
                 return Err(MetadataError::MissingObject {
                     missing: target,
@@ -1383,7 +1377,7 @@ async fn apply_root_tx(
 
 /// Validate the closure of every name this commit points somewhere new.
 ///
-/// Only [`RootChange::Set`] can leave a name resolving to an incomplete graph.
+/// Only setting a root can leave a name resolving to an incomplete graph.
 /// Records are immutable once inserted (a conflicting rewrite is rejected
 /// above), objects are never deleted on this path (collection is a separate,
 /// separately validated mutation), and unnaming cannot break another name's
@@ -1939,18 +1933,9 @@ async fn apply_metadata_tx(
 
 async fn refresh_root_policies_tx(
     transaction: &Transaction<'_>,
-    changes: Vec<(RootName, bool)>,
+    keys: Vec<MetadataKey>,
 ) -> Result<(), MetadataError> {
-    for (name, set) in changes {
-        let key = crate::repository::root_policy::policy_key(&name);
-        if !set {
-            transaction
-                .prepare_cached("DELETE FROM metadata_records WHERE namespace = ?1 AND key = ?2")
-                .await?
-                .execute(params![key.namespace.as_str(), key.key.as_ref()])
-                .await?;
-            continue;
-        }
+    for key in keys {
         let mut statement = transaction
             .prepare_cached("SELECT value FROM metadata_records WHERE namespace = ?1 AND key = ?2")
             .await?;
@@ -1989,7 +1974,7 @@ async fn require_validated_roots_tx<'a>(
         .prepare_cached("SELECT validated FROM objects WHERE namespace = ?1 AND native_id = ?2 AND EXISTS (SELECT 1 FROM named_roots WHERE namespace = ?1 AND native_id = ?2)")
         .await?;
     for change in roots {
-        if let RootChange::Set { target, .. } = change {
+        if let Some(target) = change.target() {
             let mut rows = lookup
                 .query(params![target.namespace().as_str(), target.native_id()])
                 .await?;

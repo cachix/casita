@@ -78,6 +78,14 @@ and the content read must share a protected snapshot. `get`, `scan`, and
 it. `Error` exposes `kind()` and `retry_disposition()` and preserves the
 standard error source chain.
 
+After lookup, call `reader.retain_only([key.clone()]).await` to protect that
+object and its forward closure. For multiple results, pass an array or a
+`BTreeSet<ObjectKey>`.
+Keep the reader alive through deferred checkout. The snapshot revision stays
+fixed, so metadata for released objects may still be visible. Only open
+payloads in the selected graphs. Existing clones and streams keep their
+original protection. Later selections must be subsets of the current one.
+
 `set_root` unconditionally creates or replaces a name after verifying the
 complete target graph. `compare_and_set_root(name, expected, target)` publishes
 only if the name is absent (`None`) or still points to the expected key
@@ -100,7 +108,7 @@ from one retained source snapshot and atomically creates or replaces the
 destination root, including an occupied destination name.
 
 Cloning a repository shares coordination and caches. Drop active readers before
-collection or the final `flush()`, and await that flush before runtime shutdown.
+the final `flush()`, and await that flush before runtime shutdown.
 It finishes payload writes, dropped-lease cleanup, and transient metadata
 compaction. Local SQLite checkpoints report `ErrorKind::Busy` when a live
 snapshot prevents truncation; release the snapshot and retry. Checkpointing

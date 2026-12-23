@@ -22,12 +22,17 @@ struct Script {
 
 #[derive(Clone)]
 struct RetryStore {
+    retention: bool,
     inner: MemoryMetadataStore,
     script: Arc<Script>,
 }
 
 #[async_trait]
 impl MetadataStore for RetryStore {
+    fn supports_root_retention(&self) -> bool {
+        self.retention
+    }
+
     async fn try_collection_lease(
         &self,
     ) -> Result<Option<crate::metadata::RepositoryLease>, MetadataError> {
@@ -110,18 +115,27 @@ fn repository(
 ) -> Repository<MemoryBlobStore, RetryStore> {
     Repository::new(
         MemoryBlobStore::new(),
-        RetryStore {
-            inner: MemoryMetadataStore::new().unwrap(),
-            script: Arc::new(Script {
-                remaining: AtomicUsize::new(failures),
-                attempts: AtomicUsize::new(0),
-                failure,
-                payload: Mutex::new(None),
-                repoint: Mutex::new(None),
-                pause,
-            }),
-        },
+        retry_store(failure, failures, pause),
     )
+}
+
+fn retry_store(
+    failure: Failure,
+    failures: usize,
+    pause: Option<Arc<publication::MaintenancePause>>,
+) -> RetryStore {
+    RetryStore {
+        retention: false,
+        inner: MemoryMetadataStore::new().unwrap(),
+        script: Arc::new(Script {
+            remaining: AtomicUsize::new(failures),
+            attempts: AtomicUsize::new(0),
+            failure,
+            payload: Mutex::new(None),
+            repoint: Mutex::new(None),
+            pause,
+        }),
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -321,4 +335,52 @@ async fn collection_preserves_staged_payload_during_maintenance_refusal() {
     let mut bytes = Vec::new();
     read.read_to_end(&mut bytes).await.unwrap();
     assert_eq!(bytes, b"concurrent collection");
+}
+
+#[tokio::test(start_paused = true)]
+async fn conditional_retention_requires_backend_support_and_survives_retries() {
+    for supported in [false, true] {
+        let mut store = retry_store(Failure::Mixed, 2, None);
+        store.retention = supported;
+        let repo = Repository::new(MemoryBlobStore::new(), store);
+        let session = repo.mutation_session().await.unwrap();
+        let blob = session.stage_blob(b"retry").await.unwrap();
+        let target = blob.record().key().clone();
+        let name = RootName::try_from("cache/retry").unwrap();
+        let outcome = session
+            .publish_if_roots_match(
+                vec![blob],
+                vec![RootExpectation {
+                    name: name.clone(),
+                    target: None,
+                }],
+                vec![RootChange::SetWithRetention {
+                    name: name.clone(),
+                    target,
+                    retention: RootRetention::Evictable,
+                }],
+            )
+            .await;
+        let attempts = repo.state.script.attempts.load(Ordering::SeqCst);
+        if supported {
+            assert!(matches!(
+                outcome,
+                Ok(ConditionalPublishResult::Committed(_))
+            ));
+            assert_eq!(attempts, 3);
+            assert_eq!(
+                repo.root_retention(&name).await.unwrap(),
+                Some(RootRetention::Evictable)
+            );
+        } else {
+            assert!(matches!(
+                outcome,
+                Err(RepositoryError::Metadata(
+                    MetadataError::UnsupportedMetadata
+                ))
+            ));
+            assert_eq!(attempts, 0);
+            assert_eq!(repo.root_retention(&name).await.unwrap(), None);
+        }
+    }
 }

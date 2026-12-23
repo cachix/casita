@@ -1921,6 +1921,25 @@
       ]
     },
     {
+      "id": "build-cache-retention",
+      "suite_id": "collection-and-fsck",
+      "title": "Local compiler results and deferred build checkout under pressure",
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": ["--probe", "build-cache-retention", "--iterations", "1"],
+      "profiles": ["custom"],
+      "correctness": ["conditional mixed-policy commits", "exact surviving roots and object counts", "byte-exact checkout after eviction", "final vacuum and clean fsck after reopen"]
+    },
+    {
+      "id": "root-eviction",
+      "suite_id": "collection-and-fsck",
+      "title": "Batched local pressure eviction with shared build artifacts",
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": ["--probe", "root-eviction", "--iterations", "1"],
+      "profiles": ["custom"]
+    },
+    {
       "id": "deletion-ordering",
       "suite_id": "collection-and-fsck",
       "title": "Collection passes with and without deletions that wait for their commits",

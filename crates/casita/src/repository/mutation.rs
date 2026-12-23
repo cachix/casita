@@ -268,7 +268,7 @@ where
             pin,
             protection: Arc::new(DataProtection {
                 _payload_batch: payload_batch,
-                _pin: None,
+                pin: None,
             }),
         })
     }
@@ -974,6 +974,10 @@ where
     /// committed and [`ConditionalPublishResult::RootMismatch`] reports the
     /// first mismatch in canonical root-name order. Payloads already written
     /// while staging remain safe collectible residue.
+    ///
+    /// Use [`RootChange::SetWithRetention`] to commit a policy with each
+    /// result on local and in-memory repositories. It can be mixed with
+    /// ordinary sets and removals. Each name may change once in such a batch.
     #[tracing::instrument(
         name = "repository.publish",
         skip_all,
@@ -1206,6 +1210,22 @@ where
                         self.repository.limits.max_root_changes
                     )));
                 }
+                let explicit_retention = root_changes
+                    .iter()
+                    .any(|change| matches!(change, RootChange::SetWithRetention { .. }));
+                if explicit_retention {
+                    if !self.repository.state.supports_root_retention() {
+                        return Err(MetadataError::UnsupportedMetadata.into());
+                    }
+                    let mut names = BTreeSet::new();
+                    for change in &root_changes {
+                        if !names.insert(change.name()) {
+                            return Err(RepositoryError::InvalidInput(format!(
+                                "mutation has duplicate root change for {}", change.name()
+                            )));
+                        }
+                    }
+                }
                 let mut expectations_by_name = BTreeMap::new();
                 for expectation in expectations {
                     let name = expectation.name.clone();
@@ -1250,7 +1270,7 @@ where
                     );
                 }
                 for change in &root_changes {
-                    if let RootChange::Set { target, .. } = change {
+                    if let Some(target) = change.target() {
                         inputs.insert(crate::metadata::PinResource::Object(target.clone()));
                     }
                 }
@@ -1312,14 +1332,7 @@ where
                     // shortcut can never outlive the objects it vouches for.
                     mutation.mark_validated_closures(newly_verified.iter().cloned());
                     for change in &root_changes {
-                        match change {
-                            RootChange::Set { name, target } => {
-                                mutation.set_root(name.clone(), target.clone());
-                            }
-                            RootChange::Remove { name } => {
-                                mutation.remove_root(name.clone());
-                            }
-                        }
+                        mutation.add_root_change(change.clone());
                     }
                     // Release the metadata connection before committing, but move
                     // its catalog pin into the cancellation-safe publication task.
@@ -1329,7 +1342,8 @@ where
                     let protection = Arc::new((self.protection.clone(), _snapshot_pin));
                     #[cfg(test)]
                     drop(phase);
-                    let (guard, committed) = if staged.is_empty() && metadata.is_some() {
+                    let metadata_only = staged.is_empty() && (metadata.is_some() || explicit_retention);
+                    let (guard, committed) = if metadata_only {
                         self.repository
                             .publication
                             .commit_existing(
@@ -1434,7 +1448,7 @@ where
             );
         }
         for change in root_changes {
-            if let RootChange::Set { target, .. } = change {
+            if let Some(target) = change.target() {
                 // Named targets keep a stored witness even where completeness
                 // is derived: fast application root changes accept only a
                 // persisted one.

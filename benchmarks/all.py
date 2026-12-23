@@ -134,6 +134,8 @@ SMOKE = {
     "state-publication": ["--iterations", "10"],
     "metadata-durability": ["--iterations", "10"],
     "deletion-ordering": ["--iterations", "1"],
+    "root-eviction": [],
+    "build-cache-retention": [],
     "catalog-maintenance": ["--iterations", "100"],
     "catalog-durability": ["--iterations", "10"],
     "catalog-synchronization": ["--iterations", "10", "--entries", "256"],

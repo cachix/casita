@@ -339,6 +339,8 @@ where
     }
 }
 
+#[cfg(all(test, unix))]
+mod build_cache_benchmark;
 #[cfg(test)]
 mod closure_benchmarks;
 #[cfg(all(test, unix))]

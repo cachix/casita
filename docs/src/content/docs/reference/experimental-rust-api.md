@@ -143,6 +143,51 @@ resulting closure is complete and valid. Unrelated revision races can be
 retried; an observed root mismatch is returned as
 `ConditionalPublishResult::RootMismatch` without overwriting the changed name.
 
+On local and in-memory repositories, use `RootChange::SetWithRetention` in
+`publish`, `publish_at_revision` or `publish_if_roots_match` to set each
+result's policy in the same commit. A batch with explicit policies may
+change each name once. It can also include ordinary sets and removals.
+
+| Change | Effect on retention |
+| --- | --- |
+| `Set` | Keeps the existing policy. A new name is permanent. |
+| `SetWithRetention` with `Evictable` | Allows disk pressure to release the name and records the time of this use. |
+| `SetWithRetention` with `Permanent` | Clears any eviction policy even if the target stays the same. |
+| `Remove` | Deletes the name and its policy. |
+
+This example publishes both results only if the release name is still free.
+
+```rust
+# async fn example() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+use casita::experimental::{
+    ConditionalPublishResult, Repository, RootChange, RootExpectation, RootRetention,
+};
+
+let repo = Repository::memory()?;
+let session = repo.mutation_session().await?;
+let build = session.stage_blob(b"compiler output").await?;
+let release = session.stage_blob(b"release manifest").await?;
+let changes = vec![
+    RootChange::SetWithRetention {
+        name: "cache/build".parse()?,
+        target: build.record().key().clone(),
+        retention: RootRetention::Evictable,
+    },
+    RootChange::SetWithRetention {
+        name: "releases/v1".parse()?,
+        target: release.record().key().clone(),
+        retention: RootRetention::Permanent,
+    },
+];
+let guard = RootExpectation { name: "releases/v1".parse()?, target: None };
+let result = session.publish_if_roots_match(
+    vec![build, release], vec![guard], changes,
+).await?;
+assert!(matches!(result, ConditionalPublishResult::Committed(_)));
+# Ok(())
+# }
+```
+
 To retain several objects under one name, collect their keys in a
 `BTreeSet<ObjectKey>`, call `stage_linked(&keys, &[])` and publish the
 result with `publish_rooted`. An empty set keeps the name with no outgoing
@@ -183,6 +228,26 @@ A hold provides snapshot object lookups, payload opens, and closure
 verification while preventing collection from removing physical data visible
 to that snapshot. Collection can reclaim unrelated data while the hold remains
 live. Dropping the hold makes its otherwise unreferenced data collectible.
+
+For deferred checkout, look up all results on the hold and call
+`retain_only` with an array or `BTreeSet` of their object keys. Both hold
+types keep the same snapshot and protect the selected graphs before releasing the wider pin. The selection
+does not check graph completeness. Subsequent calls can remove keys from the
+selection. Read payloads only within the selected closures. Earlier streams
+keep their original protection until dropped.
+
+```rust
+# async fn example(repo: &casita::experimental::Repository<casita::experimental::MemoryBlobStore, casita::experimental::MemoryMetadataStore>, destination: &std::path::Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+let mut hold = repo.owned_retention_hold().await?;
+let name = "cache/tree".parse()?;
+if let Some(tree) = hold.snapshot().root(&name).await? {
+    hold.retain_only([tree.clone()]).await?;
+    // Keep the hold with the queued checkout, even if the name changes.
+    hold.repository().checkout(&tree, destination).await?;
+}
+# Ok(())
+# }
+```
 
 Repository helpers such as filesystem checkout and transfer source sessions
 take the required hold internally.

@@ -14,6 +14,8 @@ PROBES = {
     "state-publication": "metadata::benchmarks::benchmark_state_publication",
     "metadata-durability": "metadata::benchmarks::benchmark_metadata_commit_durability",
     "deletion-ordering": "repository::collection_benchmark::benchmark_collection_deletion_ordering",
+    "root-eviction": "repository::collection_benchmark::benchmark_root_eviction",
+    "build-cache-retention": "repository::build_cache_benchmark::benchmark_build_cache_retention",
     "catalog-maintenance": "blob::pack::benchmarks::benchmark_catalog_reclaim_marker_probe",
     "catalog-durability": "blob::pack::benchmarks::benchmark_local_catalog_durable_publication",
     "logical-state": "metadata::s3wal_shard::tests::benchmark_logical_state_shards_scale",
@@ -42,7 +44,11 @@ S3WAL_CORPUS_BATCH = 512
 S3WAL_CORPUS_SHARDS = {512: 1, 8080: 1, 8081: 1, 8192: 1, 131072: 7}
 
 # Probes outside the default suites of their name prefix.
-SUITES = {"deletion-ordering": "collection-and-fsck"}
+SUITES = {
+    "deletion-ordering": "collection-and-fsck",
+    "root-eviction": "collection-and-fsck",
+    "build-cache-retention": "collection-and-fsck",
+}
 
 def checkpoint_corpora(value):
     try:
@@ -181,6 +187,22 @@ def validate_checkpoint_traversal(metrics):
     for count in (1023, 1024, 1025, 2047, 2048, 2049):
         check_checkpoint_reads(metrics, f"retain_{count}", 2 if 1024 < count < 2048 else 1, 0)
 
+def build_cache_metrics(metrics, iterations):
+    """Require both hold scopes and all measured phases at each cache size."""
+    metrics = {key: value for key, value in metrics.items() if key.startswith("cache_")}
+    expected = {"cache_iterations"}
+    for count in (1024, 4096):
+        for scope in ("snapshot", "selected"):
+            for iteration in range(iterations):
+                prefix = f"cache_{count}_{scope}_i{iteration}_"
+                expected.update(prefix + key for key in ("publication_nanos", "eviction_nanos",
+                                "vacuums", "retained_objects", "checkout_nanos", "cleanup_nanos"))
+                if scope == "selected":
+                    expected.add(prefix + "narrow_nanos")
+    if not expected.issubset(metrics) or metrics.get("cache_iterations") != iterations:
+        raise common.BenchmarkError("build-cache-retention probe did not complete its full matrix")
+    return metrics
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", choices=PROBES, default="state-publication")
@@ -207,6 +229,8 @@ def main(argv=None):
         "CASITA_STATE_BENCH_WRITERS": str(args.writers),
         "CASITA_METADATA_DURABILITY_BENCH_ITERATIONS": str(args.iterations),
         "CASITA_DELETION_ORDERING_BENCH_ITERATIONS": str(args.iterations),
+        "CASITA_ROOT_EVICTION_BENCH_ITERATIONS": str(args.iterations),
+        "CASITA_BUILD_CACHE_BENCH_ITERATIONS": str(args.iterations),
         "CASITA_CATALOG_MARKER_BENCH_ITERATIONS": str(args.iterations),
         "CASITA_CATALOG_DURABILITY_BENCH_ITERATIONS": str(args.iterations),
         "CASITA_LOGICAL_STATE_BENCH_ENTRIES": str(args.entries),
@@ -240,6 +264,16 @@ def main(argv=None):
                 validate_checkpoint_traversal(metrics)
             if args.probe == "s3wal-publication-checkpoints":
                 validate_checkpoint_publication(metrics, args.checkpoint_corpora)
+            if args.probe == "build-cache-retention":
+                metrics = build_cache_metrics(metrics, args.iterations)
+            if args.probe == "root-eviction":
+                metrics = {key: value for key, value in metrics.items() if key.startswith("eviction_")}
+                expected = {f"eviction_{count}_{metric}"
+                            for count in (1, 2, 255, 256, 511, 512, 1022, 1023, 1024, 1025, 4096)
+                            for metric in ("nanos", "publication_nanos", "vacuums")}
+                expected.add("eviction_permanent_4096_nanos")
+                if not expected.issubset(metrics) or metrics.get("eviction_iterations") != args.iterations:
+                    raise common.BenchmarkError("root-eviction probe did not complete its full matrix")
             samples.append({"status": "ok", "implementation": "casita", "operation": args.probe,
                 "repetition": repetition, **timing, "metrics": metrics, "stdout": output})
     common.write_atomic(args.output, json.dumps({"schema_version": 1,

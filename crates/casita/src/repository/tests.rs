@@ -67,8 +67,14 @@ async fn pressure_eviction_selects_oldest_opted_in_root_and_preserves_shared_dat
             .unwrap(),
         Some(shared.clone())
     );
-    assert_eq!(repository.evict_next_root().await.unwrap(), Some(old));
-    repository.vacuum().await.unwrap();
+    assert_eq!(
+        repository
+            .evict_roots_until(|| std::future::ready(crate::DiskUsage::new(100, 25)))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(repository.root_retention(&old).await.unwrap(), None);
     assert_eq!(
         repository
             .metadata()
@@ -80,7 +86,142 @@ async fn pressure_eviction_selects_oldest_opted_in_root_and_preserves_shared_dat
             .unwrap(),
         Some(shared)
     );
-    assert_eq!(repository.evict_next_root().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn pressure_eviction_rechecks_touched_repointed_and_promoted_candidates() {
+    let repository = repository();
+    let session = repository.mutation_session().await.unwrap();
+    let first = session.stage_blob(b"first").await.unwrap();
+    let other = session.stage_blob(b"other").await.unwrap();
+    let original = first.record().key().clone();
+    let replacement = other.record().key().clone();
+    let names: Vec<RootName> = (0..8)
+        .map(|i| format!("cache/{i}").parse().unwrap())
+        .collect();
+    let changes = names
+        .iter()
+        .map(|name| RootChange::SetWithRetention {
+            name: name.clone(),
+            target: original.clone(),
+            retention: RootRetention::Evictable,
+        })
+        .collect();
+    session
+        .publish_if_roots_match(vec![first, other], vec![], changes)
+        .await
+        .unwrap();
+    // Keep the replacement target protected for the competing writer.
+    let mut probes = 0;
+    let released = repository
+        .evict_roots_until(|| {
+            probes += 1;
+            let probe = probes;
+            let (repo, names, original, replacement) =
+                (&repository, &names, &original, &replacement);
+            async move {
+                if probe == 2 {
+                    repo.touch_root(&names[1], original).await.unwrap();
+                    repo.set_root_retention(&names[3], RootRetention::Permanent)
+                        .await
+                        .unwrap();
+                    repo.set_root_with_retention(
+                        names[4].clone(),
+                        replacement.clone(),
+                        RootRetention::Evictable,
+                    )
+                    .await
+                    .unwrap();
+                }
+                crate::DiskUsage::new(100, if probe == 4 { 26 } else { 25 })
+            }
+        })
+        .await
+        .unwrap();
+    // Batches of 1, 2 and 4 lose three stale candidates. The eighth name
+    // stays in place once the disk probe reports recovery.
+    assert_eq!((released, probes), (4, 4));
+    let snapshot = repository.metadata().snapshot().await.unwrap();
+    for i in [0, 2, 5, 6] {
+        assert_eq!(snapshot.root(&names[i]).await.unwrap(), None);
+        assert_eq!(
+            snapshot
+                .get(&[root_policy::policy_key(&names[i])])
+                .await
+                .unwrap(),
+            [None]
+        );
+    }
+    for i in [1, 3, 7] {
+        assert_eq!(
+            snapshot.root(&names[i]).await.unwrap(),
+            Some(original.clone())
+        );
+    }
+    assert_eq!(
+        repository.root_retention(&names[3]).await.unwrap(),
+        Some(RootRetention::Permanent)
+    );
+    assert_eq!(snapshot.root(&names[4]).await.unwrap(), Some(replacement));
+}
+
+#[tokio::test]
+async fn pressure_eviction_merges_sparse_policies_and_ignores_invalid_records() {
+    let repo = repository();
+    let session = repo.mutation_session().await.unwrap();
+    let object = session.stage_blob(b"shared").await.unwrap();
+    let target = object.record().key().clone();
+    let names: Vec<RootName> = ["a", "b", "d", "e", "f", "g"]
+        .map(|s| s.parse().unwrap())
+        .into();
+    let changes = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if index == 1 || index == 4 {
+                RootChange::SetWithRetention {
+                    name: name.clone(),
+                    target: target.clone(),
+                    retention: RootRetention::Evictable,
+                }
+            } else {
+                RootChange::Set {
+                    name: name.clone(),
+                    target: target.clone(),
+                }
+            }
+        })
+        .collect();
+    session.publish(vec![object], changes).await.unwrap();
+    drop(session);
+    let records = [
+        ("c", root_policy::policy_value()),
+        ("d", Bytes::from_static(b"bad")),
+        ("z", root_policy::policy_value()),
+    ]
+    .into_iter()
+    .map(|(name, value)| crate::MetadataChange::Set {
+        key: root_policy::policy_key(&name.parse().unwrap()),
+        value,
+    })
+    .collect();
+    repo.state
+        .commit_checked(MetadataMutation::with_metadata(vec![], records).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.evict_roots_until(|| std::future::ready(crate::DiskUsage::new(100, 25)))
+            .await
+            .unwrap(),
+        2
+    );
+    let snapshot = repo.metadata().snapshot().await.unwrap();
+    for (i, name) in names.iter().enumerate() {
+        assert_eq!(
+            snapshot.root(name).await.unwrap().is_none(),
+            i == 1 || i == 4
+        );
+    }
 }
 
 #[tokio::test]
@@ -125,7 +266,13 @@ async fn removed_root_does_not_pass_eviction_policy_to_recreated_name() {
         repository.root_retention(&name).await.unwrap(),
         Some(RootRetention::Permanent)
     );
-    assert_eq!(repository.evict_next_root().await.unwrap(), None);
+    assert_eq!(
+        repository
+            .evict_roots_until(|| std::future::ready(crate::DiskUsage::new(100, 25)))
+            .await
+            .unwrap(),
+        0
+    );
 }
 
 #[tokio::test]

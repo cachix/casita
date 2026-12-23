@@ -1582,7 +1582,11 @@ impl MetadataStore for S3WalMetadataStore {
         expected: &RepositoryRevision,
         mutation: MetadataMutation,
     ) -> Result<CommitResult, MetadataError> {
-        if mutation.has_metadata() {
+        if mutation.has_metadata()
+            || mutation
+                .root_changes()
+                .any(|change| matches!(change, RootChange::SetWithRetention { .. }))
+        {
             return Err(MetadataError::UnsupportedMetadata);
         }
         let guard = self.commit_lock.clone().lock_owned().await;
@@ -2103,7 +2107,8 @@ async fn apply_root_changes(
     for change in changes {
         let previous = lookup_state_root(shards, state, change.name()).await?;
         match change {
-            RootChange::Set { name, target } => {
+            RootChange::Set { name, target }
+            | RootChange::SetWithRetention { name, target, .. } => {
                 if previous.as_ref() != Some(&target) {
                     applied.changed += 1;
                     if previous.is_none() {
@@ -3166,7 +3171,7 @@ fn encode_delta(delta: &StateDelta) -> Vec<u8> {
 fn encode_root_change(change: &RootChange) -> Vec<u8> {
     let mut out = Vec::new();
     match change {
-        RootChange::Set { name, target } => {
+        RootChange::Set { name, target } | RootChange::SetWithRetention { name, target, .. } => {
             out.push(1);
             put_bytes(&mut out, name.as_str().as_bytes());
             put_bytes(&mut out, &target.encode());

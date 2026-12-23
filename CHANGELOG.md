@@ -13,6 +13,13 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Added
 
+- `RootChange::SetWithRetention` commits a root and its retention policy
+  together on local and in-memory repositories. It works with `publish`,
+  `publish_at_revision` and `publish_if_roots_match`. Exhaustive matches
+  on the experimental `RootChange` enum need a case for the new variant.
+  Borrowed and owned retention holds and `RetainedReader` now offer
+  `retain_only` to keep selected graphs alive between lookup and checkout.
+
 - The experimental Rust API adds `MutationSession::stage_linked` to stage a
   `casita.linked.v1` object from a set of required links and an opaque body.
   Applications can publish it under a local root to retain several objects
@@ -145,6 +152,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   JSON stderr output, while library builds install no subscriber.
 
 ### Changed
+
+- Local disk-pressure eviction scans policies and roots in name order,
+  skipping the root scan when there are no policies. It vacuums after each
+  batch, starting with one root and doubling up to 256 while pressure persists.
 
 - The experimental S3 profile uses [s3wal](https://github.com/cachix/s3wal).
   Existing wal3 logs require a fresh repository prefix and re-import with the

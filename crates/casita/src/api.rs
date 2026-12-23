@@ -131,8 +131,8 @@ async fn scan_snapshot(
 
 /// One stable metadata snapshot with collection protection acquired before
 /// any roots or application records are read. Unlike [`MetadataReader`], this
-/// session retains the snapshot's content until it and all payload readers
-/// opened from it are dropped. Local sessions share one process-owned pin;
+/// session initially retains the snapshot's content. Use [`Self::retain_only`]
+/// after lookup to keep just the graphs needed later. Local sessions share one process-owned pin;
 /// process death releases ownership safely. Remote backends use durable pins.
 /// Release it promptly after the read operation.
 #[derive(Clone)]
@@ -141,6 +141,22 @@ pub struct RetainedReader {
 }
 
 impl RetainedReader {
+    /// Keep only the selected snapshot objects and their forward closures
+    /// protected from collection, without changing this reader's revision.
+    ///
+    /// Select keys from this reader. This does not verify their existence.
+    /// Only open content in the selected graphs afterwards. Existing clones
+    /// and open streams keep their previous protection. Further calls may
+    /// only remove keys, and an empty selection releases all logical objects.
+    /// On failure this reader keeps its previous protection.
+    pub async fn retain_only(
+        &mut self,
+        roots: impl Into<std::collections::BTreeSet<ObjectKey>>,
+    ) -> Result<(), Error> {
+        self.hold = Arc::new(self.hold.narrowed(roots.into()).await.app()?);
+        Ok(())
+    }
+
     /// Open a sequential payload reader that authenticates bytes before use.
     /// Writes generate the required proof metadata before publication. Missing
     /// or corrupt proofs fail verification; reads never fall back to EOF only.
