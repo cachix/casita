@@ -403,6 +403,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   database path must be valid UTF-8, including the working directory used
   to resolve a relative name. Otherwise opening returns
   `MetadataError::InvalidMetadata` (`InvalidInput`, `Never`).
+- Opening a Turso database with an empty name or a name starting with
+  `:memory:` or `file::memory:` returns `MetadataError::InvalidMetadata`
+  before creating any files. An empty local repository root still selects
+  the working directory.
 - NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
   archive decoder occupied a blocking worker while waiting on the consumer,
   which needs that pool to store the archive; with one worker, a 32 MiB file

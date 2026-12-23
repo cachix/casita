@@ -5,8 +5,8 @@ use std::env;
 use std::time::Duration;
 
 use casita::experimental::{
-    MetadataMutation, MetadataStore as _, Repository, RepositoryError, RepositoryProfile,
-    TursoMetadataStore, flush_repository_leases,
+    MetadataError, MetadataMutation, MetadataStore as _, Repository, RepositoryError,
+    RepositoryProfile, TursoMetadataStore, flush_repository_leases,
 };
 
 #[path = "support/worker.rs"]
@@ -18,7 +18,6 @@ const DB: &str = "casita.sqlite";
 #[cfg(unix)]
 #[tokio::test]
 async fn turso_rejects_non_utf8_paths_as_invalid_input_before_creating_files() {
-    use casita::experimental::MetadataError;
     use std::os::unix::ffi::OsStrExt as _;
 
     let dir = tempfile::tempdir().unwrap();
@@ -41,6 +40,45 @@ fn run_child(test: &str) -> tempfile::TempDir {
     .wait(Duration::from_secs(60));
     assert!(std::fs::read_dir(elsewhere).unwrap().next().is_none());
     dir
+}
+
+#[tokio::test]
+async fn turso_rejects_memory_names_without_creating_files() {
+    use casita::experimental::{RepositoryErrorCategory, RetryDisposition};
+
+    const TEST: &str = "turso_rejects_memory_names_without_creating_files";
+    // An explicit disk path may still have a reserved name as its last component.
+    let disk = if cfg!(unix) { "./:memory:" } else { DB };
+    if env::var(CHILD).as_deref() != Ok(TEST) {
+        let dir = run_child(TEST);
+        assert!(dir.path().join(disk).is_file());
+        return;
+    }
+
+    env::set_current_dir("elsewhere").unwrap();
+    for name in [
+        ":memory:",
+        ":memory:tenant",
+        "file::memory:",
+        "file::memory:?cache=shared",
+        "",
+    ] {
+        let Err(error) = TursoMetadataStore::open(name).await else {
+            panic!("opened {name:?} on disk");
+        };
+        assert!(
+            matches!(error, MetadataError::InvalidMetadata(_)),
+            "{name:?}: {error}"
+        );
+        assert_eq!(error.retry_disposition(), RetryDisposition::Never);
+        assert_eq!(
+            RepositoryError::from(error).category(),
+            RepositoryErrorCategory::InvalidInput
+        );
+        assert!(std::fs::read_dir(".").unwrap().next().is_none(), "{name:?}");
+    }
+    env::set_current_dir("..").unwrap();
+    TursoMetadataStore::open(disk).await.unwrap();
 }
 
 #[tokio::test]
@@ -211,8 +249,6 @@ async fn changing_directory_keeps_both_database_handles_usable() {
 #[cfg(unix)]
 #[tokio::test]
 async fn changing_directory_does_not_hide_a_replaced_wal() {
-    use casita::experimental::MetadataError;
-
     const TEST: &str = "changing_directory_does_not_hide_a_replaced_wal";
     if env::var(CHILD).as_deref() != Ok(TEST) {
         let dir = run_child(TEST);

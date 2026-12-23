@@ -95,8 +95,10 @@ impl TursoMetadataStore {
     }
 
     /// Open the shared database and initialize its generic repository state.
-    /// As with [`TursoDb::open`], use the same filename for every handle
-    /// so it refers to the same write-ahead log.
+    /// [`TursoDb::open`] requires a disk path. Empty paths and Turso's
+    /// in-memory names return [`MetadataError::InvalidMetadata`].
+    /// Use the same filename for every handle so it refers to the same
+    /// write-ahead log.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, MetadataError> {
         Self::from_db(TursoDb::open(path).map_err(from_database_error)?).await
     }

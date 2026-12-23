@@ -26,6 +26,7 @@ use futures::future::BoxFuture;
 use turso::{Builder, Connection, Database};
 
 use crate::error::Error;
+use crate::metadata::MetadataError;
 
 mod files;
 pub(crate) use files::DatabaseFiles;
@@ -138,10 +139,18 @@ const REPOSITORY_USER_VERSION: i64 = 6;
 struct DatabasePath(String);
 
 impl DatabasePath {
-    fn resolve(path: impl AsRef<Path>) -> Result<Self, DurabilityError> {
+    fn resolve(path: &Path) -> Result<Self, DurabilityError> {
+        // Making a memory name absolute would turn it into a disk filename
+        // before Turso can reject it for multi-process WAL.
+        if path.is_relative() && path.to_str().is_some_and(turso::core::is_memory_like) {
+            return Err(MetadataError::InvalidMetadata(
+                "Turso's multi-process WAL requires an on-disk database path".into(),
+            )
+            .into());
+        }
         let path = std::path::absolute(path)?;
         let name = path.into_os_string().into_string().map_err(|name| {
-            crate::metadata::MetadataError::InvalidMetadata(format!(
+            MetadataError::InvalidMetadata(format!(
                 "Turso database path is not valid UTF-8: {}",
                 Path::new(&name).display()
             ))
@@ -183,7 +192,9 @@ impl TursoDb {
     /// Turso's asynchronous open and schema setup are driven to completion
     /// here; query execution remains fully async.
     ///
-    /// Relative paths are resolved against the working directory at open.
+    /// An empty path or a name starting with `:memory:` or `file::memory:`
+    /// is rejected before creating any files. Relative disk paths are
+    /// resolved against the working directory at open.
     /// The resulting absolute path must be valid UTF-8 for Turso's builder.
     /// Use one path for the database and its WAL. Directory symlinks that
     /// resolve to the same location work. A different canonical directory
@@ -195,7 +206,7 @@ impl TursoDb {
     /// rather than on a runtime worker.
     #[tracing::instrument(name = "state.turso.open", skip_all)]
     pub fn open(path: impl AsRef<Path>) -> Result<Arc<Self>, Error> {
-        let path = DatabasePath::resolve(path)?;
+        let path = DatabasePath::resolve(path.as_ref())?;
 
         // Hold SQLite's locks before the engine touches the files, so no
         // client interferes with opening or initializing them. Turso's

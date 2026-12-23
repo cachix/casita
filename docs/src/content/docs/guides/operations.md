@@ -94,6 +94,11 @@ collector lock, pressure checks and traversal spills in their original
 locations. A custom profile captures its coordination and spill directory
 when you call `with_fs_coordination`.
 
+When opening a database directly, `TursoMetadataStore::open` and
+`TursoDb::open` require a disk path. They reject an empty name and names
+starting with `:memory:` or `file::memory:` before creating any files.
+Use `Repository::memory()` for an ephemeral repository.
+
 The absolute Turso database path must be valid UTF-8. Even a relative name
 such as `casita.sqlite` fails with `MetadataError::InvalidMetadata`
 (`invalid_input`) if the working directory contains non-UTF-8 bytes. In
