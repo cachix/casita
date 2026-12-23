@@ -347,20 +347,13 @@ async fn conditional_retention_requires_backend_support_and_survives_retries() {
         let blob = session.stage_blob(b"retry").await.unwrap();
         let target = blob.record().key().clone();
         let name = RootName::try_from("cache/retry").unwrap();
-        let outcome = session
-            .publish_if_roots_match(
-                vec![blob],
-                vec![RootExpectation {
-                    name: name.clone(),
-                    target: None,
-                }],
-                vec![RootChange::SetWithRetention {
-                    name: name.clone(),
-                    target,
-                    retention: RootRetention::Evictable,
-                }],
-            )
-            .await;
+        let mut batch = RootBatch::new();
+        batch.expect(name.clone(), None).set_with_retention(
+            name.clone(),
+            target,
+            RootRetention::Evictable,
+        );
+        let outcome = session.publish_root_batch(vec![blob], batch).await;
         let attempts = repo.state.script.attempts.load(Ordering::SeqCst);
         if supported {
             assert!(matches!(

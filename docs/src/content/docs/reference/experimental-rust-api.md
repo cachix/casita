@@ -143,46 +143,42 @@ resulting closure is complete and valid. Unrelated revision races can be
 retried; an observed root mismatch is returned as
 `ConditionalPublishResult::RootMismatch` without overwriting the changed name.
 
-On local and in-memory repositories, use `RootChange::SetWithRetention` in
-`publish`, `publish_at_revision` or `publish_if_roots_match` to set each
-result's policy in the same commit. A batch with explicit policies may
-change each name once. It can also include ordinary sets and removals.
+On local and in-memory repositories, use `RootBatch` with
+`MutationSession::publish_root_batch` to commit each result's policy with
+its name and staged objects. A batch can change each name once and check
+each name once. Checks may also refer to names the batch leaves untouched.
+Use `batch.at_revision(revision)` to require an exact revision.
 
-| Change | Effect on retention |
+| Operation | Effect on retention |
 | --- | --- |
-| `Set` | Keeps the existing policy. A new name is permanent. |
-| `SetWithRetention` with `Evictable` | Allows disk pressure to release the name and records the time of this use. |
-| `SetWithRetention` with `Permanent` | Clears any eviction policy even if the target stays the same. |
-| `Remove` | Deletes the name and its policy. |
+| `set` | Keeps the existing policy. A new name is permanent. |
+| `set_with_retention` with `Evictable` | Allows disk pressure to release the name and records the time of this use. |
+| `set_with_retention` with `Permanent` | Clears any eviction policy even if the target stays the same. |
+| `remove` | Deletes the name and its policy. |
 
 This example publishes both results only if the release name is still free.
 
 ```rust
 # async fn example() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-use casita::experimental::{
-    ConditionalPublishResult, Repository, RootChange, RootExpectation, RootRetention,
-};
+use casita::experimental::{ConditionalPublishResult, Repository, RootBatch, RootRetention};
 
 let repo = Repository::memory()?;
 let session = repo.mutation_session().await?;
 let build = session.stage_blob(b"compiler output").await?;
 let release = session.stage_blob(b"release manifest").await?;
-let changes = vec![
-    RootChange::SetWithRetention {
-        name: "cache/build".parse()?,
-        target: build.record().key().clone(),
-        retention: RootRetention::Evictable,
-    },
-    RootChange::SetWithRetention {
-        name: "releases/v1".parse()?,
-        target: release.record().key().clone(),
-        retention: RootRetention::Permanent,
-    },
-];
-let guard = RootExpectation { name: "releases/v1".parse()?, target: None };
-let result = session.publish_if_roots_match(
-    vec![build, release], vec![guard], changes,
-).await?;
+let mut batch = RootBatch::new();
+batch.expect("releases/v1".parse()?, None);
+batch.set_with_retention(
+    "cache/build".parse()?,
+    build.record().key().clone(),
+    RootRetention::Evictable,
+);
+batch.set_with_retention(
+    "releases/v1".parse()?,
+    release.record().key().clone(),
+    RootRetention::Permanent,
+);
+let result = session.publish_root_batch(vec![build, release], batch).await?;
 assert!(matches!(result, ConditionalPublishResult::Committed(_)));
 # Ok(())
 # }

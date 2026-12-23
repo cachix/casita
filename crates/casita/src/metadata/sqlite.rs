@@ -1083,7 +1083,7 @@ impl TursoMetadataStore {
                         }
                         let mut newly_named = Vec::new();
                         for change in mutation.roots.into_values() {
-                            if let Some(target) = change.target() {
+                            if let RootChange::Set { target, .. } = &change {
                                 newly_named.push(target.clone());
                             }
                             result.roots_changed += apply_root_tx(&transaction, change)
@@ -1336,7 +1336,7 @@ async fn apply_root_tx(
     change: RootChange,
 ) -> Result<usize, MetadataError> {
     match change {
-        RootChange::Set { name, target } | RootChange::SetWithRetention { name, target, .. } => {
+        RootChange::Set { name, target } => {
             if read_record_tx(transaction, &target).await?.is_none() {
                 return Err(MetadataError::MissingObject {
                     missing: target,
@@ -1377,7 +1377,7 @@ async fn apply_root_tx(
 
 /// Validate the closure of every name this commit points somewhere new.
 ///
-/// Only setting a root can leave a name resolving to an incomplete graph.
+/// Only [`RootChange::Set`] can leave a name resolving to an incomplete graph.
 /// Records are immutable once inserted (a conflicting rewrite is rejected
 /// above), objects are never deleted on this path (collection is a separate,
 /// separately validated mutation), and unnaming cannot break another name's
@@ -1974,7 +1974,7 @@ async fn require_validated_roots_tx<'a>(
         .prepare_cached("SELECT validated FROM objects WHERE namespace = ?1 AND native_id = ?2 AND EXISTS (SELECT 1 FROM named_roots WHERE namespace = ?1 AND native_id = ?2)")
         .await?;
     for change in roots {
-        if let Some(target) = change.target() {
+        if let RootChange::Set { target, .. } = change {
             let mut rows = lookup
                 .query(params![target.namespace().as_str(), target.native_id()])
                 .await?;

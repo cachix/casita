@@ -13,10 +13,9 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Added
 
-- `RootChange::SetWithRetention` commits a root and its retention policy
-  together on local and in-memory repositories. It works with `publish`,
-  `publish_at_revision` and `publish_if_roots_match`. Exhaustive matches
-  on the experimental `RootChange` enum need a case for the new variant.
+- The experimental `RootBatch` and `MutationSession::publish_root_batch` APIs
+  commit each root and its retention policy together on local and in-memory
+  repositories. Batches can check root targets or an exact revision.
   Borrowed and owned retention holds and `RetainedReader` now offer
   `retain_only` to keep selected graphs alive between lookup and checkout.
 

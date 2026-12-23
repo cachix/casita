@@ -99,16 +99,12 @@ async fn pressure_eviction_rechecks_touched_repointed_and_promoted_candidates() 
     let names: Vec<RootName> = (0..8)
         .map(|i| format!("cache/{i}").parse().unwrap())
         .collect();
-    let changes = names
-        .iter()
-        .map(|name| RootChange::SetWithRetention {
-            name: name.clone(),
-            target: original.clone(),
-            retention: RootRetention::Evictable,
-        })
-        .collect();
+    let mut batch = RootBatch::new();
+    for name in &names {
+        batch.set_with_retention(name.clone(), original.clone(), RootRetention::Evictable);
+    }
     session
-        .publish_if_roots_match(vec![first, other], vec![], changes)
+        .publish_root_batch(vec![first, other], batch)
         .await
         .unwrap();
     // Keep the replacement target protected for the competing writer.
@@ -174,25 +170,18 @@ async fn pressure_eviction_merges_sparse_policies_and_ignores_invalid_records() 
     let names: Vec<RootName> = ["a", "b", "d", "e", "f", "g"]
         .map(|s| s.parse().unwrap())
         .into();
-    let changes = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| {
-            if index == 1 || index == 4 {
-                RootChange::SetWithRetention {
-                    name: name.clone(),
-                    target: target.clone(),
-                    retention: RootRetention::Evictable,
-                }
-            } else {
-                RootChange::Set {
-                    name: name.clone(),
-                    target: target.clone(),
-                }
-            }
-        })
-        .collect();
-    session.publish(vec![object], changes).await.unwrap();
+    let mut batch = RootBatch::new();
+    for (index, name) in names.iter().enumerate() {
+        if index == 1 || index == 4 {
+            batch.set_with_retention(name.clone(), target.clone(), RootRetention::Evictable);
+        } else {
+            batch.set(name.clone(), target.clone());
+        }
+    }
+    session
+        .publish_root_batch(vec![object], batch)
+        .await
+        .unwrap();
     drop(session);
     let records = [
         ("c", root_policy::policy_value()),

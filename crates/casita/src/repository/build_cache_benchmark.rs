@@ -29,7 +29,7 @@ async fn populate(repo: &Local, count: usize, release: &RootName) -> u128 {
     assert!(count.is_multiple_of(BATCH) && BATCH.is_multiple_of(GROUP));
     for start in (0..count).step_by(BATCH) {
         let mut objects = Vec::with_capacity(BATCH);
-        let mut changes = Vec::with_capacity(BATCH + 1);
+        let mut batch = RootBatch::new();
         for build in start / GROUP..(start + BATCH) / GROUP {
             let mut entries = Vec::new();
             for file in 0..GROUP - 1 {
@@ -42,43 +42,35 @@ async fn populate(repo: &Local, count: usize, release: &RootName) -> u128 {
                         executable: false,
                     },
                 ));
-                changes.push(RootChange::SetWithRetention {
-                    name: format!("compiler/{build:04}/{file:02}").parse().unwrap(),
-                    target: blob.record().key().clone(),
-                    retention: RootRetention::Evictable,
-                });
+                let name: RootName = format!("compiler/{build:04}/{file:02}").parse().unwrap();
+                batch.expect(name.clone(), None).set_with_retention(
+                    name,
+                    blob.record().key().clone(),
+                    RootRetention::Evictable,
+                );
                 objects.push(blob);
             }
             let tree = Directory::try_from_iter(entries).unwrap();
             let tree = session.stage_directory(&tree).await.unwrap();
             let target = tree.record().key().clone();
             if build == 0 {
-                changes.push(RootChange::SetWithRetention {
-                    name: release.clone(),
-                    target: target.clone(),
-                    retention: RootRetention::Permanent,
-                });
+                batch.expect(release.clone(), None).set_with_retention(
+                    release.clone(),
+                    target.clone(),
+                    RootRetention::Permanent,
+                );
             }
-            changes.push(RootChange::SetWithRetention {
-                name: build_name(build),
+            let name = build_name(build);
+            batch.expect(name.clone(), None).set_with_retention(
+                name,
                 target,
-                retention: RootRetention::Evictable,
-            });
+                RootRetention::Evictable,
+            );
             objects.push(tree);
         }
-        let checks = changes
-            .iter()
-            .map(|change| RootExpectation {
-                name: change.name().clone(),
-                target: None,
-            })
-            .collect();
-        let expected = changes.len();
+        let expected = BATCH + usize::from(start == 0);
         let started = Instant::now();
-        let result = session
-            .publish_if_roots_match(objects, checks, changes)
-            .await
-            .unwrap();
+        let result = session.publish_root_batch(objects, batch).await.unwrap();
         publication += started.elapsed().as_nanos();
         let ConditionalPublishResult::Committed(commit) = result else {
             panic!("new cache names must be absent");

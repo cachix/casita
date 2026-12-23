@@ -88,16 +88,6 @@ pub enum RootChange {
         /// Complete object graph to retain.
         target: ObjectKey,
     },
-    /// Create or repoint a root and replace its policy in the same commit.
-    /// Requires a store with [`MetadataStore::supports_root_retention`].
-    SetWithRetention {
-        /// Exact canonical name.
-        name: RootName,
-        /// Complete object graph to retain.
-        target: ObjectKey,
-        /// Policy to install even if the target is unchanged.
-        retention: crate::RootRetention,
-    },
     /// Remove a name and its policy if present.
     Remove {
         /// Exact canonical name.
@@ -106,20 +96,9 @@ pub enum RootChange {
 }
 
 impl RootChange {
-    /// Name affected by this change.
-    pub fn name(&self) -> &RootName {
+    pub(crate) fn name(&self) -> &RootName {
         match self {
-            Self::Set { name, .. }
-            | Self::SetWithRetention { name, .. }
-            | Self::Remove { name } => name,
-        }
-    }
-
-    /// New target, or `None` for a removal.
-    pub fn target(&self) -> Option<&ObjectKey> {
-        match self {
-            Self::Set { target, .. } | Self::SetWithRetention { target, .. } => Some(target),
-            Self::Remove { .. } => None,
+            Self::Set { name, .. } | Self::Remove { name } => name,
         }
     }
 }
@@ -229,11 +208,16 @@ impl MetadataMutation {
         for change in self.roots.values() {
             let key = policy_key(change.name());
             match change {
-                RootChange::Set { .. } => refresh.push(key),
-                RootChange::SetWithRetention { retention, .. } => {
-                    let value = (*retention == crate::RootRetention::Evictable).then(policy_value);
-                    self.records.insert(key, value);
-                }
+                RootChange::Set { .. } => match self.records.get_mut(&key) {
+                    // Timestamp an explicit policy at commit, even after retries.
+                    Some(Some(value))
+                        if crate::repository::root_policy::last_use(value).is_some() =>
+                    {
+                        *value = policy_value();
+                    }
+                    Some(_) => {}
+                    None => refresh.push(key),
+                },
                 RootChange::Remove { .. } => {
                     self.records.insert(key, None);
                 }
@@ -1124,7 +1108,7 @@ impl MemoryMetadataStore {
         }
         if mutation.require_validated_roots {
             for change in mutation.roots.values() {
-                if let Some(target) = change.target()
+                if let RootChange::Set { target, .. } = change
                     && (!state.objects.contains_key(target)
                         || !state.validated.contains(target)
                         || !state.roots.values().any(|root| root == target))
@@ -1190,8 +1174,7 @@ impl MemoryMetadataStore {
             for change in mutation.roots.into_values() {
                 let name = change.name().clone();
                 match change {
-                    RootChange::Set { target, .. }
-                    | RootChange::SetWithRetention { target, .. } => {
+                    RootChange::Set { target, .. } => {
                         if next_roots.get(&name) != Some(&target) {
                             roots_changed += 1;
                             next_roots.insert(name, target.clone());

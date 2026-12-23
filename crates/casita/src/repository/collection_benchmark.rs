@@ -83,7 +83,7 @@ async fn benchmark_root_eviction() {
             let mut keep = None;
             for start in (0..count).step_by(1024) {
                 let mut objects = Vec::new();
-                let mut changes = Vec::new();
+                let mut batch = RootBatch::new();
                 // Sixteen build names share each artifact. The first artifact
                 // is also referenced by a permanent release.
                 for i in start..count.min(start + 1024) {
@@ -97,17 +97,14 @@ async fn benchmark_root_eviction() {
                     }
                     let target = objects.last().unwrap().record().key().clone();
                     keep.get_or_insert_with(|| target.clone());
-                    changes.push(RootChange::SetWithRetention {
-                        name: format!("cache/{i:05}").parse().unwrap(),
+                    batch.set_with_retention(
+                        format!("cache/{i:05}").parse().unwrap(),
                         target,
-                        retention: RootRetention::Evictable,
-                    });
+                        RootRetention::Evictable,
+                    );
                 }
                 let started = Instant::now();
-                let result = session
-                    .publish_if_roots_match(objects, vec![], changes)
-                    .await
-                    .unwrap();
+                let result = session.publish_root_batch(objects, batch).await.unwrap();
                 publication += started.elapsed().as_nanos();
                 assert!(matches!(result, ConditionalPublishResult::Committed(_)));
             }

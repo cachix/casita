@@ -9,12 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use futures::TryStreamExt;
 
-use crate::metadata::{MetadataChange, MetadataCheck, MetadataKey, MetadataMutation, RootChange};
+use crate::metadata::{MetadataChange, MetadataCheck, MetadataKey, MetadataMutation};
 use crate::{NamespaceId, RootName};
 
 use super::{
     BlobGc, BlobStore, ConditionalPublishResult, MetadataError, MetadataStore, ObjectKey,
-    Repository, RepositoryError, RootExpectation,
+    Repository, RepositoryError, RootBatch,
 };
 
 /// Whether disk-pressure collection may release a named root.
@@ -194,21 +194,15 @@ where
         if retention.is_some() && !self.state.supports_root_retention() {
             return Err(MetadataError::UnsupportedMetadata.into());
         }
-        let expectation = RootExpectation {
-            name: name.clone(),
-            target: expected,
-        };
-        let change = match retention {
-            Some(retention) => RootChange::SetWithRetention {
-                name,
-                target,
-                retention,
-            },
-            None => RootChange::Set { name, target },
+        let mut batch = RootBatch::new();
+        batch.expect(name.clone(), expected);
+        match retention {
+            Some(retention) => batch.set_with_retention(name, target, retention),
+            None => batch.set(name, target),
         };
         self.mutation_session()
             .await?
-            .publish_if_roots_match(Vec::new(), vec![expectation], vec![change])
+            .publish_root_batch(Vec::new(), batch)
             .await
     }
 
@@ -227,16 +221,11 @@ where
         let _hold = self
             .retention_hold_for(&BTreeSet::from([target.clone()]))
             .await?;
+        let mut batch = RootBatch::new();
+        batch.set_with_retention(name, target, retention);
         self.mutation_session()
             .await?
-            .publish(
-                Vec::new(),
-                vec![RootChange::SetWithRetention {
-                    name,
-                    target,
-                    retention,
-                }],
-            )
+            .publish_root_batch(Vec::new(), batch)
             .await?;
         Ok(())
     }
