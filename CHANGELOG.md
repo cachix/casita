@@ -388,9 +388,11 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - On all platforms, Casita checks the database and WAL identities on open,
   around commits and before deleting payloads. Once it detects a missing or
   replaced file, existing handles to this database in the current process
-  permanently reject queries, writes and payload deletions. Retained
-  snapshots reject fallible reads, including buffered rows. The cached
-  revision and payload catalog remain accessible.
+  permanently reject queries, writes and payload deletions. Pin lookups
+  report the same replacement error even when the pins are cached or the
+  database path has disappeared. Retained snapshots reject fallible reads,
+  including buffered rows. The cached revision and payload catalog remain
+  accessible.
   If Casita reports `MetadataError::DatabaseReplaced`, restart every
   process using the repository.
 - Opening a second filename for a database already open in the same process

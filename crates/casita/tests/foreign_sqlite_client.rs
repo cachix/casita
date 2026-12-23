@@ -527,6 +527,7 @@ async fn replacement_invalidates_sibling_snapshots_writes_and_reopens() {
     let first = Repository::local(path).await.unwrap();
     publish(&first, FIRST).await.unwrap();
     let sibling = Repository::local(path).await.unwrap();
+    sibling.metadata().pin_store().await.unwrap();
     let retained = sibling.metadata().snapshot().await.unwrap();
     let original = path.join("original-wal");
     std::fs::hard_link(wal(path), &original).unwrap();
@@ -536,6 +537,10 @@ async fn replacement_invalidates_sibling_snapshots_writes_and_reopens() {
 
     // Even restoring the original inode cannot clear the recorded failure.
     std::fs::rename(original, wal(path)).unwrap();
+    let Err(error) = sibling.metadata().pin_store().await else {
+        panic!("returned cached pins for an invalidated engine");
+    };
+    assert_replaced(&error.into(), path);
     assert_replaced(&retained.root(&root()).await.unwrap_err().into(), path);
     assert_replaced(&publish(&sibling, SECOND).await.unwrap_err(), path);
     match Repository::local(path).await {
@@ -548,8 +553,12 @@ async fn replacement_invalidates_sibling_snapshots_writes_and_reopens() {
 }
 
 fn assert_replaced(error: &RepositoryError, directory: &Path) {
+    assert_replaced_at(error, &wal(directory));
+}
+
+fn assert_replaced_at(error: &RepositoryError, expected: &Path) {
     assert!(
-        matches!(error, RepositoryError::Metadata(MetadataError::DatabaseReplaced { path }) if *path == wal(directory)),
+        matches!(error, RepositoryError::Metadata(MetadataError::DatabaseReplaced { path }) if path == expected),
         "{error:?}"
     );
     assert_eq!(
@@ -558,6 +567,30 @@ fn assert_replaced(error: &RepositoryError, directory: &Path) {
         "{error}"
     );
     assert_eq!(error.retry_disposition(), RetryDisposition::Never);
+}
+
+#[tokio::test]
+async fn removed_database_takes_precedence_over_first_pin_lookup() {
+    use casita::experimental::{MemoryBlobStore, TursoMetadataStore};
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("casita.sqlite");
+    let state = TursoMetadataStore::open(&database).await.unwrap();
+    // The standard local profile can initialize the pins during startup.
+    let repo = Repository::new(MemoryBlobStore::new(), state);
+    std::fs::remove_file(&database).unwrap();
+    let error = repo.metadata().compact_transient_state().await.unwrap_err();
+    assert_replaced_at(&error.into(), &database);
+
+    let Err(error) = repo.retention_hold().await else {
+        panic!("acquired a hold after database removal");
+    };
+    assert_replaced_at(&error, &database);
+    let Err(error) = repo.metadata().pin_store().await else {
+        panic!("opened pins after database removal");
+    };
+    assert_replaced_at(&error.into(), &database);
+    assert!(!directory.path().join("casita.sqlite.online-pins").exists());
 }
 
 /// Exercise the real object-store wrapper around a refused loose deletion.
@@ -752,12 +785,7 @@ async fn database_inode_changed(detect: Detect) {
     let read = retained.root(&root()).await;
     drop(retained);
     close(repo).await;
-    assert!(
-        matches!(&error, RepositoryError::Metadata(MetadataError::DatabaseReplaced { path }) if *path == database),
-        "{error:?}"
-    );
-    assert_eq!(error.category(), RepositoryErrorCategory::RestartRequired);
-    assert_eq!(error.retry_disposition(), RetryDisposition::Never);
+    assert_replaced_at(&error, &database);
     assert!(matches!(read, Err(MetadataError::DatabaseReplaced {path}) if path == database));
     assert!(
         !touched,

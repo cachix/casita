@@ -861,14 +861,15 @@ impl MetadataStore for TursoMetadataStore {
     }
 
     async fn pin_store(&self) -> Result<Arc<dyn super::PinStore>, MetadataError> {
+        self.db.files().before_read()?;
         if let Some(pins) = self.pins.get() {
             return Ok(pins.clone());
         }
-        let path = self
-            .db
-            .path()
-            .canonicalize()
-            .map_err(|error| MetadataError::Backend(error.to_string()))?;
+        let path = self.db.path().canonicalize();
+        // A sibling can record replacement during the lookup. Give that
+        // error precedence even if the filesystem lookup itself failed.
+        self.db.files().before_read()?;
+        let path = path.map_err(|error| MetadataError::Backend(error.to_string()))?;
         let mut name = path
             .file_name()
             .expect("database has a filename")

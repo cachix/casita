@@ -61,10 +61,12 @@ so an application can tell them apart from ordinary failures:
 payload operation, such as a deletion, met them.
 
 After `DatabaseReplaced`, existing handles for that database in the current
-process permanently reject queries, writes and payload deletions. Retained
-snapshots reject fallible reads, including `generation()` and buffered stream
-rows. The infallible `revision()` and `payload_catalog()` accessors still
-return their cached values.
+process permanently reject queries, writes and payload deletions. Pin
+lookups and new retention holds report the original replacement path,
+even if the database is now missing. Retained snapshots reject fallible
+reads, including `generation()` and buffered stream rows. The infallible
+`revision()` and `payload_catalog()` accessors still return their cached
+values.
 
 Opening the same live database through a second filename in one process
 returns `MetadataError::InvalidMetadata` (category `InvalidInput`, retry
