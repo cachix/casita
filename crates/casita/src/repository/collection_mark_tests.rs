@@ -452,7 +452,9 @@ async fn benchmark_collection_mark() {
     let mut samples = Vec::new();
     for iteration in 0..=iterations {
         let area = SpillArea::new(
-            Some(temporary.path().join("spill")),
+            Some(crate::coordination::LocalDirectory::resolve(
+                temporary.path().join("spill"),
+            )),
             SpillLimits {
                 max_memory_objects: memory_limit,
                 ..SpillLimits::default()

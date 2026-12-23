@@ -482,6 +482,7 @@ dependencies = [
  "iroh-io",
  "libc",
  "md-5",
+ "nix",
  "nix-archive",
  "object_store",
  "rustix 1.1.6",
@@ -495,6 +496,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "turso",
+ "winapi-util",
  "zstd",
 ]
 

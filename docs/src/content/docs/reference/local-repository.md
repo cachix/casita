@@ -8,6 +8,11 @@ commands that open a local repository use the same profile. `sync` selects
 its source and destination explicitly; archive inspection needs no
 repository.
 
+Casita resolves a relative root once when opening the repository. Changing
+the working directory later leaves the repository at its original location.
+See [Choose a repository path](../../guides/operations/#choose-a-repository-path)
+for UTF-8 requirements and supported directory aliases.
+
 Opening a new profile creates its payload directory, lock files, and logical
 database. Opening an already-current profile performs no logical state write.
 Schema initialization or upgrade may write and is coordinated like any other

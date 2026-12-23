@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::{StreamExt, future::BoxFuture};
 use turso::{Builder, Connection, Database, params};
 
+use crate::coordination::LocalDirectory;
 use crate::digest::{BlobId, ChunkId, Digest};
 use crate::error::Error;
 use crate::object::ObjectKey;
@@ -81,7 +82,7 @@ impl Default for SpillLimits {
 #[derive(Debug, Clone)]
 pub(crate) struct SpillArea {
     /// Directory for spill files, or the platform temporary directory.
-    directory: Option<PathBuf>,
+    directory: Option<LocalDirectory>,
     limits: SpillLimits,
     budget: Arc<SpillBudget>,
 }
@@ -239,16 +240,12 @@ fn pause_after_spill_open(path: &Path) {
 }
 
 impl SpillArea {
-    pub(crate) fn new(directory: Option<PathBuf>, limits: SpillLimits) -> Self {
+    pub(crate) fn new(directory: Option<LocalDirectory>, limits: SpillLimits) -> Self {
         Self {
             directory,
             limits,
             budget: Arc::new(SpillBudget::new(limits.max_spill_bytes)),
         }
-    }
-
-    fn directory(&self) -> PathBuf {
-        self.directory.clone().unwrap_or_else(std::env::temp_dir)
     }
 
     pub(crate) fn metrics(&self) -> SpillMetrics {
@@ -257,7 +254,10 @@ impl SpillArea {
 
     /// Reserve one spill file name, with its lock held for the caller.
     fn reserve(&self, kind: &str) -> Result<(PathBuf, std::fs::File), Error> {
-        let directory = self.directory();
+        let directory = match &self.directory {
+            Some(directory) => directory.path()?.to_owned(),
+            None => std::env::temp_dir(),
+        };
         std::fs::create_dir_all(&directory)?;
         let sequence = SPILL_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let stem = format!("{kind}-{}-{sequence}", std::process::id());
@@ -1229,7 +1229,7 @@ mod tests {
 
     fn area(temp: &tempfile::TempDir, max_memory_objects: usize) -> SpillArea {
         SpillArea::new(
-            Some(temp.path().to_path_buf()),
+            Some(LocalDirectory::resolve(temp.path())),
             SpillLimits {
                 max_memory_objects,
                 max_spill_bytes: SpillLimits::default().max_spill_bytes,
@@ -1364,7 +1364,7 @@ mod tests {
             max_memory_objects: 4,
             max_spill_bytes: 1,
         };
-        let area = SpillArea::new(Some(temp.path().to_path_buf()), limits);
+        let area = SpillArea::new(Some(LocalDirectory::resolve(temp.path())), limits);
         let mut set = SpillSet::new(area, "batched-budget");
         let keys: Vec<_> = (0..32).map(key).collect();
         let error = set.insert_batch(&keys).await.unwrap_err();
@@ -1683,7 +1683,7 @@ mod tests {
     async fn a_set_that_outgrows_its_spill_budget_fails() {
         let temp = tempfile::tempdir().unwrap();
         let area = SpillArea::new(
-            Some(temp.path().to_path_buf()),
+            Some(LocalDirectory::resolve(temp.path())),
             SpillLimits {
                 max_memory_objects: 4,
                 max_spill_bytes: 1,

@@ -27,13 +27,15 @@ CLI.
 | `CollectedDuringRead` | `collected_during_read` | An unheld best-effort read raced collection of unrooted data |
 | `Backend` | `backend` | I/O, storage, state-engine, or other operational infrastructure failed |
 | `Cancelled` | `cancelled` | The operation was cancelled before it completed |
+| `RestartRequired` | `restart_required` | This process lost access to the repository's durable state. Restart every process using the repository |
 
 The enum is non-exhaustive. Include a fallback arm when matching it.
 
 ## Retry guidance
 
-`RepositoryError::retry_disposition()` and `casita::experimental::Error::retry_disposition()`
-return a non-exhaustive `RetryDisposition`:
+`MetadataError::retry_disposition()`, `RepositoryError::retry_disposition()`
+and `casita::experimental::Error::retry_disposition()` return a non-exhaustive
+`RetryDisposition`.
 
 | Disposition | Caller interpretation |
 |---|---|
@@ -46,6 +48,30 @@ return a non-exhaustive `RetryDisposition`:
 throttling, selected network I/O errors, and storage-full state may be
 retryable. Invalid identities, immutable conflicts, malformed input, and
 missing data normally are not. Cancellation returns `RetryDisposition::Never`.
+
+Two state conditions need the user rather than a retry loop, and are typed
+so an application can tell them apart from ordinary failures:
+
+| Condition | Category | Retry | What to do |
+|---|---|---|---|
+| `MetadataError::ForeignSqliteLock { path }` | `Busy` | `Retry` | Close any attached SQLite clients, including idle readers. If 509 Casita processes already hold the database open, wait for one to exit |
+| `MetadataError::DatabaseReplaced { path }` | `RestartRequired` | `Never` | The database or write-ahead log was removed or replaced while open. Later commits may be lost. Restart every process using the repository |
+
+`RepositoryError` reports both as `RepositoryError::Metadata` even when a
+payload operation, such as a deletion, met them.
+
+After `DatabaseReplaced`, existing handles for that database in the current
+process permanently reject queries, writes and payload deletions. Pin
+lookups and new retention holds report the original replacement path,
+even if the database is now missing. Retained snapshots reject fallible
+reads, including `generation()` and buffered stream rows. The infallible
+`revision()` and `payload_catalog()` accessors still return their cached
+values.
+
+Opening the same live database through a second filename in one process
+returns `MetadataError::InvalidMetadata` (category `InvalidInput`, retry
+`Never`). Use the original path so the database and its write-ahead log
+stay together. Rejecting a file alias leaves the original handles usable.
 
 A retry disposition does not make a non-idempotent application operation safe
 to repeat blindly. Observe the operation's commit result, root expectation, or

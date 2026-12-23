@@ -18,6 +18,13 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   Applications can publish it under a local root to retain several objects
   together.
 
+- `MetadataError::ForeignSqliteLock` reports a conflicting SQLite lock.
+  `MetadataError::DatabaseReplaced` reports a missing or replaced database
+  or write-ahead log and maps to the new `RestartRequired` error category
+  (`restart_required`). `MetadataError` now implements `Clone` and exposes
+  `retry_disposition()`. Repository operations preserve these errors as
+  `RepositoryError::Metadata` even through payload and I/O wrappers.
+
 - `GitClosureImport` imports selected native Git closures without named views or
   per-revision inventories. It reuses verified subtrees and returns a retained
   reader protecting the result until application roots are published. A
@@ -368,6 +375,40 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - Memory and SQLite now reject validation marks for missing objects with
   `MissingObject`, matching s3wal even when the commit sets no roots.
 
+- On Unix, including Linux and macOS, Casita prevents SQLite tools from
+  rolling back published roots by checkpointing stale state and deleting
+  the live write-ahead log (WAL). An attached tool, even an idle reader,
+  now blocks opening the repository. Close it and retry. Up to 509
+  Casita processes can hold one database open concurrently. Handles in the
+  same process share one lock claim. A conflicting lock or an exhausted
+  claim range returns `MetadataError::ForeignSqliteLock` (`Busy`).
+- On Windows, Casita blocks deletion and renaming of the database and WAL
+  while they are open. Close SQLite tools before starting Casita. They can
+  still read, write or checkpoint live files.
+- On all platforms, Casita checks the database and WAL identities on open,
+  around commits and before deleting payloads. Once it detects a missing or
+  replaced file, existing handles to this database in the current process
+  permanently reject queries, writes and payload deletions. Pin lookups
+  report the same replacement error even when the pins are cached or the
+  database path has disappeared. Retained snapshots reject fallible reads,
+  including buffered rows. The cached revision and payload catalog remain
+  accessible.
+  If Casita reports `MetadataError::DatabaseReplaced`, restart every
+  process using the repository.
+- Opening a second filename for a database already open in the same process
+  now returns `MetadataError::InvalidMetadata` (`InvalidInput`, `Never`)
+  without disrupting existing handles. Directory symlinks, which keep the
+  database and WAL together, still work.
+- Casita resolves relative database paths and local repository roots once
+  at open. Changing the working directory no longer invalidates live handles
+  or redirects the collector lock or traversal spills. The absolute Turso
+  database path must be valid UTF-8, including the working directory used
+  to resolve a relative name. Otherwise opening returns
+  `MetadataError::InvalidMetadata` (`InvalidInput`, `Never`).
+- Opening a Turso database with an empty name or a name starting with
+  `:memory:` or `file::memory:` returns `MetadataError::InvalidMetadata`
+  before creating any files. An empty local repository root still selects
+  the working directory.
 - NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
   archive decoder occupied a blocking worker while waiting on the consumer,
   which needs that pool to store the archive; with one worker, a 32 MiB file

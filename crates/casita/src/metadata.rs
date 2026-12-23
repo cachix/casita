@@ -298,7 +298,7 @@ pub struct CommitResult {
 }
 
 /// Failures at the revisioned logical-state boundary.
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum MetadataError {
     /// Active database readers or writers prevent maintenance from completing.
@@ -362,9 +362,65 @@ pub enum MetadataError {
     /// A temporary state-backend failure that may succeed after bounded retry.
     #[error("transient state backend failure: {0}")]
     Transient(String),
+    /// A SQLite client outside Casita, such as `sqlite3` or a database
+    /// browser, holds a conflicting lock, or all 509 shared-range bytes
+    /// available to Casita processes are claimed. Retry once the client
+    /// closes or another process releases its claim.
+    #[error(
+        "cannot lock {path} to protect the write-ahead log. Close any SQLite clients \
+         or wait for another Casita process to release its lock"
+    )]
+    ForeignSqliteLock {
+        /// The database file or WAL index that could not be locked.
+        path: std::path::PathBuf,
+    },
+    /// The local database or its write-ahead log was removed or replaced
+    /// while this process had it open, typically by a SQLite client that
+    /// deleted the log. Commits since then may be lost. Existing handles to
+    /// this database in the current process permanently reject queries,
+    /// writes and payload deletions. Retained snapshots reject fallible
+    /// reads, including buffered rows and the cached generation. Infallible
+    /// accessors still return the cached revision and payload catalog.
+    /// Restart all processes using the repository.
+    #[error(
+        "{path} was removed or replaced while this process had it open; commits \
+         since are not durable. Restart every process using this repository"
+    )]
+    DatabaseReplaced {
+        /// The file that is no longer the one this process opened.
+        path: std::path::PathBuf,
+    },
     /// A backend-specific failure.
     #[error("state backend failed: {0}")]
     Backend(String),
+}
+
+impl MetadataError {
+    /// Typed retry guidance for this logical-state failure.
+    pub fn retry_disposition(&self) -> crate::RetryDisposition {
+        use crate::RetryDisposition;
+
+        match self {
+            Self::Busy(_)
+            | Self::MaintenanceFenced
+            | Self::Transient(_)
+            | Self::StaleRevision { .. }
+            | Self::StorageFull
+            | Self::ForeignSqliteLock { .. } => RetryDisposition::Retry,
+            Self::Backend(_) | Self::Poisoned => RetryDisposition::Unknown,
+            Self::RootVerificationRequired
+            | Self::InvalidMetadata(_)
+            | Self::CheckFailed { .. }
+            | Self::UnsupportedMetadata
+            | Self::ImmutableConflict(_)
+            | Self::MissingObject { .. }
+            | Self::InvalidRetainedSet(_)
+            | Self::MixedCollectionMutation
+            | Self::Corruption(_)
+            | Self::RevisionEntropy(_)
+            | Self::DatabaseReplaced { .. } => RetryDisposition::Never,
+        }
+    }
 }
 
 /// Immutable, internally consistent logical-state view.
