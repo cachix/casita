@@ -8,12 +8,14 @@ from unittest import mock
 from benchmarks.suites import native_probes as suite
 
 
-def fake_probe(root, metrics, *, corpora=None):
+def fake_probe(root, metrics, *, corpora=None, groups=None):
     probe = root / "probe"
     probe.write_text("#!" + sys.executable + "\n" + f'''import os
 assert os.environ["CASITA_RAW_BLOB_BENCH_BLOBS"] == "4096"
 if {corpora is not None}:
     assert os.environ["CASITA_S3WAL_CHECKPOINT_CORPORA"] == {corpora!r}
+if {groups is not None}:
+    assert os.environ["CASITA_ROOTING_GROUPS"] == {groups!r}
 print({metrics!r})
 print("test result: ok. 1 passed; 0 failed;")
 ''')
@@ -22,6 +24,161 @@ print("test result: ok. 1 passed; 0 failed;")
 
 
 class NativeProbeTests(unittest.TestCase):
+    def test_checkpoint_s3_requires_all_passes_and_exact_reads(self):
+        metrics = {"s3_validated": 1, "s3_working_bytes": 8192}
+        for size, repeat in (("off", 8), ("half", 4), ("short", 1), ("full", 0)):
+            for width in ((1, 2, 3, 4, 5, 8) if size == "off" else (8,)):
+                for phase in ("cold", "repeat"):
+                    case = f"s3_{size}_{width}_{phase}"
+                    metrics[case + "_nanos"] = 100
+                    metrics[case + "_shard_reads"] = width
+                    metrics[case + "_shard_gets"] = width if phase == "cold" or size == "off" else repeat
+        for callers in (1, 2, 4, 5):
+            case = f"s3_shared_{callers}"
+            metrics[case + "_nanos"] = 100
+            metrics[case + "_shard_reads"] = callers
+            metrics[case + "_shard_gets"] = 1
+        for case in ("s3_uneven", "s3_slow_first", "s3_slow_last"):
+            metrics[case + "_nanos"] = 100
+            metrics[case + "_shard_reads"] = 8
+            metrics[case + "_shard_gets"] = 8
+        suite.validate_checkpoint_s3(metrics)
+        for field in metrics:
+            broken = metrics.copy()
+            del broken[field]
+            with self.subTest(missing=field), self.assertRaises(suite.common.BenchmarkError):
+                suite.validate_checkpoint_s3(broken)
+        for field, value in (("s3_shared_5_shard_gets", 5), ("s3_shared_2_shard_reads", 1),
+                             ("s3_half_8_repeat_shard_gets", 8), ("s3_short_8_repeat_shard_gets", 8),
+                             ("s3_full_8_repeat_shard_gets", 8), ("s3_short_8_cold_shard_gets", 2),
+                             ("s3_off_5_cold_shard_reads", 2), ("s3_uneven_shard_reads", 9),
+                             ("s3_slow_first_shard_gets", 7), ("s3_slow_last_shard_reads", 0)):
+            with self.subTest(field=field), self.assertRaises(suite.common.BenchmarkError):
+                suite.validate_checkpoint_s3(metrics | {field: value})
+
+    def test_isolated_probes_require_exact_reads(self):
+        for kind, count, reads in (("sparse", 2047, 2), ("dense", 2048, 1)):
+            probe = "s3wal-collection-" + kind
+            prefix = f"retain_{count}_"
+            metrics = {"collection_validated": 1, prefix + "nanos": 1,
+                       prefix + "shard_reads": reads, prefix + "shard_gets": 0}
+            suite.validate_isolated(metrics, probe)
+            for field, value in (("shard_reads", 0), ("shard_reads", 3), ("shard_gets", 1)):
+                with self.assertRaises(suite.common.BenchmarkError):
+                    suite.validate_isolated(metrics | {prefix + field: value}, probe)
+
+        probe = "s3wal-publication-isolated"
+        prefix = "s3wal_b512_warm_"
+        metrics = dict(validated=1, checkpoint_shards=1, checkpoint_blocks=1, checkpoint_commits=0)
+        for part, reads in (("before", 0), ("after", 1)):
+            metrics.update({part + "_" + key: value for key, value in
+                            dict(nanos=1, shard_reads=reads, shard_gets=0, shard_puts=0).items()})
+            for phase in ("coordination_wait", "snapshot", "validation", "payload_prepare", "state_commit", "payload_finish"):
+                metrics[f"{part}_phase_{phase}_nanos"] = 1
+        metrics = {prefix + key: value for key, value in metrics.items()}
+        suite.validate_isolated(metrics, probe)
+        for field, value in (("before_shard_reads", 1), ("after_shard_reads", 0), ("after_shard_reads", 2),
+                             ("after_shard_gets", 1), ("before_shard_puts", 1)):
+            with self.assertRaises(suite.common.BenchmarkError):
+                suite.validate_isolated(metrics | {prefix + field: value}, probe)
+        del metrics[prefix + "before_phase_snapshot_nanos"]
+        with self.assertRaises(suite.common.BenchmarkError):
+            suite.validate_isolated(metrics, probe)
+
+    def test_rooting_requires_every_selected_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            output = root / "report.json"
+            arguments = ["--probe", "rooting-verification", "--blobs", "4096",
+                         "--repetitions", "1", "--output", str(output), "--probe-binary"]
+            s3wal = dict(nanos=9, shard_reads=3, shard_gets=0, shard_get_bytes=0, shard_puts=0, validated=1,
+                        checkpoint_commits=0, checkpoint_shards=1, checkpoint_blocks=17)
+
+            def fields(case):
+                if case.startswith("rooting_sqlite_"):
+                    return dict(nanos=9, validated=1)
+                fields = dict(s3wal)
+                if "_nested_" in case:
+                    del fields["nanos"]
+                    records, links = suite.ROOTING_PEAK_LIMITS[case]
+                    fields.update(peak_records=records, peak_links=links)
+                if "_reopened_" in case:
+                    fields.update(shard_gets=1, shard_get_bytes=4096)
+                if "_c131072" in case:
+                    fields.update(checkpoint_shards=2, checkpoint_blocks=257)
+                if case in suite.ROOTING_READS:
+                    fields["shard_reads"], fields["shard_gets"] = suite.ROOTING_READS[case]
+                return fields
+
+            def metrics_for(groups):
+                return " ".join(f"{case}_{field} {value}" for group in groups for case in suite.rooting_cases(group)
+                                for field, value in fields(case).items())
+
+            cases = [case for group in suite.ROOTING_GROUPS for case in suite.rooting_cases(group)]
+            self.assertEqual(len(cases), len(set(cases)))
+            self.assertEqual(len(cases), 96)
+            self.assertIn("rooting_s3wal_warm_r4_shared_l64_unwitnessed_c8192_spill32", cases)
+            self.assertIn("rooting_s3wal_warm_r65_common63_l64_unwitnessed_c4160", cases)
+            self.assertEqual(set(suite.ROOTING_READS), {c for c in cases if not c.startswith("rooting_sqlite_")})
+            self.assertEqual(set(suite.ROOTING_PEAK_LIMITS), {c for c in cases if "_nested_" in c})
+            self.assertIn("rooting_s3wal_warm_r1_nested_independent_l128_unwitnessed_c16384_spill1024", cases)
+            self.assertIn("rooting_sqlite_r128_common32_l64_unwitnessed_c8192", cases)
+            self.assertIn("rooting_s3wal_warm_r64_sliding_l64_unwitnessed_c4096", cases)
+            self.assertIn("rooting_s3wal_warm_r1_nested_l256_unwitnessed_c4_spill1279", cases)
+            self.assertIn("rooting_s3wal_warm_r257_shared_l1_unwitnessed_c8192", cases)
+            self.assertIn("rooting_s3wal_warm_r512_independent_l64_unwitnessed_c32768", cases)
+            self.assertIn("rooting_s3wal_reopened_r512_independent_l1_unwitnessed_c131072", cases)
+            self.assertIn("rooting_s3wal_warm_r1_independent_l513_unwitnessed_c8192", cases)
+            self.assertIn("rooting_s3wal_warm_r1_independent_l4097_unwitnessed_c8192", cases)
+            self.assertIn("rooting_s3wal_warm_r2_independent_l2049_unwitnessed_c8192", cases)
+            self.assertIn("rooting_s3wal_warm_r512_independent_l1_unwitnessed_c8192_spill1025", cases)
+            self.assertIn("rooting_s3wal_warm_r512_independent_l1_unwitnessed_c8192_traversal1023", cases)
+            self.assertIn("rooting_sqlite_r512_independent_l64_unwitnessed_c32768", cases)
+            complete = metrics_for(suite.ROOTING_GROUPS)
+            for broken in ("rooting_s3wal_warm_r1_nested_l4097_unwitnessed_c4_peak_links 20489",
+                           "rooting_sqlite_r64_common1_l64_unwitnessed_c4096_nanos 9",
+                           "rooting_s3wal_warm_r513_shared_l1_unwitnessed_c8192_validated 1",
+                           "rooting_s3wal_warm_r1_independent_l1_witnessed_c8192_nanos 9",
+                           "rooting_s3wal_warm_r256_shared_l64_unwitnessed_c16384_shard_reads 3",
+                           "rooting_s3wal_warm_r512_independent_l1_unwitnessed_c8192_spill64_checkpoint_shards 1",
+                           "rooting_sqlite_r512_independent_l1_unwitnessed_c8192_validated 1"):
+                binary = fake_probe(root, complete.replace(broken, ""))
+                with self.assertRaisesRegex(suite.common.BenchmarkError, "missing or invalid rooting case"):
+                    suite.main(arguments + [str(binary)])
+                self.assertFalse(output.exists())
+            for field, value in (("r6_nested_l2048_unwitnessed_c4_peak_records 12290", "12291"),
+                                 ("r1_nested_l256_unwitnessed_c4_peak_links 1280", "1281"),
+                                 ("r1_nested_l256_unwitnessed_c4_spill1279_shard_gets 0", "1"),
+                                 ("rooting_s3wal_warm_r512_independent_l1_unwitnessed_c8192_traversal1023_shard_reads 9", "0"),
+                                 ("rooting_s3wal_warm_r512_shared_l64_unwitnessed_c32768_shard_reads 5", "0"),
+                                 ("rooting_s3wal_reopened_r512_independent_l1_unwitnessed_c8192_shard_gets 1", "0"),
+                                 ("rooting_s3wal_warm_r512_independent_l1_unwitnessed_c131072_checkpoint_shards 2", "1"),
+                                 ("rooting_s3wal_warm_r255_independent_l1_unwitnessed_c8192_shard_puts 0", "1")):
+                binary = fake_probe(root, complete.replace(field, field.rsplit(" ", 1)[0] + " " + value))
+                with self.assertRaisesRegex(suite.common.BenchmarkError, "missing or invalid rooting case"):
+                    suite.main(arguments + [str(binary)])
+                self.assertFalse(output.exists())
+            for field, value in (("r1_nested_l256_unwitnessed_c4_spill1280_shard_reads 4", "8"),
+                                 ("r64_common63_l64_unwitnessed_c4096_shard_reads 3", "10"),
+                                 ("r128_common32_l64_unwitnessed_c8192_shard_reads 11", "14"),
+                                 ("r512_independent_l1_unwitnessed_c8192_shard_reads 5", "3080"),
+                                 ("r513_independent_l1_unwitnessed_c8192_shard_reads 8", "15"),
+                                 ("r512_independent_l1_unwitnessed_c131072_shard_gets 8", "1")):
+                binary = fake_probe(root, complete.replace(field, field.rsplit(" ", 1)[0] + " " + value))
+                with self.assertRaisesRegex(suite.common.BenchmarkError, "s3wal reads"):
+                    suite.main(arguments + [str(binary)])
+            binary = fake_probe(root, complete, groups=",".join(suite.ROOTING_GROUPS))
+            self.assertEqual(suite.main(arguments + [str(binary)]), 0)
+            report = json.loads(output.read_text())
+            self.assertEqual(report["configuration"]["rooting_groups"], list(suite.ROOTING_GROUPS))
+
+            binary = fake_probe(root, metrics_for(["spill", "sqlite"]), groups="spill,sqlite")
+            self.assertEqual(suite.main(["--rooting-groups", "spill,sqlite", *arguments, str(binary)]), 0)
+            for invalid in ("", "counts,counts", "everything"):
+                with self.subTest(invalid=invalid), mock.patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        suite.main(["--rooting-groups", invalid, *arguments, str(binary)])
+
     def test_s3wal_publication_requires_every_checkpoint_case(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -35,7 +192,7 @@ class NativeProbeTests(unittest.TestCase):
                                 before_shard_reads=0, before_shard_gets=0)
             corpus_fields = dict(fields, checkpoint_commits=0, republish_nanos=5,
                                  republish_shard_puts=0, republish_shard_reads=1, republish_shard_gets=0,
-                                 rooting_nanos=6, rooting_shard_puts=0, rooting_shard_reads=1, rooting_shard_gets=0)
+                                 rooting_nanos=6, rooting_shard_puts=0, rooting_shard_reads=5, rooting_shard_gets=0)
             cases = {f"b{batch}": batch_fields for batch in (511, 512, 513)}
             cases.update({f"c{corpus}": corpus_fields for corpus in corpora})
             cases["b513"] = dict(batch_fields, after_shard_reads=2)
@@ -65,6 +222,8 @@ class NativeProbeTests(unittest.TestCase):
                                dict(s3wal_c131072_reopened_after_shard_gets=6),
                                dict(s3wal_c131072_warm_republish_shard_gets=1),
                                dict(s3wal_c512_warm_rooting_shard_reads=0),
+                               dict(s3wal_c512_warm_rooting_shard_reads=3080),
+                               dict(s3wal_c512_reopened_rooting_shard_reads=3080),
                                dict(s3wal_c512_reopened_rooting_shard_gets=1),
                                dict(s3wal_c8080_warm_after_shard_puts=1)):
                 with self.subTest(regression), self.assertRaises(suite.common.BenchmarkError):
@@ -75,7 +234,7 @@ class NativeProbeTests(unittest.TestCase):
                             "s3wal_c512_reopened_checkpoint_blocks 2", "s3wal_c8080_warm_after_shard_puts 0",
                             "s3wal_c8081_warm_checkpoint_commits 0", "s3wal_c131072_reopened_after_nanos 9",
                             "s3wal_c8192_warm_checkpoint_shards 1", "s3wal_b512_warm_after_shard_gets 0",
-                            "s3wal_c512_reopened_rooting_shard_reads 1",
+                            "s3wal_c512_reopened_rooting_shard_reads 5",
                             "s3wal_c8192_reopened_republish_nanos 5", "s3wal_c131072_warm_rooting_nanos 6"):
                 binary = fake_probe(root, complete.replace(missing, ""))
                 with self.assertRaisesRegex(suite.common.BenchmarkError, "missing or invalid checkpoint case"):
@@ -123,6 +282,11 @@ class NativeProbeTests(unittest.TestCase):
                         metrics += (f" {case}_nanos 9 {case}_shard_reads 16 {case}_shard_gets 0"
                                     f" {case}_peak_records {peak} {case}_peak_links {links * peak}")
             for links in (1, 64):
+                for iteration in range(2):
+                    for projection in ("bits", "checked"):
+                        case = f"projection_{links}_{iteration}_{projection}"
+                        metrics += (f" {case}_nanos 9 {case}_shard_reads 1 {case}_shard_gets 0"
+                                    f" {case}_peak_records 0 {case}_peak_links 0")
                 for count, reads in ((511, 1), (512, 1), (513, 2)):
                     for phase in ("record", "replay"):
                         case = f"{phase}_{count}_links_{links}"
@@ -133,7 +297,7 @@ class NativeProbeTests(unittest.TestCase):
             ordered = {511: (4, 4, 4, 384), 512: (4, 4, 4, 384), 513: (4, 5, 4, 385),
                        1024: (4, 4, 4, 512), 1025: (6, 6, 4, 512)}
             interleaved = {511: (4, 4, 4, 384), 512: (4, 4, 4, 384), 513: (5, 5, 5, 384),
-                           1024: (8, 8, 8, 384), 1025: (9, 9, 9, 384)}
+                           1024: (8, 8, 7, 384), 1025: (9, 9, 7, 384)}
             for order, wide in (("ordered", ordered), ("interleaved", interleaved)):
                 cases = {"3_shards": (3, 3, 3, 48), "4_shards": (4, 4, 4, 36)}
                 cases.update({f"4_shards_{count}_parents": values for count, values in wide.items()})
@@ -148,6 +312,8 @@ class NativeProbeTests(unittest.TestCase):
                                dict(walk_ordered_4_shards_1025_parents_peak_links=65536),
                                dict(compare_ordered_4_shards_513_parents_shard_gets=5),
                                dict(walk_interleaved_4_shards_1024_parents_shard_reads=10),
+                               dict(compare_interleaved_4_shards_1024_parents_shard_gets=8),
+                               dict(compare_interleaved_4_shards_1025_parents_shard_gets=9),
                                dict(walk_interleaved_4_shards_512_parents_peak_records=512,
                                     walk_interleaved_4_shards_512_parents_peak_links=32768),
                                dict(walk_64_links_16_mib_peak_records=512, walk_64_links_16_mib_peak_links=32768),
@@ -157,7 +323,7 @@ class NativeProbeTests(unittest.TestCase):
                                dict(replay_513_links_64_shard_reads=3)):
                 with self.subTest(regression), self.assertRaisesRegex(suite.common.BenchmarkError, "s3wal"):
                     suite.validate_checkpoint_memory(valid | regression)
-            for missing in ("memory_validated 1", "largest_shard_bytes 9000000", "parent_bytes 70000000",
+            for missing in ("projection_64_1_checked_nanos 9", "memory_validated 1", "largest_shard_bytes 9000000", "parent_bytes 70000000",
                             "parents_3_shards_bytes 14000000", "parents_4_shards_bytes 19000000",
                             "compare_ordered_3_shards_peak_links 3072", "compare_interleaved_4_shards_shard_gets 4",
                             "walk_ordered_4_shards_shard_reads 5", "walk_interleaved_3_shards_peak_records 48",
@@ -206,6 +372,9 @@ class NativeProbeTests(unittest.TestCase):
             for links in (1, 64):
                 cases.update({f"witness_{count}_links_{links}": reads
                               for count, reads in ((511, 1), (512, 1), (513, 2))})
+            cases.update({f"witness_interleaved_{count}": reads
+                          for count, reads in ((511, 2), (512, 2), (513, 3), (1023, 2), (1024, 2),
+                                               (1025, 4), (4095, 8), (4096, 8), (4097, 9))})
             metrics = {"traversal_validated": 1}
             for case, gets in (("buffer_short", 2), ("buffer_exact", 1)):
                 metrics.update({case + "_nanos": 9, case + "_shard_reads": 2, case + "_shard_gets": gets})

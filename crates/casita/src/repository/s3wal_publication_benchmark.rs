@@ -30,7 +30,11 @@ fn body(index: usize) -> [u8; 8] {
 
 /// Loading the corpus can itself fill the WAL tail and checkpoint it.
 /// Otherwise advance the tail with empty edits until the overlay is folded in.
-async fn checkpoint(repository: &ProbeRepository, expected: usize, prefix: &str) -> usize {
+pub(super) async fn checkpoint(
+    repository: &ProbeRepository,
+    expected: usize,
+    prefix: &str,
+) -> usize {
     let metadata = repository.metadata();
     let mut commits = 0;
     loop {
@@ -104,7 +108,10 @@ async fn load(repository: &ProbeRepository, corpus: usize) -> Vec<ObjectKey> {
     keys
 }
 
-async fn open(storage: &Arc<dyn object_store::ObjectStore>, writer: &str) -> S3WalMetadataStore {
+pub(super) async fn open(
+    storage: &Arc<dyn object_store::ObjectStore>,
+    writer: &str,
+) -> S3WalMetadataStore {
     S3WalMetadataStore::open(storage.clone(), "probe/state", writer)
         .await
         .unwrap()
@@ -124,12 +131,18 @@ async fn publish(
         staged.push(session.stage_blob(&body(index)).await.unwrap());
     }
     repository.metadata().reset_read_stats();
+    let before = repository.publication_profile();
     let started = Instant::now();
     let result = session
         .publish_filesystem_constructed(staged, Vec::new())
         .await
         .unwrap();
     let nanos = started.elapsed().as_nanos();
+    let after = repository.publication_profile();
+    for (index, name) in super::mutation::PUBLICATION_PHASES.iter().enumerate() {
+        let elapsed = after.nanos[index] - before.nanos[index];
+        println!("{prefix}_phase_{name}_nanos {elapsed}");
+    }
     assert_eq!(result.objects_inserted, inserted);
     report(repository, prefix, nanos)
 }
@@ -141,7 +154,9 @@ fn report(repository: &ProbeRepository, prefix: &str, nanos: u128) {
         "{prefix}_nanos {nanos} {prefix}_shard_reads {} {prefix}_shard_gets {} {prefix}_shard_get_bytes {} \
          {prefix}_shard_cache_hits {} {prefix}_shard_puts {} {prefix}_fragment_gets {} \
          {prefix}_fragment_puts {} {prefix}_manifest_gets {} {prefix}_tail_deltas {}",
-        stats.logical_shard_cache_hits + stats.logical_shard_get_requests,
+        stats.logical_shard_cache_hits
+            + stats.logical_shard_coalesced_reads
+            + stats.logical_shard_get_requests,
         stats.logical_shard_get_requests,
         stats.logical_shard_get_bytes,
         stats.logical_shard_cache_hits,
@@ -230,13 +245,13 @@ async fn witnessed(repository: &ProbeRepository, keys: &[ObjectKey]) -> Vec<bool
     snapshot.validated_closures(keys).await.unwrap()
 }
 
-enum Handle {
+pub(super) enum Handle {
     Warm,
     Reopened,
 }
 
 impl Handle {
-    fn label(&self) -> &'static str {
+    pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Warm => "warm",
             Self::Reopened => "reopened",
@@ -245,7 +260,7 @@ impl Handle {
 }
 
 /// Replace `repository` with one on a freshly opened handle to the same state.
-async fn reopen(
+pub(super) async fn reopen(
     repository: ProbeRepository,
     storage: &Arc<dyn object_store::ObjectStore>,
 ) -> ProbeRepository {
@@ -267,33 +282,36 @@ async fn checkpoint_reuses_an_already_compacted_corpus() {
     crate::flush_repository_leases().await.unwrap();
 }
 
+async fn publish_after_checkpoint(batch: usize, handle: Handle) {
+    let temperature = handle.label();
+    let prefix = format!("s3wal_b{batch}_{temperature}");
+    let storage: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let mut repository = Repository::new(MemoryBlobStore::new(), open(&storage, "first").await);
+    publish(&repository, 0..batch, batch, &format!("{prefix}_before")).await;
+    checkpoint(&repository, batch, &prefix).await;
+    if let Handle::Reopened = handle {
+        repository = reopen(repository, &storage).await;
+    }
+    publish(
+        &repository,
+        batch..2 * batch,
+        batch,
+        &format!("{prefix}_after"),
+    )
+    .await;
+    let keys = (0..2 * batch).map(blob_key).collect::<Vec<_>>();
+    validate(&repository, &keys, 2 * batch, 0, &prefix).await;
+    drop(repository);
+    crate::flush_repository_leases().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "run through benchmark run s3wal-publication-checkpoints"]
 async fn benchmark_s3wal_publication_checkpoints() {
     for batch in [511, 512, 513] {
         for handle in [Handle::Warm, Handle::Reopened] {
-            let temperature = handle.label();
-            let prefix = format!("s3wal_b{batch}_{temperature}");
-            let storage: Arc<dyn object_store::ObjectStore> =
-                Arc::new(object_store::memory::InMemory::new());
-            let mut repository =
-                Repository::new(MemoryBlobStore::new(), open(&storage, "first").await);
-            publish(&repository, 0..batch, batch, &format!("{prefix}_before")).await;
-            checkpoint(&repository, batch, &prefix).await;
-            if let Handle::Reopened = handle {
-                repository = reopen(repository, &storage).await;
-            }
-            publish(
-                &repository,
-                batch..2 * batch,
-                batch,
-                &format!("{prefix}_after"),
-            )
-            .await;
-            let keys = (0..2 * batch).map(blob_key).collect::<Vec<_>>();
-            validate(&repository, &keys, 2 * batch, 0, &prefix).await;
-            drop(repository);
-            crate::flush_repository_leases().await.unwrap();
+            publish_after_checkpoint(batch, handle).await;
         }
     }
 
@@ -374,4 +392,10 @@ async fn benchmark_s3wal_publication_checkpoints() {
             crate::flush_repository_leases().await.unwrap();
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run through benchmark run s3wal-publication-isolated"]
+async fn benchmark_s3wal_publication_isolated() {
+    publish_after_checkpoint(512, Handle::Warm).await;
 }

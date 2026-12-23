@@ -31,6 +31,21 @@ impl ClosurePublication {
     }
 }
 
+/// One closure a publication must prove before it commits.
+struct PlannedWalk {
+    target: ObjectKey,
+    witnesses: WitnessScope,
+}
+
+/// Which objects of a proven closure gain stored witnesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WitnessScope {
+    /// Every object the walk verifies.
+    Visited,
+    /// The walk's target alone, already planned with it.
+    Target,
+}
+
 /// One root value that must still match before a conditional mutation can
 /// commit.
 ///
@@ -1405,8 +1420,7 @@ where
         let mut newly_verified: Vec<_> = closures.proven.iter().cloned().collect();
         // Every walk is planned first and driven by one await: a debug build
         // reserves frame space per await point, and publication already runs
-        // beneath deep import and command futures. `true` witnesses every
-        // object the walk verifies; `false` only the target, planned below.
+        // beneath deep import and command futures.
         let mut walks = Vec::new();
         if trust_construction {
             // A blob's record already proves its closure, so a witness
@@ -1430,7 +1444,10 @@ where
                     .iter()
                     .map(|object| object.record().key())
                     .filter(|key| constructed_closures.contains(*key))
-                    .map(|key| (key.clone(), true)),
+                    .map(|key| PlannedWalk {
+                        target: key.clone(),
+                        witnesses: WitnessScope::Visited,
+                    }),
             );
         }
         for change in root_changes {
@@ -1446,7 +1463,10 @@ where
                     debug_assert!(overlay.contains_key(target));
                     continue;
                 }
-                walks.push((target.clone(), true));
+                walks.push(PlannedWalk {
+                    target: target.clone(),
+                    witnesses: WitnessScope::Visited,
+                });
             }
         }
         // Requested targets always pass normal format and link checks, but
@@ -1467,39 +1487,83 @@ where
             // A present built-in blob is complete; the pins keep its payload.
             if !formats.intrinsically_complete(&record) {
                 newly_verified.push(target.clone());
-                walks.push((target, false));
+                walks.push(PlannedWalk {
+                    target,
+                    witnesses: WitnessScope::Target,
+                });
             }
         }
-        // Every walk shares the objects earlier walks proved, so each object
-        // is read at most once per publication.
-        // Only walks that witness what they visit collect it: the proof set
-        // spills, but this list stays in memory until the commit.
-        let mut proven = SpillSet::new(self.repository.spill_area(), "publication");
-        let mut visited = Vec::new();
-        for (target, witness_visited) in walks {
-            let status = verify_closure_with(
-                self.repository.closure_verifier().with_proofs(&mut proven),
-                snapshot,
-                overlay,
-                &target,
-                None,
-                ClosureAudit::Incremental,
-                witness_visited.then_some(&mut visited),
-            )
-            .await?;
-            #[cfg(test)]
-            self.repository.record_witness_inventory(visited.len());
-            match status {
-                ClosureStatus::Complete { .. } => newly_verified.append(&mut visited),
-                status => {
-                    return Err(RepositoryError::RootNotPublishable {
-                        root: target,
-                        status,
-                    });
+        newly_verified.append(&mut self.verify_walks(snapshot, overlay, &walks).await?);
+        Ok(newly_verified)
+    }
+
+    /// Share proofs between successive groups within one attempt. A limit
+    /// applies to each walk individually, so retry an oversized union in
+    /// smaller groups. Only individual walks can attribute other failures.
+    async fn verify_walks(
+        &self,
+        snapshot: &dyn MetadataSnapshot,
+        overlay: &BTreeMap<ObjectKey, ObjectRecord>,
+        walks: &[PlannedWalk],
+    ) -> Result<Vec<ObjectKey>, RepositoryError> {
+        let mut width = self.repository.limits.max_traversal_objects.max(1);
+        'attempt: loop {
+            // An incomplete traversal can leave partial proofs in the spill
+            // set. Never use either those proofs or its witnesses on retry.
+            let mut proven = SpillSet::new(self.repository.spill_area(), "publication");
+            let mut visited = Vec::new();
+            for phase in walks.chunk_by(|walk, next| walk.witnesses == next.witnesses) {
+                for group in phase.chunks(width) {
+                    let collected = match group[0].witnesses {
+                        WitnessScope::Visited => Some(&mut visited),
+                        WitnessScope::Target => None,
+                    };
+                    let mut verifier = self.repository.closure_verifier();
+                    if group.len() != walks.len() {
+                        verifier = verifier.with_proofs(&mut proven);
+                    }
+                    if let [walk] = group {
+                        let status = Box::pin(verify_closure_with(
+                            verifier,
+                            snapshot,
+                            overlay,
+                            &walk.target,
+                            None,
+                            ClosureAudit::Incremental,
+                            collected,
+                        ))
+                        .await?;
+                        if !matches!(status, ClosureStatus::Complete { .. }) {
+                            return Err(RepositoryError::RootNotPublishable {
+                                root: walk.target.clone(),
+                                status,
+                            });
+                        }
+                    } else {
+                        let targets: Vec<_> =
+                            group.iter().map(|walk| walk.target.clone()).collect();
+                        match Box::pin(verify_closures_together(
+                            verifier, snapshot, overlay, &targets, collected,
+                        ))
+                        .await
+                        {
+                            JointWalk::Complete => {}
+                            JointWalk::OverLimit => {
+                                width = group.len() / 2;
+                                continue 'attempt;
+                            }
+                            JointWalk::Undecided => {
+                                width = 1;
+                                continue 'attempt;
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    self.repository.record_witness_inventory(visited.len());
                 }
             }
+            return Ok(visited);
         }
-        Ok(newly_verified)
     }
 
     /// Publish staged records without naming them. They remain collectible and

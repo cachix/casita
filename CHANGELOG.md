@@ -196,6 +196,35 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   shard body and that selected blocks match their declared key ranges.
   If cached bytes fail verification, s3wal evicts the damaged entry and
   retries once from storage.
+- s3wal sorts wide lookups in windows of 4,096 keys, reads at most
+  512 keys per batch and returns results and errors in request order.
+  It checks cached shards before fetching missing ones. Each lookup can
+  overlap up to four object store reads within 16 MiB of declared shard
+  sizes. Larger shards are read alone. Overlapping lookups on the same
+  store handle share in-flight reads of the same object shard.
+- When every named root carries a new closure proof, s3wal checks the
+  records once in root order while recording witnesses. Replay reuses
+  the presence checks made while restoring those witnesses.
+- Incremental closure checks read each record and its stored witness
+  together. The experimental `MetadataSnapshot::witnessed_object_batch`
+  returns both in a `WitnessedClosureRecord`. Its default combines
+  `object_batch` and `validated_closures`. The memory, SQLite and s3wal
+  backends answer it directly.
+- Closure walks skip previously visited keys and mark each frontier in
+  one batch when it fits in memory. Otherwise they mark keys in traversal
+  order to preserve spill budgets and error ordering. They read direct
+  links in groups of up to 4,096 keys.
+  Siblings with identical links share target records. Format checks reuse
+  the first slice and look up any links beyond it. Failed batches retry
+  in link order so a later read error cannot mask an earlier missing link.
+- Walks keep queued records and witnesses for the next frontier, charging
+  each key and link against `SpillLimits::max_memory_objects`. A held
+  child keeps its first parent and queue position. Beyond the budget a
+  walk can read targets again.
+- Publication verifies consecutive roots with the same witness policy
+  together. If the union exceeds `max_traversal_objects`, it retries
+  smaller groups. Individual walks decide which root failed and enforce
+  its traversal limit.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
 - `Repository::import` limits how many Git closure publications accumulate

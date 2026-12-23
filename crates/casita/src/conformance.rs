@@ -294,6 +294,7 @@ pub async fn check_state_store(store: &dyn MetadataStore) -> Result<(), Conforma
     let mut publish = MetadataMutation::new();
     publish
         .add_objects([live, orphan])
+        .mark_validated_closures([live_key.clone()])
         .set_root(root.clone(), live_key.clone());
     let committed = store
         .commit(&initial.revision(), publish)
@@ -303,6 +304,23 @@ pub async fn check_state_store(store: &dyn MetadataStore) -> Result<(), Conforma
         committed.objects_inserted == 2 && committed.roots_changed == 1,
         "commit counters do not describe the atomic mutation",
     )?;
+    let published = store
+        .snapshot()
+        .await
+        .map_err(|error| ConformanceError::operation("opening published state", error))?;
+    let absent = ObjectKey::blob(BlobId::new(Digest::hash(b"conformance-absent")));
+    check_witnessed_lookups(
+        published.as_ref(),
+        &[
+            orphan_key.clone(),
+            live_key.clone(),
+            absent,
+            orphan_key.clone(),
+            live_key.clone(),
+        ],
+        std::slice::from_ref(&orphan_key),
+    )
+    .await?;
     require(
         initial
             .object(&live_key)
@@ -492,6 +510,52 @@ async fn check_generations_and_collection_shape(
             "a collection commit also inserted objects",
         )),
     }
+}
+
+/// A combined lookup answers every key in order, duplicates included, with
+/// the record and witness the separate lookups report, and nothing for a
+/// missing key. No key in `unmarked`, which no commit marked validated, may
+/// report a recorded witness. A store that keeps no witnesses reports every
+/// one absent.
+async fn check_witnessed_lookups(
+    snapshot: &dyn MetadataSnapshot,
+    keys: &[ObjectKey],
+    unmarked: &[ObjectKey],
+) -> Result<(), ConformanceError> {
+    let lookup = |error| ConformanceError::operation("looking up witnessed records", error);
+    let found = snapshot
+        .witnessed_object_batch(keys)
+        .await
+        .map_err(lookup)?;
+    let records = snapshot.object_batch(keys).await.map_err(lookup)?;
+    let validated = snapshot.validated_closures(keys).await.map_err(lookup)?;
+    require(
+        found.len() == keys.len(),
+        "a witnessed lookup did not answer every key",
+    )?;
+    for (((found, record), validated), key) in found.iter().zip(records).zip(validated).zip(keys) {
+        let agrees = match (found, record) {
+            (None, None) => true,
+            (Some(found), Some(record)) => {
+                found.record() == &record
+                    && found.record().key() == key
+                    && found.witness().is_recorded() == validated
+            }
+            _ => false,
+        };
+        require(
+            agrees,
+            format!("witnessed lookup of {key} disagrees with its record and witness"),
+        )?;
+    }
+    let claimed = found
+        .iter()
+        .flatten()
+        .any(|found| found.witness().is_recorded() && unmarked.contains(found.record().key()));
+    require(
+        !claimed,
+        "a witnessed lookup reported a closure witness no commit recorded",
+    )
 }
 
 async fn created_through(
@@ -685,10 +749,12 @@ async fn verified_blob(bytes: &[u8]) -> Result<VerifiedObject, ConformanceError>
 mod tests {
     use std::sync::Arc;
 
+    use futures::stream::BoxStream;
     use object_store::memory::InMemory;
     use object_store::path::Path;
 
     use super::*;
+    use crate::object::{ObjectRecord, RepositoryRevision, RootRecord};
     use crate::{ChunkedBlobStore, CombinedBlobStore, MemoryBlobStore, MemoryMetadataStore};
 
     fn chunked(avg: u32) -> ChunkedBlobStore {
@@ -774,6 +840,40 @@ mod tests {
         );
     }
 
+    /// Forwards records and roots but keeps the closure witness lookups'
+    /// defaults, as a store that records no witnesses does.
+    struct WithoutWitnesses(Arc<dyn MetadataSnapshot>);
+
+    #[async_trait::async_trait]
+    impl MetadataSnapshot for WithoutWitnesses {
+        fn revision(&self) -> RepositoryRevision {
+            self.0.revision()
+        }
+
+        async fn object(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, MetadataError> {
+            self.0.object(key).await
+        }
+
+        async fn object_batch(
+            &self,
+            keys: &[ObjectKey],
+        ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
+            self.0.object_batch(keys).await
+        }
+
+        async fn root(&self, name: &RootName) -> Result<Option<ObjectKey>, MetadataError> {
+            self.0.root(name).await
+        }
+
+        fn objects(&self) -> BoxStream<'static, Result<ObjectRecord, MetadataError>> {
+            self.0.objects()
+        }
+
+        fn roots(&self) -> BoxStream<'static, Result<RootRecord, MetadataError>> {
+            self.0.roots()
+        }
+    }
+
     #[tokio::test]
     async fn memory_state_store_shares_the_contract() {
         check_builtin_state_store(&MemoryMetadataStore::new().unwrap()).await;
@@ -820,5 +920,35 @@ mod tests {
                 .await
                 .unwrap();
         check_builtin_state_store(&store).await;
+    }
+
+    #[tokio::test]
+    async fn witnessed_lookups_allow_stores_without_witnesses() {
+        let store = MemoryMetadataStore::new().unwrap();
+        let (live, orphan) = (
+            verified_blob(b"live").await.unwrap(),
+            verified_blob(b"orphan").await.unwrap(),
+        );
+        let (live_key, orphan_key) = (live.record().key().clone(), orphan.record().key().clone());
+        let mut mutation = MetadataMutation::new();
+        mutation
+            .add_objects([live, orphan])
+            .mark_validated_closures([live_key.clone()]);
+        let revision = store.snapshot().await.unwrap().revision();
+        store.commit(&revision, mutation).await.unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        let keys = [orphan_key.clone(), live_key];
+        let unmarked = std::slice::from_ref(&orphan_key);
+        check_witnessed_lookups(&WithoutWitnesses(snapshot.clone()), &keys, unmarked)
+            .await
+            .unwrap();
+        check_witnessed_lookups(snapshot.as_ref(), &keys, unmarked)
+            .await
+            .unwrap();
+        // The memory store records the live witness, which no store may
+        // claim for a key no commit marked.
+        check_witnessed_lookups(snapshot.as_ref(), &keys, &keys)
+            .await
+            .unwrap_err();
     }
 }

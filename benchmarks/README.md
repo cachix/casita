@@ -210,7 +210,9 @@ of a missing leaf, adds that leaf to the overlay, then times a complete walk.
 The same command times snapshot witness lookups for 511, 512 and 513 parents
 sharing one or 64 leaves. Every third parent has a stored witness. The probe
 checks every result in order and separately checks duplicate keys, a missing
-key, an overlay record and a witness added in the overlay.
+key, an overlay record and a witness added in the overlay. A second layout
+alternates keys between two shards around 512, 1,024 and 4,096 keys to
+check how many shard reads each sorted window requires.
 
 Collection retains evenly spaced records from 4,096 around the 1,024-key
 page size and the half-live threshold. A full read checks the retained
@@ -236,8 +238,9 @@ each in key order and in round-robin shard order. Three parent shards fit
 1,024 and 1,025 parents to cross one and two 512-key windows. Each
 operation starts with a fresh 8 MiB cache that can hold one parent shard.
 The runner checks exact reads, GETs and peak decoded records. An ordered
-batch split inside a shard can read it again from cache. Interleaved
-windows revisit the first shard after eviction, requiring another GET.
+batch split inside a shard can read it again from cache. An interleaved
+window starts at the high end when that shard is resident. The 1,024 and
+1,025 parent cases each need seven parent GETs.
 A walk also reads the shared leaf shard.
 
 The synthetic `compare_*` cases exercise insertion lookups for existing
@@ -258,6 +261,112 @@ Across checkpoint suites, `shard_reads` counts logical accesses including
 cache hits and `shard_gets` counts physical storage GET requests.
 Run all four with
 `benchmark all --suites s3wal-publication-checkpoints,s3wal-checkpoint-traversal,s3wal-checkpoint-memory,s3wal-checkpoint-replay`.
+### Isolating checkpoint costs
+
+Run each case in fresh processes with a release library test executable.
+Use the same CPU affinity, tmpfs and allocator settings for both builds.
+
+```sh
+benchmark all --suites s3wal-collection-sparse,s3wal-collection-dense,s3wal-publication-isolated
+benchmark run s3wal-checkpoint-memory --output /tmp/memory.json
+benchmark run s3wal-checkpoint-s3 --output /tmp/cold.json
+```
+
+The two collection processes retain 2,047 and 2,048 of 4,096 records.
+The publication process checkpoints 512 blobs and adds 512 more on a warm
+handle. It breaks out coordination, snapshot, validation, payload preparation,
+state commit and payload completion times. Peak RSS includes setup and
+validation, but excludes other cases.
+Repeat with `MALLOC_ARENA_MAX=1` and `TOKIO_WORKER_THREADS=1` separately
+to check sensitivity to allocation and scheduling.
+
+In the memory probe, compare `projection_{links}_{pass}_bits` with
+`projection_{links}_{pass}_checked` on the same 512 keys. Both verify the
+cached bytes. Only the second parses the canonical link lists. Both must
+return identical witnesses and allocate no decoded link arrays.
+
+The S3 probe starts a temporary RustFS server from `PATH`. It fetches one
+record per shard at widths 1, 2, 3, 4, 5 and 8. At eight shards it repeats
+the same request with no cache, half capacity, one byte below the working
+set and exact capacity. Each shard is fetched once on a cold pass. A repeat
+must issue eight, four, one or zero GETs respectively.
+
+With caching disabled, `s3_shared_{callers}` starts 1, 2, 4 or 5 lookups
+for the same shard. A 12 ms delay before the GET ensures overlap. Each
+pass must issue one GET and return the same record to every caller.
+
+The uniform shards hold 512 records each. Three additional passes disable
+the cache and fetch eight shards holding 512, 64, 256, 128, 32, 384, 192
+and 96 records in that order. Compare `s3_uneven` with `s3_slow_first` and
+`s3_slow_last`. The latter two delay the first or last shard by 12 ms in
+the client before its GET. Each pass must return the expected records in
+order with eight logical reads and eight GETs. Concurrent readers can
+overlap up to four transfers within 16 MiB of declared shard sizes per
+lookup. Loopback timings include the client and server. Whole-command
+peak RSS may reflect RustFS as well as the client.
+
+## Rooting verification
+
+`benchmark run rooting-verification --output /tmp/rooting.json` times one
+publication that names existing directories, which first verifies their
+closures. Every case loads raw blobs and unrooted directories over them
+outside the timer. On s3wal it then checkpoints the corpus, so lookups read
+object shards. Groups select the cases with `--rooting-groups`:
+
+- `counts` names 1, 255, 256, 257, 511, 512 or 513 one-link directories,
+  straddling the 256-object traversal frontier and the 512-key s3wal lookup
+  batch. Each directory links its own blob, or every directory links the
+  same blob.
+- `links` names 256 or 512 directories of 64 links, independent or shared.
+  The independent corpus of 32,768 blobs spans several object shards.
+- `nested` measures peak live decoded link arrays and their total links on
+  s3wal in an untimed publication. Each child directory links four blobs.
+  One parent links 255/256/257 or 4,095/4,096/4,097 children. Six parents
+  of 2,048 children fill three consecutive target groups. For 256 children
+  the carry budget also varies around 1,280 (one key plus four links each).
+  The tracker ignores empty arrays and holds weak references. These counts
+  measure neither bytes nor queue size.
+- `fanout` measures the same peaks for 128 child directories with 128
+  links each, either shared or independent. Each layout runs with a
+  1,024-key memory budget and with the default. Run it separately with
+  `benchmark run rooting-verification --rooting-groups fanout --output /tmp/fanout.json`
+  to isolate process RSS from the other groups.
+- `overlap` names 64 or 128 directories of 64 links on s3wal and SQLite over
+  4,096 or 8,192 blobs. Each directory shares 0, 1, 32, 63 or 64 links, with
+  private links for the rest. A sliding window also advances one blob per
+  directory. s3wal also tests 63, 65, 127 and 129 directories with 0, 63
+  or 64 shared links around the 4,096-target group boundaries.
+  Run both groups with
+  `benchmark run rooting-verification --rooting-groups nested,overlap --output /tmp/links.json`.
+- `witnessed` names directories whose closure witnesses are already stored.
+- `reopened` names 512 directories through a freshly opened handle, so the
+  shard cache starts cold.
+- `large` spreads 512 directories over a 131,072-blob checkpoint with
+  warm and reopened handles. The runner requires at least two shards.
+- `wide` names one directory of 512 or 513 links, straddling one 512-key
+  s3wal lookup batch of direct targets. It also names one directory of 4,096
+  or 4,097 links, or two of 2,048 or 2,049 links each, straddling 4,096
+  direct targets in total.
+- `spill` limits each traversal structure to 64, 511, 512, 1,024 or 1,025
+  entries in memory. Verifying 512 directories and their 512 blobs as one
+  traversal spills at 1,024 entries but not at 1,025. It holds the records
+  of all 512 blobs, read with their directories, for the frontiers that
+  reach them at 512 entries but not at 511. Four directories with 64
+  independent links each fill a frontier at budgets of 259, 260 and 261.
+  With shared links and budgets of 31, 32 and 33, uncached targets repeat
+  within the same frontier.
+- `limit` caps each traversal at 1,023 or 1,024 objects while naming 512
+  one-link directories, whose closures hold 1,024 objects together and two
+  each.
+- `sqlite` names 512 directories of one or 64 links on the SQLite backend.
+
+The probe checks every root, the new directory witnesses and the absence of
+blob witnesses. fsck must report exactly the unlinked blobs. s3wal cases
+report logical shard accesses, storage GETs and bytes, and reject shard
+writes or checkpoints during the timed publication. Peak RSS covers the
+whole process, so select groups to compare memory. The smoke profile skips
+`links`, `large` and `fanout`. Run every group with
+`benchmark all --profile standard --suites rooting-verification`.
 
 ## Concurrent publication
 

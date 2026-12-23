@@ -10,14 +10,27 @@ use super::MetadataError;
 use crate::object::{ObjectKey, ObjectRecord};
 
 /// Evidence that a present object's entire closure was validated.
+///
+/// A witness is meaningful only beside its present record: collection removes
+/// both together, and a closure check must find the record before it trusts
+/// the witness.
+#[cfg_attr(
+    not(feature = "experimental"),
+    expect(
+        unnameable_types,
+        reason = "only `experimental` names it, but `From<ClosureWitness> for i64` reaches it"
+    )
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ClosureWitness {
+pub enum ClosureWitness {
+    /// No validation of the object's closure is recorded.
     Absent,
+    /// The object's closure was validated against an earlier revision.
     Recorded,
 }
 
 impl ClosureWitness {
-    pub(super) fn is_recorded(self) -> bool {
+    pub(crate) fn is_recorded(self) -> bool {
         self == Self::Recorded
     }
 
@@ -53,19 +66,40 @@ impl From<ClosureWitness> for i64 {
     }
 }
 
-/// The fields needed to decide whether to follow a record's links.
+/// A present object's record with its stored closure witness: the fields a
+/// closure check needs to decide whether to follow the record's links.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct WitnessedClosureRecord {
-    pub(super) record: ObjectRecord,
-    pub(super) witness: ClosureWitness,
+pub struct WitnessedClosureRecord {
+    record: ObjectRecord,
+    witness: ClosureWitness,
 }
 
 impl WitnessedClosureRecord {
+    /// Pair a present record with the witness stored for its closure.
+    pub fn new(record: ObjectRecord, witness: ClosureWitness) -> Self {
+        Self { record, witness }
+    }
+
+    /// The record without its witness.
+    pub fn into_record(self) -> ObjectRecord {
+        self.record
+    }
+
+    /// The immutable object record.
+    pub fn record(&self) -> &ObjectRecord {
+        &self.record
+    }
+
     pub(super) fn visit(&self) -> ClosureVisit<'_> {
         ClosureVisit {
             links: self.record.links(),
             witness: self.witness,
         }
+    }
+
+    /// Whether the record's closure carries a stored validation witness.
+    pub fn witness(&self) -> ClosureWitness {
+        self.witness
     }
 }
 

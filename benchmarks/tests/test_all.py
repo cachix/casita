@@ -11,13 +11,32 @@ from benchmarks import all as runner
 from benchmarks import cli
 
 class AllSuiteTests(unittest.TestCase):
+    def test_rooting_probe_builds_and_receives_the_library_probe(self):
+        commands = runner.build_commands(["rooting-verification"], pathlib.Path("/build"))
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--lib", commands[0])
+        arguments = runner.suite_arguments("rooting-verification", pathlib.Path("/binaries"), "smoke", 1)
+        self.assertIn("/binaries/casita-lib-test", arguments)
+        # Smoke skips the many-link, large-corpus and fanout groups.
+        self.assertEqual(arguments[arguments.index("--rooting-groups") + 1],
+                         "counts,nested,overlap,witnessed,reopened,wide,spill,limit,sqlite")
+        arguments = runner.suite_arguments("rooting-verification", pathlib.Path("/binaries"), "standard", 1)
+        self.assertNotIn("--rooting-groups", arguments)
+        entry, = [entry for entry in cli.entrypoints() if entry["id"] == "rooting-verification"]
+        boundaries = entry["boundaries"]
+        self.assertEqual(boundaries["roots"], [1, 4, 6, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513])
+        self.assertEqual(boundaries["spill_memory_objects"],
+                         [31, 32, 33, 64, 259, 260, 261, 511, 512, 1024, 1025, 1279, 1280, 1281])
+        self.assertEqual(entry["default_arguments"], ["--probe", "rooting-verification"])
+
     def test_s3wal_checkpoint_probe_builds_and_receives_the_library_probe(self):
         commands = runner.build_commands(["s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal",
                                          "s3wal-publication-checkpoints"],
                                          pathlib.Path("/build"))
         self.assertEqual(len(commands), 1)
         self.assertIn("--lib", commands[0])
-        for suite in ("s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal"):
+        for suite in ("s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal", "s3wal-checkpoint-s3",
+                      "s3wal-collection-sparse", "s3wal-collection-dense", "s3wal-publication-isolated"):
             args = runner.suite_arguments(suite, pathlib.Path("/binaries"), "smoke", 1)
             self.assertIn("/binaries/casita-lib-test", args)
         arguments = runner.suite_arguments("s3wal-publication-checkpoints", pathlib.Path("/binaries"), "smoke", 1)
@@ -31,6 +50,12 @@ class AllSuiteTests(unittest.TestCase):
 
     def test_s3wal_checkpoint_boundaries(self):
         entries = {entry["id"]: entry for entry in cli.entrypoints()}
+        s3 = entries["s3wal-checkpoint-s3"]["boundaries"]
+        self.assertEqual(s3["cold_widths"], [1, 2, 3, 4, 5, 8])
+        self.assertEqual(s3["shared_callers"], [1, 2, 4, 5])
+        self.assertEqual(s3["uneven_rows_per_shard"], [512, 64, 256, 128, 32, 384, 192, 96])
+        self.assertEqual(s3["delayed_shard"], ["none", "first", "last"])
+        self.assertEqual(s3["fetch_delay_ms"], [0, 12])
         publication = entries["s3wal-publication-checkpoints"]["boundaries"]
         self.assertEqual(publication["batch_sizes"], [511, 512, 513])
         self.assertEqual(publication["checkpoint_corpora"], [512, 8080, 8081, 8192, 131072])
@@ -38,6 +63,8 @@ class AllSuiteTests(unittest.TestCase):
         traversal = entries["s3wal-checkpoint-traversal"]["boundaries"]
         self.assertEqual(traversal["buffer_capacity_bytes_from_exact"], [-1, 0])
         self.assertEqual(traversal["walk_widths"], [511, 512, 513, 8192])
+        self.assertEqual(traversal["interleaved_witness_keys"],
+                         [511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097])
         self.assertEqual(traversal["retained_objects"], [1023, 1024, 1025, 2047, 2048, 2049])
 
     def test_git_closure_import_builds_and_receives_its_integration_probe(self):
