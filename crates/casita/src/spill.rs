@@ -251,6 +251,12 @@ impl SpillArea {
         self.directory.clone().unwrap_or_else(std::env::temp_dir)
     }
 
+    /// Entries one structure may hold in memory, as for the structures that
+    /// spill past it.
+    pub(crate) fn memory_objects(&self) -> usize {
+        self.limits.max_memory_objects
+    }
+
     pub(crate) fn metrics(&self) -> SpillMetrics {
         self.budget.metrics()
     }
@@ -373,7 +379,7 @@ pub(crate) struct SpillSet<K: SpillKey> {
 /// When to check set membership for a batch of pending insertions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MembershipCheck {
-    /// Skip lookups for keys already in the set.
+    /// Look up only the first occurrence of each key absent from the set.
     BeforeLookup,
     /// Check each key only if its lookup succeeds.
     OnInsert,
@@ -419,6 +425,29 @@ impl<K: SpillKey> SpillSet<K> {
         }
     }
 
+    /// Whether even an entirely fresh batch fits without flushing.
+    pub(crate) fn can_buffer(&self, count: usize) -> bool {
+        count
+            < self
+                .area
+                .limits
+                .max_memory_objects
+                .saturating_sub(self.memory.len())
+    }
+
+    /// Force subsequent disk membership checks to fail.
+    #[cfg(test)]
+    pub(crate) async fn damage_storage(&self) {
+        let storage = self.storage.as_ref().expect("set has spilled");
+        storage
+            .connection
+            .lock()
+            .await
+            .execute_batch("DROP TABLE entries;")
+            .await
+            .unwrap();
+    }
+
     /// Number of distinct keys the set holds.
     pub(crate) fn len(&self) -> usize {
         self.len
@@ -426,7 +455,7 @@ impl<K: SpillKey> SpillSet<K> {
 
     /// Whether one more distinct key would flush the write buffer.
     pub(crate) fn next_insert_will_spill(&self) -> bool {
-        self.memory.len() + 1 >= self.area.limits.max_memory_objects
+        !self.can_buffer(1)
     }
 
     /// Whether the set has moved to local storage.
@@ -455,22 +484,13 @@ impl<K: SpillKey> SpillSet<K> {
             self.spill().await?;
         }
         if membership == MembershipCheck::BeforeLookup {
-            keys.dedup();
+            // Callers resolve all pending keys before inserting any of
+            // them. A duplicate lookup could fail even when its first
+            // occurrence already has a record in hand.
+            let mut seen = BTreeSet::new();
+            keys.retain(|key| seen.insert(key.clone()));
             let mut present = self.contains_batch(&keys).await?.into_iter();
             keys.retain(|_| !present.next().expect("one membership flag per key"));
-
-            // The buffer catches repeats until it flushes. If this batch
-            // could cross a flush, keep only first occurrences up front so
-            // no later insertion has to query storage again.
-            let room = self
-                .area
-                .limits
-                .max_memory_objects
-                .saturating_sub(self.memory.len());
-            if keys.len() > room {
-                let mut seen = BTreeSet::new();
-                keys.retain(|key| seen.insert(key.clone()));
-            }
         }
         Ok(PendingInsertions {
             set: self,
@@ -1290,6 +1310,35 @@ mod tests {
             let actual: Vec<_> = set.into_stream().try_collect().await.unwrap();
             assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
             assert!(files(&temp).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_lookups_keep_only_first_unreached_occurrences() {
+        for room in 1u8..=4 {
+            let temp = tempfile::tempdir().unwrap();
+            let mut set = SpillSet::new(area(&temp, usize::from(room + 1)), "lookups");
+            // Leave one key buffered and the earlier keys on disk.
+            for index in 0..=room + 1 {
+                set.insert(key(index)).await.unwrap();
+            }
+            let a = key(10);
+            let b = key(9);
+            for middle in [b.clone(), a.clone(), key(0), key(room + 1)] {
+                let pending = set
+                    .pending_insertions(
+                        vec![a.clone(), middle.clone(), a.clone()],
+                        MembershipCheck::BeforeLookup,
+                    )
+                    .await
+                    .unwrap();
+                let expected = if middle == b {
+                    vec![a.clone(), b.clone()]
+                } else {
+                    vec![a.clone()]
+                };
+                assert_eq!(pending.keys(), expected, "room {room}");
+            }
         }
     }
 

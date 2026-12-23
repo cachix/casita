@@ -44,7 +44,7 @@ fn object_batch_sql(width: usize) -> &'static str {
                     .join(",");
                 format!(
                     "WITH requested(ordinal, namespace, native_id) AS (VALUES {values}) \
-                SELECT requested.ordinal, objects.record FROM requested \
+                SELECT requested.ordinal, objects.record, objects.validated FROM requested \
                 LEFT JOIN objects ON objects.namespace = requested.namespace \
                 AND objects.native_id = requested.native_id"
                 )
@@ -52,6 +52,42 @@ fn object_batch_sql(width: usize) -> &'static str {
             .collect()
     });
     &QUERIES[width.next_power_of_two().trailing_zeros() as usize]
+}
+
+/// Look up `keys` in input order, including duplicates, decoding each found
+/// row's stored record and closure witness column with `decode`.
+async fn read_object_rows<T: Clone>(
+    connection: &Connection,
+    keys: &[ObjectKey],
+    decode: impl Fn(&ObjectKey, &[u8], i64) -> Result<T, MetadataError>,
+) -> Result<Vec<Option<T>>, MetadataError> {
+    // The ordinal preserves duplicates and caller order without sorting SQL
+    // output. Bound both parameters and decoded rows.
+    let mut found = vec![None; keys.len()];
+    for (chunk, output) in keys
+        .chunks(OBJECT_BATCH_SIZE)
+        .zip(found.chunks_mut(OBJECT_BATCH_SIZE))
+    {
+        let width = chunk.len().next_power_of_two();
+        let mut values = Vec::with_capacity(width * 2);
+        for key in chunk {
+            values.push(turso::Value::Text(key.namespace().as_str().to_owned()));
+            values.push(turso::Value::Blob(key.native_id().to_vec()));
+        }
+        values.resize(width * 2, turso::Value::Null);
+        let mut statement = connection.prepare_cached(object_batch_sql(width)).await?;
+        let mut rows = statement.query(values).await?;
+        while let Some(row) = rows.next().await? {
+            let ordinal = row.get::<i64>(0)? as usize;
+            if ordinal < chunk.len() {
+                let encoded: Option<Vec<u8>> = row.get(1)?;
+                if let Some(encoded) = encoded {
+                    output[ordinal] = Some(decode(&chunk[ordinal], &encoded, row.get(2)?)?);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// How many objects closure validation walked.
@@ -296,33 +332,10 @@ impl MetadataSnapshot for TursoSnapshot {
         let keys = keys.to_vec();
         self.read(move |connection| {
             Box::pin(async move {
-                // The ordinal preserves duplicates and caller order without
-                // sorting SQL output. Bound both parameters and decoded rows.
-                let mut records = vec![None; keys.len()];
-                for (chunk, output) in keys
-                    .chunks(OBJECT_BATCH_SIZE)
-                    .zip(records.chunks_mut(OBJECT_BATCH_SIZE))
-                {
-                    let width = chunk.len().next_power_of_two();
-                    let mut values = Vec::with_capacity(width * 2);
-                    for key in chunk {
-                        values.push(turso::Value::Text(key.namespace().as_str().to_owned()));
-                        values.push(turso::Value::Blob(key.native_id().to_vec()));
-                    }
-                    values.resize(width * 2, turso::Value::Null);
-                    let mut statement = connection.prepare_cached(object_batch_sql(width)).await?;
-                    let mut rows = statement.query(values).await?;
-                    while let Some(row) = rows.next().await? {
-                        let ordinal = row.get::<i64>(0)? as usize;
-                        if ordinal < chunk.len() {
-                            let encoded: Option<Vec<u8>> = row.get(1)?;
-                            output[ordinal] = encoded
-                                .map(|bytes| decode_stored_record(&chunk[ordinal], &bytes))
-                                .transpose()?;
-                        }
-                    }
-                }
-                Ok(records)
+                read_object_rows(connection, &keys, |key, encoded, _| {
+                    decode_stored_record(key, encoded)
+                })
+                .await
             })
         })
         .await
@@ -646,6 +659,28 @@ impl MetadataSnapshot for TursoSnapshot {
                 }
             }
         })
+    }
+
+    async fn witnessed_object_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = keys.to_vec();
+        self.read(move |connection| {
+            Box::pin(async move {
+                read_object_rows(connection, &keys, |key, encoded, validated| {
+                    Ok(WitnessedClosureRecord::new(
+                        decode_stored_record(key, encoded)?,
+                        ClosureWitness::try_from(validated)?,
+                    ))
+                })
+                .await
+            })
+        })
+        .await
     }
 }
 
@@ -1180,7 +1215,7 @@ async fn read_record_tx(
 ) -> Result<Option<ObjectRecord>, MetadataError> {
     Ok(read_record_with_validation_tx(transaction, key)
         .await?
-        .map(|stored| stored.record))
+        .map(WitnessedClosureRecord::into_record))
 }
 
 async fn read_record_with_validation_tx(
@@ -1200,10 +1235,10 @@ async fn read_record_with_validation_tx(
         return Ok(None);
     };
     let stored: Vec<u8> = row.get(0)?;
-    Ok(Some(WitnessedClosureRecord {
-        record: decode_stored_record(key, &stored)?,
-        witness: ClosureWitness::try_from(row.get::<i64>(1)?)?,
-    }))
+    Ok(Some(WitnessedClosureRecord::new(
+        decode_stored_record(key, &stored)?,
+        ClosureWitness::try_from(row.get::<i64>(1)?)?,
+    )))
 }
 
 fn encode_stored_record(record: &ObjectRecord) -> Result<Vec<u8>, MetadataError> {

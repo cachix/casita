@@ -13,7 +13,7 @@ tokio::task_local! {
 }
 
 #[derive(Default)]
-pub(in crate::metadata) struct DecodedRecordTracker {
+pub(crate) struct DecodedRecordTracker {
     live: Vec<Weak<[ObjectKey]>>,
     links: usize,
     peak: usize,
@@ -21,11 +21,7 @@ pub(in crate::metadata) struct DecodedRecordTracker {
 }
 
 impl DecodedRecordTracker {
-    pub(in crate::metadata) async fn measure<F: Future>(
-        &mut self,
-        bytes: u64,
-        operation: F,
-    ) -> F::Output {
+    pub(crate) async fn measure<F: Future>(&mut self, bytes: u64, operation: F) -> F::Output {
         let measured = TRACKER.scope(RefCell::default(), async {
             let result = operation.await;
             *self = TRACKER.with(RefCell::take);
@@ -34,11 +30,11 @@ impl DecodedRecordTracker {
         LOOKUP_BUDGET_BYTES.scope(bytes, measured).await
     }
 
-    pub(in crate::metadata) fn peak(&self) -> usize {
+    pub(crate) fn peak(&self) -> usize {
         self.peak
     }
 
-    pub(in crate::metadata) fn peak_links(&self) -> usize {
+    pub(crate) fn peak_links(&self) -> usize {
         self.peak_links
     }
 

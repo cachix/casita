@@ -788,7 +788,7 @@ where
                 .collect::<Vec<_>>();
             let records = match &cached_records {
                 Some(cached) => keys.iter().map(|key| cached.get(key).cloned()).collect(),
-                None => snapshot.object_batch(&keys).await?,
+                None => closure::checked_object_batch(snapshot.as_ref(), &keys).await?,
             };
             let inserted = reachable.insert_batch(&keys).await?;
             for (((from, key), record), inserted) in frontier.into_iter().zip(records).zip(inserted)
@@ -937,20 +937,22 @@ where
                     pending_payloads.clear();
                 }
                 let mut missing_links = Vec::new();
+                // Target records this check read, which the format reuses.
+                let mut linked = Vec::new();
                 // The rooted traversal above already proved every direct
                 // target exists. Only collectible records outside that graph
                 // need a separate link-existence check.
                 if !rooted {
                     let targets = record.links();
-                    let linked = match &cached_records {
-                        Some(cached) => targets
-                            .iter()
-                            .map(|target| cached.get(target).cloned())
-                            .collect(),
-                        None => snapshot.object_batch(targets).await?,
-                    };
-                    for (target, found) in targets.iter().zip(linked) {
-                        if found.is_none() {
+                    if cached_records.is_none() {
+                        linked = closure::checked_object_batch(snapshot.as_ref(), targets).await?;
+                    }
+                    for (position, target) in targets.iter().enumerate() {
+                        let present = match &cached_records {
+                            Some(cached) => cached.contains_key(target),
+                            None => linked[position].is_some(),
+                        };
+                        if !present {
                             missing_links.push(target.clone());
                         }
                     }
@@ -993,13 +995,15 @@ where
                 };
                 let mut payload = BlobPayloadReader::new(payload.as_mut(), record.payload_size());
                 let verification = if missing_links.is_empty() {
-                    let allowed: BTreeSet<_> = record.links().iter().cloned().collect();
                     let view = RepositoryDirectLinkView {
                         payloads: &self.payloads,
                         snapshot: snapshot.as_ref(),
                         overlay: &BTreeMap::new(),
-                        cached: cached_records.as_ref(),
-                        allowed: &allowed,
+                        links: record.links(),
+                        records: match &cached_records {
+                            Some(cached) => TargetRecords::All(cached),
+                            None => TargetRecords::Leading(&linked),
+                        },
                     };
                     format
                         .verify_links(

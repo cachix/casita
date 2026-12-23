@@ -25,7 +25,8 @@ use crate::format::{
     PayloadReader, VerificationContext, VerifiedObject,
 };
 use crate::metadata::{
-    CommitResult, MetadataError, MetadataMutation, MetadataSnapshot, MetadataStore, RootChange,
+    ClosureWitness, CommitResult, MetadataError, MetadataMutation, MetadataSnapshot, MetadataStore,
+    RootChange, WitnessedClosureRecord,
 };
 use crate::object::{ObjectKey, ObjectRecord, RootName};
 use crate::path::{PathComponent, SymlinkTarget};
@@ -51,8 +52,9 @@ pub(crate) mod root_policy;
 pub(crate) use closure::ClosureAudit;
 pub use closure::ClosureStatus;
 use closure::{
-    BlobPayloadReader, CLOSURE_FRONTIER, ClosureVerifier, RepositoryDirectLinkView,
-    overlay_records, verify_closure_against, verify_closure_with,
+    BlobPayloadReader, CLOSURE_FRONTIER, ClosureVerifier, JointWalk, RepositoryDirectLinkView,
+    TargetRecords, overlay_records, verify_closure_against, verify_closure_with,
+    verify_closures_together,
 };
 use collection::METADATA_RECLAIM_INTERVAL;
 pub use collection::{
@@ -341,10 +343,14 @@ where
 
 #[cfg(test)]
 mod closure_benchmarks;
+#[cfg(test)]
+mod closure_verification_tests;
 #[cfg(all(test, unix))]
 mod collection_benchmark;
 #[cfg(test)]
 mod fsck_benchmark;
+#[cfg(all(test, feature = "s3"))]
+mod rooting_benchmark;
 #[cfg(all(test, feature = "s3"))]
 mod s3wal_publication_benchmark;
 

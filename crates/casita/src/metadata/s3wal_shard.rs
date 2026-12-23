@@ -1319,10 +1319,7 @@ impl Projection for CheckedClosureWitness {
 
 impl Projection for WitnessedClosureRecord {
     fn from_block(block: &ObjectBlockView<'_>, at: usize) -> io::Result<Self> {
-        Ok(Self {
-            record: block.record(at)?,
-            witness: block.witness(at),
-        })
+        Ok(Self::new(block.record(at)?, block.witness(at)))
     }
 }
 
@@ -2621,10 +2618,8 @@ mod tests {
                 .unwrap(),
             expected
                 .into_iter()
-                .map(|entry| entry.map(|entry| WitnessedClosureRecord {
-                    record: entry.record,
-                    witness: entry.witness
-                }))
+                .map(|entry| entry
+                    .map(|entry| WitnessedClosureRecord::new(entry.record, entry.witness)))
                 .collect::<Vec<_>>()
         );
     }

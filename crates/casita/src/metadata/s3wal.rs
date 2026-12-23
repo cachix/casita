@@ -58,6 +58,7 @@ const MAX_TAIL_DELTAS: usize = 8;
 // Bound temporary lookup work, not the caller's result vector. This matches
 // block capacity, but a batch can span many blocks and shards.
 const OBJECT_LOOKUP_BATCH: usize = super::s3wal_shard::OBJECT_BLOCK_ENTRIES;
+const OBJECT_LOOKUP_WINDOW: usize = 8 * OBJECT_LOOKUP_BATCH;
 const MAX_DELTA_RECORD_BYTES: usize = 1024 * 1024;
 
 type S3WalWriter = s3wal::S3LogWriter;
@@ -419,6 +420,19 @@ impl S3WalMetadataStore {
             tail_deltas: checkpoint.tail_deltas.len(),
             shards: objects.objects.len(),
             blocks: objects.object_blocks(),
+        }
+    }
+
+    /// Flip a closure witness bit of the first block of every cached
+    /// checkpoint object shard, leaving the stored shards intact.
+    #[cfg(test)]
+    pub(crate) fn damage_cached_witnesses(&self) {
+        let checkpoint = self.checkpoint.lock().unwrap();
+        let checkpoint = checkpoint
+            .as_ref()
+            .expect("a successfully opened s3wal store has a checkpoint");
+        for shard in &checkpoint.state.base_objects.objects {
+            self.object_shards.damage_cached_validation(shard);
         }
     }
 
@@ -1393,23 +1407,14 @@ impl MetadataSnapshot for S3WalSnapshot {
         &self,
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
-        let mut records = Vec::with_capacity(keys.len());
-        for chunk in keys.chunks(OBJECT_LOOKUP_BATCH) {
-            let keys = chunk.iter().collect::<Vec<_>>();
-            records.extend(
-                lookup_state_objects::<ObjectRecord>(&self.shards, &self.state, &keys)
-                    .await
-                    .into_entries()?,
-            );
-        }
-        Ok(records)
+        lookup_state_objects_in_key_order(&self.shards, &self.state, keys).await
     }
 
     async fn validated_closures(&self, keys: &[ObjectKey]) -> Result<Vec<bool>, MetadataError> {
         let mut validated = vec![false; keys.len()];
         for (chunk, results) in keys
-            .chunks(OBJECT_LOOKUP_BATCH)
-            .zip(validated.chunks_mut(OBJECT_LOOKUP_BATCH))
+            .chunks(OBJECT_LOOKUP_WINDOW)
+            .zip(validated.chunks_mut(OBJECT_LOOKUP_WINDOW))
         {
             let mut pending = Vec::new();
             for (slot, key) in chunk.iter().enumerate() {
@@ -1419,10 +1424,21 @@ impl MetadataSnapshot for S3WalSnapshot {
                     pending.push(PendingLookup { slot, key });
                 }
             }
-            let found =
+            let found = if pending.len() <= OBJECT_LOOKUP_BATCH {
                 lookup_pending::<ClosureWitness>(&self.shards, &self.state.base_objects, &pending)
                     .await
-                    .into_entries()?;
+            } else {
+                let keys = pending.iter().map(|lookup| lookup.key).collect::<Vec<_>>();
+                lookup_scattered(
+                    &self.shards,
+                    &self.state,
+                    &keys,
+                    MissingKeyPolicy::Continue,
+                    |_, stored: ClosureWitness| stored,
+                )
+                .await
+            }
+            .into_entries()?;
             for (lookup, stored) in pending.iter().zip(found) {
                 results[lookup.slot] = stored.is_some_and(ClosureWitness::is_recorded);
             }
@@ -1491,6 +1507,13 @@ impl MetadataSnapshot for S3WalSnapshot {
                 }
             }
         })
+    }
+
+    async fn witnessed_object_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<WitnessedClosureRecord>>, MetadataError> {
+        lookup_state_objects_in_key_order(&self.shards, &self.state, keys).await
     }
 }
 
@@ -2002,7 +2025,7 @@ async fn apply_delta(
                 })?;
         }
     }
-    let roots = apply_root_changes(shards, state, delta.roots.iter().cloned()).await?;
+    let mut roots = apply_root_changes(shards, state, delta.roots.iter().cloned()).await?;
 
     // Existing witnesses are visible to the walk through the state lookup.
     let mut newly_validated = BTreeSet::new();
@@ -2021,6 +2044,10 @@ async fn apply_delta(
             }
         }
     }
+    // The checked witness lookup already established presence and structure.
+    roots
+        .newly_named
+        .retain(|key| !newly_validated.contains(key));
     validate_root_closures_sharded(shards, state, &roots.newly_named, &newly_validated)
         .await
         .map_err(|error| {
@@ -2065,10 +2092,14 @@ async fn apply_mutation(
         let roots = apply_root_changes(shards, &mut state, mutation.roots.into_values()).await?;
         result.roots_changed = roots.changed;
 
-        let newly_validated = mutation.validated_closures.into_iter().collect();
-        validate_root_closures_sharded(shards, &state, &roots.newly_named, &newly_validated)
-            .await?;
-        record_closure_witnesses(shards, &mut state, newly_validated, delta).await?;
+        record_closure_witnesses(
+            shards,
+            &mut state,
+            roots.newly_named,
+            mutation.validated_closures.into_iter().collect(),
+            delta,
+        )
+        .await?;
     }
     if let Some(payload_catalog) = mutation.payload_catalog {
         if payload_catalog.is_empty() {
@@ -2310,11 +2341,21 @@ async fn lookup_checked_closure_witnesses(
 async fn record_closure_witnesses(
     shards: &ObjectShardStorage,
     state: &mut StateData,
-    newly_validated: BTreeSet<ObjectKey>,
+    mut named: Vec<ObjectKey>,
+    mut newly_validated: BTreeSet<ObjectKey>,
     mut delta: Option<&mut StateDelta>,
 ) -> Result<(), MetadataError> {
-    let mut witnesses = newly_validated.into_iter();
-    while witnesses.len() != 0 {
+    // When every root carries a new proof, checking the selected records
+    // also settles the walk. Check distinct roots in FIFO order before any
+    // other witnesses so the same missing or corrupt root wins.
+    if named.iter().all(|key| newly_validated.contains(key)) {
+        named.retain(|key| newly_validated.remove(key));
+    } else {
+        validate_root_closures_sharded(shards, state, &named, &newly_validated).await?;
+        named.clear();
+    }
+    let mut witnesses = named.into_iter().chain(newly_validated).peekable();
+    while witnesses.peek().is_some() {
         let keys = witnesses
             .by_ref()
             .take(OBJECT_LOOKUP_BATCH)
@@ -2336,6 +2377,9 @@ async fn record_closure_witnesses(
                 state.validated.insert(key);
             }
         }
+    }
+    if let Some(delta) = delta {
+        delta.validated.sort_unstable();
     }
     Ok(())
 }
@@ -2567,7 +2611,7 @@ async fn lookup_required<P: StateProjection>(
 }
 
 /// Group an oversized window by shard, then process each group in input
-/// order. Only the compact projection survives across groups. A failure
+/// order. Only projected results survive across groups. A failure
 /// shortens the remaining work to the original input prefix.
 async fn lookup_scattered<P: StateProjection, T: Clone>(
     shards: &ObjectShardStorage,
@@ -2620,7 +2664,7 @@ async fn lookup_scattered<P: StateProjection, T: Clone>(
 /// A later witness can also apply to a record still in the checkpoint.
 trait StateProjection: Projection {
     fn from_overlay(state: &StateData, record: &ObjectRecord) -> Result<Self, MetadataError>;
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey);
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self;
 }
 
 impl StateProjection for ObjectRecord {
@@ -2628,7 +2672,9 @@ impl StateProjection for ObjectRecord {
         Ok(record.clone())
     }
 
-    fn merge_overlay(&mut self, _: &StateData, _: &ObjectKey) {}
+    fn merge_overlay(self, _: &StateData, _: &ObjectKey) -> Self {
+        self
+    }
 }
 
 impl StateProjection for ClosureWitness {
@@ -2636,8 +2682,8 @@ impl StateProjection for ClosureWitness {
         Ok(state.witness(record.key()))
     }
 
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
-        *self = self.merge(state.witness(key));
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self {
+        self.merge(state.witness(key))
     }
 }
 
@@ -2648,21 +2694,21 @@ impl StateProjection for CheckedClosureWitness {
         })
     }
 
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
-        self.witness.merge_overlay(state, key);
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self {
+        Self {
+            witness: self.witness.merge(state.witness(key)),
+        }
     }
 }
 
 impl StateProjection for WitnessedClosureRecord {
     fn from_overlay(state: &StateData, record: &ObjectRecord) -> Result<Self, MetadataError> {
-        Ok(Self {
-            record: record.clone(),
-            witness: state.witness(record.key()),
-        })
+        Ok(Self::new(record.clone(), state.witness(record.key())))
     }
 
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
-        self.witness.merge_overlay(state, key);
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self {
+        let witness = self.witness().merge(state.witness(key));
+        Self::new(self.into_record(), witness)
     }
 }
 
@@ -2671,8 +2717,8 @@ impl StateProjection for StoredObject {
         state.overlay_object(record)
     }
 
-    fn merge_overlay(&mut self, state: &StateData, key: &ObjectKey) {
-        self.witness.merge_overlay(state, key);
+    fn merge_overlay(self, state: &StateData, key: &ObjectKey) -> Self {
+        self.with_witness(state.witness(key))
     }
 }
 
@@ -2686,9 +2732,7 @@ async fn lookup_state_objects<P: StateProjection>(
         let mut found = shards.lookup_batch::<P>(&state.base_objects, keys).await;
         if !state.validated.is_empty() {
             for (key, entry) in keys.iter().zip(&mut found.entries) {
-                if let Some(stored) = entry {
-                    stored.merge_overlay(state, key);
-                }
+                *entry = entry.take().map(|stored| stored.merge_overlay(state, key));
             }
         }
         return found;
@@ -2710,9 +2754,8 @@ async fn lookup_state_objects<P: StateProjection>(
     let stored = lookup_pending::<P>(shards, &state.base_objects, &pending).await;
     for (lookup, entry) in pending.iter().zip(stored.into_results()) {
         match entry {
-            Ok(Some(mut stored)) => {
-                stored.merge_overlay(state, lookup.key);
-                found.entries[lookup.slot] = Some(stored);
+            Ok(Some(stored)) => {
+                found.entries[lookup.slot] = Some(stored.merge_overlay(state, lookup.key));
             }
             Ok(None) => {}
             Err(error) => {
@@ -2721,6 +2764,42 @@ async fn lookup_state_objects<P: StateProjection>(
         }
     }
     found
+}
+
+/// Return one result per key in input order, looking keys up in bounded
+/// batches of consecutive keys.
+///
+/// Every batch reads and verifies each block its keys fall in. Keys in caller
+/// order scatter across a shard, so each batch of a wide request would verify
+/// nearly every block again; in key order, a batch covers only the blocks of
+/// its own key range.
+async fn lookup_state_objects_in_key_order<P: StateProjection>(
+    shards: &ObjectShardStorage,
+    state: &StateData,
+    keys: &[ObjectKey],
+) -> Result<Vec<Option<P>>, MetadataError> {
+    if keys.len() <= OBJECT_LOOKUP_BATCH {
+        let keys = keys.iter().collect::<Vec<_>>();
+        return lookup_state_objects(shards, state, &keys)
+            .await
+            .into_entries();
+    }
+    // Bound sorting scratch independently of the caller's result vector.
+    // Group reads by key, but still select failures in original input order.
+    let mut found = Vec::with_capacity(keys.len());
+    for window in keys.chunks(OBJECT_LOOKUP_WINDOW) {
+        let keys = window.iter().collect::<Vec<_>>();
+        let batch = lookup_scattered(
+            shards,
+            state,
+            &keys,
+            MissingKeyPolicy::Continue,
+            |_, stored: P| stored,
+        )
+        .await;
+        found.extend(batch.into_entries()?);
+    }
+    Ok(found)
 }
 
 async fn lookup_state_root(
@@ -2779,7 +2858,7 @@ async fn validate_root_closures_sharded(
             MissingKeyPolicy::Stop,
             |slot, stored: WitnessedClosureRecord| {
                 walk.stage_children(&mut parents, slot, stored.visit());
-                stored.witness
+                stored.witness()
             },
         )
         .await;
@@ -3611,6 +3690,8 @@ mod tests {
         let blob = crate::BlobId::new(crate::Digest::from([0x7a; 32]));
         let directory = directory_with_missing_blob(blob).await;
         let key = directory.record().key().clone();
+        let unwitnessed =
+            WitnessedClosureRecord::new(directory.record().clone(), ClosureWitness::Absent);
         let mut seed = MetadataMutation::new();
         seed.add_object(directory);
         let mut revision = store
@@ -3649,6 +3730,14 @@ mod tests {
                 .await
                 .unwrap(),
             [false]
+        );
+        store.object_shards.damage_cached_validation(shard);
+        assert_eq!(
+            snapshot
+                .witnessed_object_batch(&[key.clone(), key.clone()])
+                .await
+                .unwrap(),
+            [Some(unwitnessed.clone()), Some(unwitnessed)]
         );
         drop(snapshot);
 
