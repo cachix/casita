@@ -19,7 +19,7 @@ Each row covers six pairs of fresh repositories. The two time columns are indepe
 | tmpfs | 4,096 | 255 | 2.79 | 1.91 | +0.61 | 6 of 6 |
 | tmpfs | 4,096 | 4,096 | 6.40 | 5.96 | +0.24 | 3 of 6 |
 
-The host was heavily loaded. For a full 4,096-name drain on Btrfs, pairing ranged from about 6.9 s slower to 9.6 s faster. The difference between the two independent medians is especially misleading here. Pairing saved a median 4.89 s when doubling ran first and took 4.35 s longer when pairing ran first. Repeat on a quiet host before using these timings to choose a policy.
+The host was heavily loaded. For a full 4,096-name drain on Btrfs, pairing ranged from about 6.9 s slower to 9.6 s faster. The difference between the two independent medians is especially misleading here. Pairing saved a median 4.89 s when doubling ran first and took 4.35 s longer when pairing ran first. In [two repeats under lower load](lower-load.md), pairing reached 255 releases sooner in all 48 comparisons. It finished the full 4,096-name drain sooner in 7 of 12 Btrfs pairs and 11 of 12 tmpfs pairs.
 
 ## How to read the comparison
 
