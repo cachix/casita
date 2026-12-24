@@ -296,10 +296,12 @@ def normalize_gix_odb_result(path: pathlib.Path, result: dict[str, Any]) -> dict
 def normalize_graph_traversal_result(path: pathlib.Path, result: dict[str, Any]) -> dict[str, Any]:
     groups: dict[tuple, list[dict[str, Any]]] = defaultdict(list)
     for sample in result.get("samples", []):
-        groups[(str(sample["operation"]), sample.get("objects", 0), sample.get("spill_memory_objects", 0), sample.get("spill_bytes_budget", 0))].append(sample)
+        groups[(str(sample["operation"]), sample.get("objects", 0),
+                sample.get("spill_memory_objects", 0), sample.get("spill_bytes_budget", 0),
+                sample.get("variant", ""))].append(sample)
 
     observations = []
-    for (operation, objects, threshold, budget), samples in sorted(groups.items()):
+    for (operation, objects, threshold, budget, variant), samples in sorted(groups.items()):
         successful = [sample for sample in samples if sample.get("status") == "ok"]
         wall, p95_wall = aggregate_metric(successful, "wall_seconds")
         rss, _ = aggregate_metric(successful, "max_rss_bytes")
@@ -324,6 +326,11 @@ def normalize_graph_traversal_result(path: pathlib.Path, result: dict[str, Any])
             if any(isinstance(sample.get("spill_peak_bytes"), (int, float)) for sample in successful)
             else None,
         }
+        if operation in {"collect-traced", "collect-first-profiled", "collect-reused-profiled"} and successful:
+            for phase in successful[0]["phase_seconds"]:
+                metrics[f"{phase}_seconds"] = statistics.median(
+                    sample["phase_seconds"][phase] for sample in successful
+                )
         failures = [str(sample.get("error", "failed")) for sample in samples if sample.get("status") != "ok"]
         observations.append(
             {
@@ -331,7 +338,7 @@ def normalize_graph_traversal_result(path: pathlib.Path, result: dict[str, Any])
                 "profile": f"objects-{objects}-memory-{threshold}-spill-{budget}",
                 "cache_policy": samples[0].get("cache_policy", "forced-spill"),
                 "operation": operation,
-                "implementation": "casita",
+                "implementation": f"casita-{variant}" if variant else "casita",
                 "status": "ok" if len(successful) == len(samples) else "failed",
                 "samples": len(samples),
                 "successful_samples": len(successful),

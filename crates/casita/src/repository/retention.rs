@@ -47,11 +47,9 @@ where
         roots: Option<&BTreeSet<ObjectKey>>,
         reader: bool,
     ) -> Result<(HeldSnapshot, Arc<DataProtection>), RepositoryError> {
-        let (snapshot, pin) = if reader {
-            pin_metadata_snapshot_kind(self.state.as_ref(), wait, true, roots).await?
-        } else {
-            pin_metadata_snapshot(self.state.as_ref(), wait, roots).await?
-        };
+        let (snapshot, pin) = pin_metadata_snapshot_kind(self.state.as_ref(), wait, reader, roots)
+            .await?
+            .into_parts();
         self.publication
             .synchronize(&self.payloads, snapshot.as_ref())
             .await?;
@@ -170,20 +168,12 @@ where
 
 /// Pin and validate a logical snapshot before opening any of its external
 /// metadata or payload catalog files, including during S3 bootstrap.
-pub(super) async fn pin_metadata_snapshot(
-    state: &impl MetadataStore,
-    wait: bool,
-    roots: Option<&BTreeSet<ObjectKey>>,
-) -> Result<(Arc<dyn MetadataSnapshot>, crate::metadata::DataPinLease), RepositoryError> {
-    pin_metadata_snapshot_kind(state, wait, false, roots).await
-}
-
 pub(super) async fn pin_metadata_snapshot_kind(
     state: &impl MetadataStore,
     wait: bool,
     reader: bool,
     roots: Option<&BTreeSet<ObjectKey>>,
-) -> Result<(Arc<dyn MetadataSnapshot>, crate::metadata::DataPinLease), RepositoryError> {
+) -> Result<crate::metadata::AdmittedSnapshot, RepositoryError> {
     let pins = state.pin_store().await?;
     loop {
         let candidate = state.snapshot().await?;
@@ -216,13 +206,11 @@ pub(super) async fn pin_metadata_snapshot_kind(
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             continue;
         };
-        // Registration and the metadata commit use separate stores. Only
-        // expose a candidate whose revision survived registration.
-        let snapshot = state.snapshot().await?;
-        if snapshot.revision() != revision || snapshot.retention_resources() != resources {
-            continue;
+        if let Some(admitted) =
+            crate::metadata::AdmittedSnapshot::confirm(state, revision, &resources, pin).await?
+        {
+            return Ok(admitted);
         }
-        return Ok((snapshot, pin));
     }
 }
 

@@ -11,7 +11,10 @@
 //! compaction removes a delta only after no live pack still references it.
 
 mod fetch;
+mod publication;
+mod reclamation;
 mod sidecars;
+mod staging;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -19,42 +22,6 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::Instant;
-
-#[derive(Clone)]
-struct CatalogPinMark {
-    store: Arc<dyn crate::metadata::PinStore>,
-    inventory: Arc<crate::metadata::PinInventory>,
-    owned_claims: Arc<BTreeSet<crate::metadata::PinToken>>,
-}
-
-// A mark-local cache of fully processed references. Keep payload table kinds
-// separate, and include all reference metadata so a conflicting reference is
-// still loaded and validated even when its immutable bytes were seen earlier.
-#[derive(Default)]
-struct PayloadShardMarks {
-    packs: HashSet<ShardRef>,
-    manifests: HashSet<ShardRef>,
-}
-
-struct PayloadPinMark {
-    ledger: CatalogPinMark,
-    retained: HashSet<Path>,
-}
-
-const PAYLOAD_DELETE_BATCH: usize = 1_000;
-
-/// The current batch has neither acquired a claim nor started deletion.
-/// Only ordinary post-publication cleanup may defer this outcome.
-#[derive(Debug, thiserror::Error)]
-#[error("catalog pins changed during reclamation")]
-struct CatalogPinsChanged;
-
-#[derive(Clone, Copy)]
-enum PayloadRetirement<'a> {
-    Standalone,
-    Deferred,
-    Emergency(&'a PayloadPinMark),
-}
 
 use bytes::Bytes;
 use futures::{
@@ -69,10 +36,19 @@ use object_store::{
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
+#[cfg(test)]
+use super::CatalogOutcome;
+use super::ChunkMeta;
 use super::chunked::{delete_object, digest_from_location, kind_prefix, put_object, sharded_path};
 use super::local_durability::{LocalCatalogLock, LocalDurability, PreparedLocalPut};
-use super::{CatalogOutcome, ChunkMeta};
 use crate::digest::{BlobId, ChunkId, DIGEST_LEN, Digest, PackId};
+
+#[cfg(test)]
+use publication::PreparedIndexCatalog;
+use publication::{CatalogBackgroundRebaseState, CatalogChanges};
+#[cfg(test)]
+use reclamation::{CatalogPinMark, PayloadShardMarks};
+use reclamation::{PayloadPinMark, PayloadRetirement};
 
 mod delta;
 mod read;
@@ -503,14 +479,7 @@ impl CatalogShardCache {
     }
 }
 
-/// Test pause between taking the staging batch and installing it in flight.
-#[cfg(test)]
-struct FlushHandoffHook {
-    reached: tokio::sync::oneshot::Sender<()>,
-    resume: tokio::sync::oneshot::Receiver<()>,
-}
-
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Batch {
     chunks: Vec<(ChunkMeta, Bytes)>,
     digests: HashSet<ChunkId>,
@@ -1259,79 +1228,6 @@ struct LoadedIndexCatalog {
     lazy: LazyCatalogOverlay,
 }
 
-/// One publication owns both its delta and the paths that delta retires.
-#[derive(Default)]
-struct CatalogChanges {
-    mutations: IndexMutations,
-    retirements: HashSet<Path>,
-}
-
-impl std::ops::Deref for CatalogChanges {
-    type Target = IndexMutations;
-    fn deref(&self) -> &Self::Target {
-        &self.mutations
-    }
-}
-
-impl std::ops::DerefMut for CatalogChanges {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.mutations
-    }
-}
-
-impl CatalogChanges {
-    fn is_empty(&self) -> bool {
-        self.mutations.is_empty() && self.retirements.is_empty()
-    }
-
-    fn prepend(&mut self, older: Self) {
-        self.mutations.prepend(older.mutations);
-        self.retirements.extend(older.retirements);
-    }
-}
-
-/// Consume the captured queue once; only the current batch is copied for I/O.
-/// Failed or cancelled cleanup restores both that batch and the unvisited tail.
-struct RetirementCleanup<'a> {
-    ready: &'a StdMutex<HashSet<Path>>,
-    paths: std::collections::hash_set::IntoIter<Path>,
-    pending: Vec<Path>,
-}
-
-impl RetirementCleanup<'_> {
-    fn next_batch(&mut self) -> bool {
-        debug_assert!(self.pending.is_empty());
-        self.pending
-            .extend(self.paths.by_ref().take(PAYLOAD_DELETE_BATCH));
-        !self.pending.is_empty()
-    }
-
-    fn finish_batch(&mut self, retained: Vec<Path>) {
-        if !retained.is_empty() {
-            self.ready.lock().unwrap().extend(retained);
-        }
-        self.pending.clear();
-    }
-}
-
-impl Drop for RetirementCleanup<'_> {
-    fn drop(&mut self) {
-        self.ready
-            .lock()
-            .unwrap()
-            .extend(self.pending.drain(..).chain(self.paths.by_ref()));
-    }
-}
-
-struct PreparedIndexCatalog {
-    parent: Option<Digest>,
-    sidecars: BTreeMap<BlobId, u64>,
-    changes: CatalogChanges,
-    witness: IndexCatalogWitness,
-    background_start: Option<CatalogRebaseSnapshot>,
-    background_install: Option<PreparedCatalogRebaseInstall>,
-}
-
 enum PreparedCatalogInstallState {
     Eligible,
     Superseded,
@@ -1349,89 +1245,6 @@ struct PreparedCatalogReplay {
     install_state: PreparedCatalogInstallState,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReplayCleanup {
-    /// On rollback, lock the transition, restore pending changes, and clear replay.
-    ClearOnRollback,
-    /// Restore pending changes without touching the replay slot.
-    LeaveUntouched,
-}
-
-/// Pending deltas belong to this guard across catalog-building awaits. Both
-/// errors and cancellation restore them ahead of mutations staged meanwhile.
-struct CatalogPreparation<'a> {
-    packed: &'a PackedChunks,
-    changes: Option<CatalogChanges>,
-    background_start: Option<u64>,
-    replay_cleanup: ReplayCleanup,
-}
-
-impl Drop for CatalogPreparation<'_> {
-    fn drop(&mut self) {
-        let Some(mutations) = self.changes.take() else {
-            return;
-        };
-        // In-progress preparation owns the replay slot before its first await.
-        // Restore pending ownership before making that replay unavailable.
-        let mut transition = match self.replay_cleanup {
-            ReplayCleanup::ClearOnRollback => Some(self.packed.catalog_transition.lock().unwrap()),
-            ReplayCleanup::LeaveUntouched => None,
-        };
-        self.packed
-            .pending_catalog
-            .lock()
-            .unwrap()
-            .prepend(mutations);
-        if let Some(id) = self.background_start {
-            let mut background = self.packed.background_catalog_rebase.lock().unwrap();
-            if background.job.as_ref().is_some_and(|job| job.id == id) {
-                background.job = None;
-            }
-        }
-        self.packed.index_dirty.store(true, Ordering::Release);
-        if let Some(transition) = transition.as_mut() {
-            **transition = None;
-        }
-    }
-}
-
-struct CatalogRebaseSnapshot {
-    id: u64,
-    candidate: Index,
-    lazy: LazyCatalogOverlay,
-    /// Frozen root and hydrated map installed by the triggering commit. When
-    /// present, background rebase streams this exact epoch from scratch files.
-    root: Option<DeltaCatalog>,
-    base: Option<ShardedIndexBase>,
-}
-
-struct PreparedCatalogRebaseInstall {
-    id: u64,
-    base: ShardedIndexBase,
-    candidate: Index,
-    mutations: IndexMutations,
-}
-
-enum CatalogBackgroundRebasePhase {
-    Armed,
-    Building,
-    Ready(ShardedIndexBase),
-    Failed(Box<CatalogRebaseSnapshot>),
-}
-
-struct CatalogBackgroundRebase {
-    id: u64,
-    phase: CatalogBackgroundRebasePhase,
-    followups: IndexMutations,
-}
-
-#[derive(Default)]
-struct CatalogBackgroundRebaseState {
-    pending: Option<CatalogRebaseSnapshot>,
-    next_id: u64,
-    job: Option<CatalogBackgroundRebase>,
-}
-
 enum PackCompaction {
     Complete,
     Deferred(DeferredTombstone),
@@ -1442,62 +1255,10 @@ struct DeferredTombstone {
     dead: HashSet<ChunkId>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct CatalogReclaimStats {
-    pub(crate) listed_objects: u64,
-    pub(crate) retained_objects: u64,
-    pub(crate) deleted_objects: u64,
-    pub(crate) deleted_bytes: u64,
-}
-
-struct CatalogObjectPublication<'a> {
-    packed: &'a PackedChunks,
-    pending: FuturesUnordered<BoxFuture<'static, io::Result<PreparedLocalPut>>>,
-    prepared: Vec<PreparedLocalPut>,
-}
-
-impl CatalogObjectPublication<'_> {
-    async fn put(&mut self, digest: Digest, bytes: Bytes) -> io::Result<()> {
-        self.packed
-            .read_counters
-            .index_put_requests
-            .fetch_add(1, Ordering::Relaxed);
-        self.packed
-            .read_counters
-            .index_put_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        let path = sharded_path(&self.packed.base, INDEXES_KIND, &digest);
-        let Some(local) = &self.packed.local_durability else {
-            return put_object(&self.packed.object_store, &path, bytes, true)
-                .await
-                .map_err(io::Error::other);
-        };
-
-        let local = local.clone();
-        self.pending
-            .push(async move { local.prepare(&path, bytes).await }.boxed());
-        if self.pending.len() >= MAX_CONCURRENT_CATALOG_SYNCS {
-            self.collect_one().await?;
-        }
-        Ok(())
-    }
-
-    async fn collect_one(&mut self) -> io::Result<()> {
-        if let Some(prepared) = self.pending.next().await {
-            self.prepared.push(prepared?);
-        }
-        Ok(())
-    }
-
-    async fn finish(mut self) -> io::Result<()> {
-        while !self.pending.is_empty() {
-            self.collect_one().await?;
-        }
-        if let Some(local) = &self.packed.local_durability {
-            local.commit(self.prepared).await?;
-        }
-        Ok(())
-    }
+#[cfg(test)]
+struct FlushHandoffHook {
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(test)]
@@ -1515,12 +1276,7 @@ pub(crate) struct PackedChunks {
     base: Path,
     target_size: u64,
     index: RwLock<Index>,
-    // Lock order: `staging` before `inflight`. Every move of a chunk between
-    // the two, and every lookup across both, holds `staging`, so a staged chunk
-    // is always visible in one of them until its pack is in `index`.
-    staging: Mutex<Batch>,
-    inflight: Mutex<Option<Arc<Batch>>>,
-    flush_lock: Mutex<()>,
+    staging: staging::Staging,
     rebuild_lock: Mutex<()>,
     checkpoint_lock: Mutex<()>,
     index_catalog: StdMutex<IndexCatalogWitness>,
@@ -1700,9 +1456,7 @@ impl PackedChunks {
             base,
             target_size,
             index: RwLock::new(Index::default()),
-            staging: Mutex::new(Batch::default()),
-            inflight: Mutex::new(None),
-            flush_lock: Mutex::new(()),
+            staging: staging::Staging::default(),
             rebuild_lock: Mutex::new(()),
             checkpoint_lock: Mutex::new(()),
             index_catalog: StdMutex::new(IndexCatalogWitness::default()),
@@ -1779,9 +1533,9 @@ impl PackedChunks {
         digest: &ChunkId,
         pins: &crate::metadata::WritePins,
     ) -> io::Result<bool> {
-        // Check in the order chunks move (staging, inflight, index) so a
-        // concurrent flush cannot slip a chunk past this probe.
-        if self.is_staged(digest).await {
+        // Check staging before the index so a concurrent flush cannot
+        // slip a chunk past this probe.
+        if self.staging.contains(digest) {
             return Ok(true);
         }
         if let Some(location) = self.location(digest).await? {
@@ -1894,11 +1648,11 @@ impl PackedChunks {
     }
 
     pub(crate) async fn metadata(&self, digest: &ChunkId) -> io::Result<Option<u64>> {
+        if let Some((size, _)) = self.staging.get(digest) {
+            return Ok(Some(size));
+        }
         if let Some(location) = self.location(digest).await? {
             return Ok(Some(location.uncompressed_len));
-        }
-        if let Some((size, _)) = self.staged(digest).await {
-            return Ok(Some(size));
         }
         if self.state_catalog_mode.load(Ordering::Acquire) {
             return Ok(None);
@@ -2006,7 +1760,7 @@ impl PackedChunks {
 
     #[tracing::instrument(name = "blob.pack.read_chunk", level = "debug", skip_all)]
     pub(crate) async fn get(&self, digest: &ChunkId) -> io::Result<Option<Bytes>> {
-        if let Some((_, bytes)) = self.staged(digest).await {
+        if let Some((_, bytes)) = self.staging.get(digest) {
             return Ok(Some(bytes));
         }
         if let Some(location) = self.location(digest).await? {
@@ -2051,28 +1805,25 @@ impl PackedChunks {
         // Keep admission and sealing in one critical section. Compression can
         // still proceed concurrently, but completed chunks cannot pile into a
         // staging batch while another task uploads it and blow past the target.
-        let _flush = self.flush_lock.lock().await;
+        let mut writer = self.staging.writer().await;
         if self.probe_for_write(&meta.digest).await? {
             return Ok(());
         }
-        let full = {
-            let mut staging = self.staging.lock().await;
-            if staging.digests.contains(&meta.digest) {
-                return Ok(());
-            }
-            staging.push(meta, compressed);
-            staging.bytes >= self.target_size
-        };
-        if full {
-            self.flush_locked().await?;
+        // An interrupted upload can leave a full batch. Retry it before
+        // admitting more bytes, even if the previous writer was cancelled.
+        if writer.bytes() >= self.target_size {
+            self.flush_locked(&mut writer).await?;
+        }
+        if writer.push(meta, compressed) >= self.target_size {
+            self.flush_locked(&mut writer).await?;
         }
         Ok(())
     }
 
     #[tracing::instrument(name = "blob.pack.flush", level = "debug", skip_all)]
     pub(crate) async fn flush(&self) -> io::Result<()> {
-        let _flush = self.flush_lock.lock().await;
-        self.flush_locked().await?;
+        let mut writer = self.staging.writer().await;
+        self.flush_locked(&mut writer).await?;
         if self.state_catalog_mode.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -2085,548 +1836,6 @@ impl PackedChunks {
 
     pub(crate) fn uses_state_catalog(&self) -> bool {
         self.state_catalog_mode.load(Ordering::Acquire)
-    }
-
-    pub(crate) async fn finish_collection(&self, force_reclaim: bool) -> io::Result<()> {
-        self.finish_collection_inner(force_reclaim, None).await
-    }
-
-    pub(crate) async fn finish_collection_pinned(
-        &self,
-        force_reclaim: bool,
-        store: Arc<dyn crate::metadata::PinStore>,
-        owned_claims: BTreeSet<crate::metadata::PinToken>,
-    ) -> io::Result<()> {
-        let mark = self.payload_pin_mark(store, owned_claims).await?;
-        self.finish_collection_inner(force_reclaim, Some(&mark))
-            .await
-    }
-
-    async fn payload_pin_mark(
-        &self,
-        store: Arc<dyn crate::metadata::PinStore>,
-        owned_claims: BTreeSet<crate::metadata::PinToken>,
-    ) -> io::Result<PayloadPinMark> {
-        let inventory = Arc::new(store.inventory().await.map_err(io::Error::other)?);
-        if inventory.collector.is_none() {
-            return Err(io::Error::other(
-                "deferred payload cleanup requires collector ownership",
-            ));
-        }
-        let mut catalogs = BTreeSet::new();
-        let mut retained = HashSet::new();
-        for pin in inventory.pins.values() {
-            if let Some(catalog) = &pin.catalog {
-                catalogs.insert(catalog.as_slice());
-            }
-            for resource in &pin.resources {
-                match resource {
-                    crate::metadata::PinResource::Catalog(catalog) => {
-                        catalogs.insert(catalog.as_slice());
-                    }
-                    crate::metadata::PinResource::StorageObject(path) => {
-                        retained.insert(Path::from(path.as_str()));
-                    }
-                    crate::metadata::PinResource::Blob(blob) => {
-                        self.mark_manifest_paths(*blob, &mut retained);
-                    }
-                    crate::metadata::PinResource::Chunk(chunk) => {
-                        retained.insert(sharded_path(&self.base, "bao", chunk.as_digest()));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut shards = PayloadShardMarks::default();
-        for catalog in catalogs {
-            self.mark_catalog_payloads(catalog, &mut retained, &mut shards)
-                .await?;
-        }
-        Ok(PayloadPinMark {
-            ledger: CatalogPinMark {
-                store,
-                inventory,
-                owned_claims: Arc::new(owned_claims),
-            },
-            retained,
-        })
-    }
-
-    /// Emergency deletion may happen now. Otherwise return a candidate to
-    /// record atomically with the catalog mutation; this never queues it alone.
-    async fn retire_collected_path(
-        &self,
-        path: Path,
-        retirement: PayloadRetirement<'_>,
-    ) -> io::Result<Option<Path>> {
-        match retirement {
-            PayloadRetirement::Standalone
-                if self.local_durability.is_some() || !self.uses_state_catalog() =>
-            {
-                delete_object(&self.object_store, &path).await?;
-                Ok(None)
-            }
-            PayloadRetirement::Emergency(mark) if self.local_durability.is_some() => {
-                Ok((!self.delete_retired_payload(&path, Some(mark)).await?).then_some(path))
-            }
-            _ => Ok(Some(path)),
-        }
-    }
-
-    pub(crate) async fn retire_manifests_pinned(
-        &self,
-        blobs: &[BlobId],
-        store: Arc<dyn crate::metadata::PinStore>,
-        owned_claims: BTreeSet<crate::metadata::PinToken>,
-        before_prune: bool,
-    ) -> io::Result<()> {
-        let mark = if before_prune {
-            Some(self.payload_pin_mark(store, owned_claims).await?)
-        } else {
-            None
-        };
-        let retirement = mark
-            .as_ref()
-            .map_or(PayloadRetirement::Deferred, PayloadRetirement::Emergency);
-        self.retire_manifests(blobs, retirement).await
-    }
-
-    pub(crate) async fn retire_manifest(&self, blob: BlobId) -> io::Result<()> {
-        self.retire_manifests(&[blob], PayloadRetirement::Standalone)
-            .await
-    }
-
-    async fn retire_manifests(
-        &self,
-        blobs: &[BlobId],
-        retirement: PayloadRetirement<'_>,
-    ) -> io::Result<()> {
-        if self.uses_state_catalog() {
-            self.remove_sidecars(blobs.iter().copied())?;
-        }
-        for blob in blobs {
-            let mut paths = HashSet::new();
-            for kind in ["blobs", "bao"] {
-                paths.extend(
-                    self.retire_collected_path(
-                        sharded_path(&self.base, kind, blob.as_digest()),
-                        retirement,
-                    )
-                    .await?,
-                );
-            }
-            self.unregister_manifest_retiring(*blob, paths);
-        }
-        Ok(())
-    }
-
-    fn mark_manifest_paths(&self, blob: BlobId, retained: &mut HashSet<Path>) {
-        for kind in ["blobs", "bao"] {
-            retained.insert(sharded_path(&self.base, kind, blob.as_digest()));
-        }
-    }
-
-    fn mark_index_payloads(&self, index: &Index, retained: &mut HashSet<Path>) {
-        for (pack, entries) in &index.packs {
-            retained.insert(pack_path(&self.base, pack));
-            for entry in entries {
-                retained.insert(sharded_path(&self.base, "bao", entry.digest.as_digest()));
-            }
-        }
-        for blob in index.manifests.iter() {
-            self.mark_manifest_paths(*blob, retained);
-        }
-    }
-
-    async fn mark_catalog_payloads(
-        &self,
-        catalog: &[u8],
-        retained: &mut HashSet<Path>,
-        shards: &mut PayloadShardMarks,
-    ) -> io::Result<()> {
-        let loaded = self
-            .decode_v1_index_catalog(
-                catalog,
-                UpdateVersion {
-                    e_tag: None,
-                    version: None,
-                },
-            )
-            .await?;
-        let index = loaded
-            .index
-            .ok_or_else(|| io::Error::other("invalid pinned payload catalog"))?;
-        self.mark_sidecars(
-            loaded.witness.root.as_ref().and_then(|root| root.sidecars),
-            retained,
-        )
-        .await?;
-        self.mark_index_payloads(&index, retained);
-        // Retain base and run representations conservatively: a historical
-        // catalog may still resolve them even after the current catalog has
-        // compacted the corresponding chunks into a replacement pack.
-        if let Some(base) = loaded.lazy.base {
-            for reference in &base.map.packs {
-                if shards.packs.contains(reference) {
-                    continue;
-                }
-                let bytes = self.load_catalog_shard(*reference).await?;
-                if bytes.len() as u64 != reference.encoded_bytes {
-                    return Err(io::Error::other("catalog shard identity mismatch"));
-                }
-                let index = decode_pack_shard(&bytes, reference.prefix, reference.entries)?;
-                self.mark_index_payloads(&index, retained);
-                shards.packs.insert(*reference);
-            }
-            for reference in &base.map.manifests {
-                if shards.manifests.contains(reference) {
-                    continue;
-                }
-                let bytes = self.load_catalog_shard(*reference).await?;
-                if bytes.len() as u64 != reference.encoded_bytes {
-                    return Err(io::Error::other("catalog shard identity mismatch"));
-                }
-                for blob in list_manifest_shard(&bytes, reference.prefix)? {
-                    self.mark_manifest_paths(blob, retained);
-                }
-                shards.manifests.insert(*reference);
-            }
-        }
-        for reference in loaded.lazy.run_refs.values() {
-            let run = self.load_catalog_run(reference.clone()).await?;
-            self.mark_index_payloads(&decode_index_delta(&run.delta)?.patch, retained);
-        }
-        Ok(())
-    }
-
-    async fn delete_retired_payload(
-        &self,
-        path: &Path,
-        mark: Option<&PayloadPinMark>,
-    ) -> io::Result<bool> {
-        if let Some(mark) = mark {
-            if mark.retained.contains(path) {
-                return Ok(false);
-            }
-            self.delete_catalog_batch(vec![path.clone()], Some(&mark.ledger))
-                .await?;
-        } else {
-            delete_object(&self.object_store, path).await?;
-        }
-        Ok(true)
-    }
-
-    async fn finish_collection_inner(
-        &self,
-        force_reclaim: bool,
-        mark: Option<&PayloadPinMark>,
-    ) -> io::Result<()> {
-        if (self.index_dirty.load(Ordering::Acquire)
-            || self.catalog_prepared.load(Ordering::Acquire))
-            && mark.is_none_or(|mark| mark.ledger.inventory.logical_prune.is_some())
-        {
-            return Err(io::Error::other(
-                "cannot delete retired representations before catalog publication",
-            ));
-        }
-        match self.reclaim_payloads(force_reclaim, mark).await {
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|error| error.is::<CatalogPinsChanged>()) =>
-            {
-                // Earlier batches have settled. Keep the remaining paths for
-                // a fresh mark next pass, allowing this collector to finish
-                // and release retired pin history in the meantime.
-                tracing::debug!("payload cleanup deferred after catalog pins changed");
-                Ok(())
-            }
-            result => result,
-        }
-    }
-
-    async fn reclaim_payloads(
-        &self,
-        force_reclaim: bool,
-        mark: Option<&PayloadPinMark>,
-    ) -> io::Result<()> {
-        let mut retired = RetirementCleanup {
-            ready: &self.published_retirements,
-            paths: std::mem::take(&mut *self.published_retirements.lock().unwrap()).into_iter(),
-            pending: Vec::new(),
-        };
-        // Check authoritative membership, not the mutable overlay of a newer
-        // writer. A content-addressed path may have become referenced again.
-        let catalog = if retired.paths.len() == 0 {
-            None
-        } else {
-            let root = self.index_catalog.lock().unwrap().root.clone();
-            match root {
-                Some(root) => {
-                    let bytes = encode_delta_catalog(&root)?;
-                    let view = PackedChunks::open_with_initial_catalog(
-                        self.object_store.clone(),
-                        self.base.clone(),
-                        u64::MAX,
-                        0,
-                        Some(&bytes),
-                        None,
-                    )
-                    .await?;
-                    view.ensure_catalog_runs_loaded().await?;
-                    Some(view)
-                }
-                None => None,
-            }
-        };
-        let mut tombstones = None;
-        // Use the same bounded, cancellation-safe deletion path as catalog
-        // cleanup. One claim and durable directory sync group covers a batch;
-        // repeating those steps for every retired file dominates small GCs.
-        while retired.next_batch() {
-            let mut deletes = Vec::new();
-            let mut retained = Vec::new();
-            for path in &retired.pending {
-                if let Some(catalog) = &catalog
-                    && catalog
-                        .catalog_references_retirement(path, &mut tombstones)
-                        .await?
-                {
-                    // A later committed catalog owns this path again. A future
-                    // removal will publish its own retirement candidate.
-                } else if mark.is_some_and(|mark| mark.retained.contains(path)) {
-                    retained.push(path.clone());
-                } else {
-                    deletes.push(path.clone());
-                }
-            }
-            if !deletes.is_empty() {
-                self.delete_catalog_batch(deletes, mark.map(|mark| &mark.ledger))
-                    .await?;
-            }
-            retired.finish_batch(retained);
-        }
-        drop(retired);
-        // Orphan discovery still reads the mutable index. Unlike published
-        // retirement batches, it must wait for pending publication to settle.
-        if self.index_dirty.load(Ordering::Acquire) || self.catalog_prepared.load(Ordering::Acquire)
-        {
-            return Ok(());
-        }
-        if force_reclaim && self.uses_state_catalog() {
-            self.reclaim_retired_packs(mark).await?;
-        }
-        if self.uses_state_catalog() && (force_reclaim || self.local_durability.is_some()) {
-            self.reclaim_unpublished_payloads(mark).await?;
-            self.reclaim_sidecars(mark).await?;
-        }
-        Ok(())
-    }
-
-    async fn catalog_references_retirement(
-        &self,
-        path: &Path,
-        tombstones: &mut Option<HashSet<Digest>>,
-    ) -> io::Result<bool> {
-        let relative = path
-            .as_ref()
-            .strip_prefix(self.base.as_ref())
-            .unwrap_or(path.as_ref());
-        let kind = relative
-            .trim_start_matches('/')
-            .split('/')
-            .next()
-            .unwrap_or("");
-        let digest = digest_from_location(path)?;
-        match kind {
-            PACKS_KIND => self.catalog_contains_pack(PackId::new(digest)).await,
-            "blobs" => self.catalog_contains_manifest(BlobId::new(digest)).await,
-            "bao" => Ok(self.catalog_contains_manifest(BlobId::new(digest)).await?
-                || self.location(&ChunkId::new(digest)).await?.is_some()),
-            TOMBSTONES_KIND => {
-                if tombstones.is_none() {
-                    let (mut records, lazy) = self
-                        .materialized_catalog(|index, lazy| {
-                            let records: HashSet<_> = index
-                                .tombstone_records
-                                .values()
-                                .flatten()
-                                .copied()
-                                .collect();
-                            (records, lazy.clone())
-                        })
-                        .await?;
-                    #[cfg(test)]
-                    self.pause_catalog_read().await;
-                    if let Some(base) = lazy.base {
-                        for reference in &base.map.packs {
-                            let bytes = self.load_catalog_shard(*reference).await?;
-                            let index =
-                                decode_pack_shard(&bytes, reference.prefix, reference.entries)?;
-                            for (pack, references) in index.tombstone_records {
-                                if !lazy.changed_packs.contains(&pack) {
-                                    records.extend(references);
-                                }
-                            }
-                        }
-                    }
-                    *tombstones = Some(records);
-                }
-                Ok(tombstones.as_ref().unwrap().contains(&digest))
-            }
-            _ => Err(io::Error::other("unknown retired payload kind")),
-        }
-    }
-
-    /// Exclusive collection also removes uploads abandoned before any catalog
-    /// commit. Never import those objects into the authoritative read catalog.
-    async fn reclaim_unpublished_payloads(&self, mark: Option<&PayloadPinMark>) -> io::Result<()> {
-        self.ensure_catalog_runs_loaded().await?;
-        let mut deletes = Vec::new();
-        for kind in [PACKS_KIND, "blobs", "bao"] {
-            let prefix = kind_prefix(&self.base, kind);
-            self.read_counters
-                .list_requests
-                .fetch_add(1, Ordering::Relaxed);
-            let mut objects = self.object_store.list(Some(&prefix));
-            while let Some(object) = objects.try_next().await.map_err(io::Error::other)? {
-                let Ok(digest) = digest_from_location(&object.location) else {
-                    continue;
-                };
-                let retained = if kind == PACKS_KIND {
-                    self.catalog_contains_pack(PackId::new(digest)).await?
-                } else {
-                    self.catalog_contains_manifest(BlobId::new(digest)).await?
-                        || (kind == "bao" && self.location(&ChunkId::new(digest)).await?.is_some())
-                };
-                if !retained && mark.is_none_or(|mark| !mark.retained.contains(&object.location)) {
-                    deletes.push(object.location);
-                    if deletes.len() == PAYLOAD_DELETE_BATCH {
-                        self.delete_catalog_batch(
-                            std::mem::take(&mut deletes),
-                            mark.map(|mark| &mark.ledger),
-                        )
-                        .await?;
-                    }
-                }
-            }
-        }
-        if !deletes.is_empty() {
-            self.delete_catalog_batch(deletes, mark.map(|mark| &mark.ledger))
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn catalog_contains_manifest(&self, digest: BlobId) -> io::Result<bool> {
-        let lazy = self
-            .materialized_catalog(|index, lazy| {
-                (!index.manifests.contains(&digest)).then(|| lazy.clone())
-            })
-            .await?;
-        let Some(lazy) = lazy else {
-            return Ok(true);
-        };
-        #[cfg(test)]
-        self.pause_catalog_read().await;
-        if lazy.removed_manifests.contains(&digest) {
-            return Ok(false);
-        }
-        let Some(base) = lazy.base else {
-            return Ok(false);
-        };
-        let prefix = digest_prefix(digest.as_digest(), base.map.shard_bits)?;
-        let Ok(at) = base
-            .map
-            .manifests
-            .binary_search_by_key(&prefix, |shard| shard.prefix)
-        else {
-            return Ok(false);
-        };
-        let bytes = self.load_catalog_shard(base.map.manifests[at]).await?;
-        manifest_shard_contains(&bytes, prefix, &digest)
-    }
-
-    /// Replay durable replacement records after a collector died between its
-    /// catalog commit and deletion. Exact current catalog membership, not the
-    /// existence of a replacement marker, determines whether deletion is safe.
-    async fn reclaim_retired_packs(&self, mark: Option<&PayloadPinMark>) -> io::Result<()> {
-        self.ensure_catalog_runs_loaded().await?;
-        let mut deletes = Vec::new();
-        let prefix = kind_prefix(&self.base, REPLACEMENTS_KIND);
-        self.read_counters
-            .list_requests
-            .fetch_add(1, Ordering::Relaxed);
-        let mut markers = self.object_store.list(Some(&prefix));
-        while let Some(marker) = markers.try_next().await.map_err(io::Error::other)? {
-            let expected = digest_from_location(&marker.location)?;
-            let maximum = (8 + DIGEST_LEN * 2 + 1) as u64;
-            if marker.size > maximum {
-                return Err(io::Error::other("oversized pack replacement record"));
-            }
-            let bytes = self
-                .object_store
-                .get_range(&marker.location, 0..marker.size)
-                .await
-                .map_err(io::Error::other)?;
-            if Digest::from(blake3::hash(&bytes)) != expected {
-                return Err(io::Error::other("pack replacement identity mismatch"));
-            }
-            let (old, _) = decode_replacement(&bytes)?;
-            if !self.catalog_contains_pack(old).await? {
-                self.read_counters
-                    .gc_pack_delete_requests
-                    .fetch_add(1, Ordering::Relaxed);
-                let path = pack_path(&self.base, &old);
-                if mark.is_none_or(|mark| !mark.retained.contains(&path)) {
-                    deletes.push(path);
-                    if deletes.len() == PAYLOAD_DELETE_BATCH {
-                        self.delete_catalog_batch(
-                            std::mem::take(&mut deletes),
-                            mark.map(|mark| &mark.ledger),
-                        )
-                        .await?;
-                    }
-                }
-            }
-        }
-        if !deletes.is_empty() {
-            self.delete_catalog_batch(deletes, mark.map(|mark| &mark.ledger))
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn catalog_contains_pack(&self, pack: PackId) -> io::Result<bool> {
-        let lazy = self
-            .materialized_catalog(|index, lazy| {
-                (!index.packs.contains_key(&pack)).then(|| lazy.clone())
-            })
-            .await?;
-        let Some(lazy) = lazy else {
-            return Ok(true);
-        };
-        #[cfg(test)]
-        self.pause_catalog_read().await;
-        if lazy.changed_packs.contains(&pack) {
-            return Ok(false);
-        }
-        let Some(base) = lazy.base else {
-            return Ok(false);
-        };
-        let prefix = digest_prefix(pack.as_digest(), base.map.shard_bits)?;
-        let Ok(at) = base
-            .map
-            .packs
-            .binary_search_by_key(&prefix, |shard| shard.prefix)
-        else {
-            return Ok(false);
-        };
-        let reference = base.map.packs[at];
-        let bytes = self.load_catalog_shard(reference).await?;
-        Ok(decode_pack_shard(&bytes, prefix, reference.entries)?
-            .packs
-            .contains_key(&pack))
     }
 
     /// Reconstruct the exact catalog committed beside one logical state
@@ -2716,671 +1925,54 @@ impl PackedChunks {
         Ok(())
     }
 
-    /// Prepare an owned durable candidate. Its completion owns both the exact
-    /// changes captured here and the staging leases active at preparation.
-    pub(crate) async fn prepare_catalog(self: &Arc<Self>) -> io::Result<super::PreparedCatalog> {
-        let pins = self.pins.capture();
-        let prepared = match self.prepare_catalog_parts().await? {
-            None => super::PreparedCatalog::unchanged(),
-            Some((state, catalog)) => {
-                let packed = self.clone();
-                let parent = state.parent;
-                let mut prepared = super::PreparedCatalog::new(Some(catalog), move |outcome| {
-                    packed
-                        .resolve_prepared_catalog(state, outcome)
-                        .map_err(Into::into)
-                });
-                prepared.parent = parent;
-                prepared
-            }
-        };
-        Ok(prepared.with_protection(pins))
-    }
-
-    // Legacy test adapter for fixtures that explicitly exercise intermediate
-    // preparation state. Production candidates own this state in their handle.
-    #[cfg(test)]
-    pub(crate) async fn prepare_state_catalog(self: &Arc<Self>) -> io::Result<Option<Vec<u8>>> {
-        let Some((prepared, catalog)) = self.prepare_catalog_parts().await? else {
-            return Ok(None);
-        };
-        *self.prepared_index_catalog.lock().unwrap() = Some(prepared);
-        Ok(Some(catalog))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn finish_state_catalog(
-        self: &Arc<Self>,
-        outcome: CatalogOutcome,
-    ) -> io::Result<()> {
-        let Some(prepared) = self.prepared_index_catalog.lock().unwrap().take() else {
-            return Ok(());
-        };
-        self.resolve_prepared_catalog(prepared, outcome)
-    }
-
-    fn resolve_prepared_catalog(
-        self: &Arc<Self>,
-        prepared: PreparedIndexCatalog,
-        outcome: CatalogOutcome,
-    ) -> io::Result<()> {
-        let mut transition = self.catalog_transition.lock().unwrap();
-        let install_state = transition
-            .take()
-            .map_or(PreparedCatalogInstallState::Eligible, |replay| {
-                replay.install_state
-            });
-        let result = self.finish_prepared_catalog(prepared, outcome, install_state);
-        self.catalog_prepared.store(false, Ordering::Release);
-        result
-    }
-
-    #[tracing::instrument(name = "blob.pack_index.prepare", level = "debug", skip_all)]
-    async fn prepare_catalog_parts(
-        self: &Arc<Self>,
-    ) -> io::Result<Option<(PreparedIndexCatalog, Vec<u8>)>> {
-        let _flush = self.flush_lock.lock().await;
-        self.flush_locked().await?;
-        let _checkpoint = self.checkpoint_lock.lock().await;
-        if self.catalog_prepared.load(Ordering::Acquire) {
-            return Err(io::Error::other(
-                "a pack catalog state commit is already prepared",
-            ));
-        }
-        let retry = {
-            let mut background = self.background_catalog_rebase.lock().unwrap();
-            match &mut background.job {
-                Some(job) => {
-                    match std::mem::replace(&mut job.phase, CatalogBackgroundRebasePhase::Building)
-                    {
-                        CatalogBackgroundRebasePhase::Failed(snapshot) => Some(*snapshot),
-                        phase => {
-                            job.phase = phase;
-                            None
-                        }
-                    }
-                }
-                None => None,
-            }
-        };
-        let retry_started = retry.is_some();
-        if let Some(retry) = retry {
-            self.queue_catalog_rebase(retry);
-        }
-        let dirty = self.index_dirty.swap(false, Ordering::AcqRel);
-        if !dirty {
-            return Ok(None);
-        }
-        if retry_started
-            && self.pending_catalog.lock().unwrap().is_empty()
-            && !self.has_pending_sidecars()
-        {
-            return Ok(None);
-        }
-        let (
-            previous,
-            candidate,
-            mutations,
-            lazy,
-            delta,
-            mut background_start,
-            mut background_install,
-        ) = loop {
-            let previous = self.index_catalog.lock().unwrap().clone();
-            let captured = {
-                // Preserve transition -> index -> mutations -> background lock
-                // order so mutations cannot fall between a rebase snapshot
-                // and installing the job that tracks its follow-ups.
-                let mut transition = self.catalog_transition.lock().unwrap();
-                let index = self.index.read().unwrap();
-                let mut pending = self.pending_catalog.lock().unwrap();
-                let lazy = self.lazy_catalog.read().unwrap().clone();
-                let candidate = self.publication_snapshot(&index);
-                let mutations = std::mem::take(&mut *pending);
-                let delta = if mutations.is_empty() {
-                    None
-                } else {
-                    match encode_index_mutations(&candidate, &mutations) {
-                        Ok(delta) => Some(delta),
-                        Err(error) => {
-                            pending.prepend(mutations);
-                            self.index_dirty.store(true, Ordering::Release);
-                            return Err(error);
-                        }
-                    }
-                };
-                let mut background = self.background_catalog_rebase.lock().unwrap();
-                let ready = background
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| matches!(job.phase, CatalogBackgroundRebasePhase::Ready(_)));
-                let needs_materialized_runs = !lazy.run_refs.is_empty()
-                    && !ready
-                    && match delta.as_deref() {
-                        Some(delta) => previous.root.as_ref().is_none_or(|root| {
-                            background.job.is_none()
-                                && self.catalog_rebase_due(root, delta)
-                                && (self.local_durability.is_some()
-                                    || !matches!(root.base, CatalogBase::Sharded { .. }))
-                        }),
-                        None => true,
-                    };
-                if needs_materialized_runs {
-                    // Restore before releasing index: concurrent materialization
-                    // must never see neither pending ownership nor replay.
-                    pending.prepend(mutations);
-                    None
-                } else {
-                    *transition = Some(PreparedCatalogReplay {
-                        // Builders reject generation overflow before releasing checkpoint.
-                        generation: previous.generation.saturating_add(1),
-                        delta: delta.clone(),
-                        install_state: PreparedCatalogInstallState::Eligible,
-                    });
-                    let mut background_start = None;
-                    let mut background_install = None;
-                    // Local rebases stay within the mutation's filesystem
-                    // lease so exclusive catalog reclamation cannot overtake
-                    // a background task. Remote rebases remain asynchronous.
-                    if let Some(job) = &background.job
-                        && let CatalogBackgroundRebasePhase::Ready(base) = &job.phase
-                    {
-                        background_install = Some(PreparedCatalogRebaseInstall {
-                            id: job.id,
-                            base: base.clone(),
-                            candidate: candidate.clone(),
-                            mutations: job.followups.clone(),
-                        });
-                    } else if self.local_durability.is_none()
-                        && background.job.is_none()
-                        && delta.as_deref().is_some_and(|delta| {
-                            previous
-                                .root
-                                .as_ref()
-                                .is_some_and(|root| self.catalog_rebase_due(root, delta))
-                        })
-                    {
-                        background.next_id = background.next_id.wrapping_add(1).max(1);
-                        let id = background.next_id;
-                        background.job = Some(CatalogBackgroundRebase {
-                            id,
-                            phase: CatalogBackgroundRebasePhase::Armed,
-                            followups: IndexMutations::default(),
-                        });
-                        background_start = Some(CatalogRebaseSnapshot {
-                            id,
-                            candidate: candidate.clone(),
-                            lazy: lazy.clone(),
-                            root: None,
-                            base: None,
-                        });
-                    }
-                    Some((
-                        candidate,
-                        mutations,
-                        lazy,
-                        delta,
-                        background_start,
-                        background_install,
-                    ))
-                }
-            };
-            if let Some((candidate, mutations, lazy, delta, background_start, background_install)) =
-                captured
-            {
-                break (
-                    previous,
-                    candidate,
-                    mutations,
-                    lazy,
-                    delta,
-                    background_start,
-                    background_install,
-                );
-            }
-
-            // The captured mutations were removed before deciding that a
-            // run carry or rebase needs a complete snapshot. Put them back
-            // before asynchronous run loading so concurrent changes are
-            // replayed together by ensure_catalog_runs_loaded().
-            self.index_dirty.store(true, Ordering::Release);
-            self.ensure_catalog_runs_loaded().await?;
-        };
-        let mut preparation = CatalogPreparation {
-            packed: self,
-            changes: Some(mutations),
-            background_start: background_start.as_ref().map(|start| start.id),
-            replay_cleanup: ReplayCleanup::ClearOnRollback,
-        };
-        #[cfg(test)]
-        {
-            let hook = self.catalog_prepare_hook.lock().unwrap().take();
-            if let Some(hook) = hook {
-                let _ = hook.reached.send(());
-                let _ = hook.resume.await;
-            }
-        }
-        #[cfg(test)]
-        let build_started = Instant::now();
-        let built = match &mut background_install {
-            Some(install) => {
-                match self
-                    .build_background_rebase_catalog(
-                        &candidate,
-                        &install.mutations,
-                        &previous,
-                        &install.base,
-                    )
-                    .await
-                {
-                    Ok((witness, catalog, installed)) => {
-                        install.base = installed;
-                        Ok((witness, catalog))
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            None => {
-                self.build_index_catalog(
-                    &candidate,
-                    delta.as_deref(),
-                    false,
-                    self.local_durability.is_some(),
-                    &previous,
-                    &lazy,
-                )
-                .await
-            }
-        };
-        #[cfg(test)]
-        self.record_index_build(build_started);
-        let (mut witness, _catalog) = match built {
-            Ok(built) => built,
-            Err(error) => {
-                return Err(io::Error::other(error));
-            }
-        };
-        let (sidecar_root, sidecars) = self
-            .prepare_sidecars(previous.root.as_ref().and_then(|root| root.sidecars))
-            .await?;
-        let root = witness
-            .root
-            .as_mut()
-            .ok_or_else(|| io::Error::other("missing prepared catalog root"))?;
-        root.sidecars = sidecar_root;
-        let catalog = encode_delta_catalog(root)?;
-        witness.pointer_digest = Some(blake3::hash(&catalog).into());
-        if let Some(start) = &mut background_start
-            && let Some(root) = &witness.root
-            && matches!(root.base, CatalogBase::Sharded { .. })
-        {
-            start.root = Some(root.clone());
-            start.base = witness.prepared_map.clone().or_else(|| lazy.base.clone());
-        }
-        let catalog = if self.local_durability.is_some() {
-            let descriptor = self.externalize_state_catalog(&catalog).await?;
-            witness.external = external::ExternalCatalog::decode(&descriptor)?;
-            Bytes::from(descriptor)
-        } else {
-            catalog
-        };
-        witness.version = None;
-        let prepared = PreparedIndexCatalog {
-            parent: previous
-                .external
-                .map(|r| Digest::from(blake3::hash(&r.encode())))
-                .or(previous.pointer_digest),
-            sidecars,
-            changes: preparation
-                .changes
-                .take()
-                .expect("prepared catalog owns its mutations"),
-            witness,
-            background_start,
-            background_install,
-        };
-        self.catalog_prepared.store(true, Ordering::Release);
-        Ok(Some((prepared, catalog.to_vec())))
-    }
-
-    fn finish_prepared_catalog(
-        self: &Arc<Self>,
-        prepared: PreparedIndexCatalog,
-        outcome: CatalogOutcome,
-        install_state: PreparedCatalogInstallState,
-    ) -> io::Result<()> {
-        if outcome == CatalogOutcome::Aborted {
-            self.pending_catalog
-                .lock()
-                .unwrap()
-                .prepend(prepared.changes);
-            if let Some(start) = &prepared.background_start {
-                let mut background = self.background_catalog_rebase.lock().unwrap();
-                if background
-                    .job
-                    .as_ref()
-                    .is_some_and(|job| job.id == start.id)
-                {
-                    background.job = None;
-                }
-            }
-            self.index_dirty.store(true, Ordering::Release);
-            return Ok(());
-        }
-
-        if !matches!(install_state, PreparedCatalogInstallState::Eligible) {
-            // Metadata acknowledged this batch. Never put its changes back
-            // into pending, even when a reader observed the commit first.
-            self.finish_sidecars(prepared.sidecars);
-            self.published_retirements
-                .lock()
-                .unwrap()
-                .extend(prepared.changes.retirements);
-            if let PreparedCatalogInstallState::Successor(synchronized) = install_state {
-                let (mut index, mut lazy) = *synchronized;
-                let mut current = self.index.write().unwrap();
-                let pending = self.pending_catalog.lock().unwrap();
-                if !pending.is_empty() {
-                    let delta = encode_index_mutations(&current, &pending)?;
-                    let decoded = decode_index_delta(&delta)?;
-                    lazy.apply(&decoded);
-                    apply_decoded_index_delta(&mut index, decoded);
-                }
-                *current = index;
-                *self.lazy_catalog.write().unwrap() = lazy;
-            }
-            return Ok(());
-        }
-
-        let mut publication = CatalogPreparation {
-            packed: self,
-            changes: Some(prepared.changes),
-            background_start: None,
-            replay_cleanup: ReplayCleanup::LeaveUntouched,
-        };
-        let mut witness = prepared.witness;
-        if let Some(install) = prepared.background_install {
-            self.install_rebased_base_with_overlay(
-                install.base,
-                &install.candidate,
-                &install.mutations,
-            )?;
-            let mut background = self.background_catalog_rebase.lock().unwrap();
-            if background
-                .job
-                .as_ref()
-                .is_some_and(|job| job.id == install.id)
-            {
-                background.job = None;
-            }
-        } else if let Some(base) = witness.prepared_rebase.take() {
-            self.install_rebased_base(base)?;
-        } else if let Some(base) = witness.prepared_map.take()
-            && let Some(current) = &mut self.lazy_catalog.write().unwrap().base
-        {
-            *current = base;
-        }
-        if let Some(root) = &witness.root {
-            self.refresh_lazy_catalog_root(root)?;
-        }
-        *self.index_catalog.lock().unwrap() = witness;
-        self.finish_sidecars(prepared.sidecars);
-        self.published_retirements
-            .lock()
-            .unwrap()
-            .extend(publication.changes.take().unwrap().retirements);
-        if let Some(start) = prepared.background_start {
-            let start_now = {
-                let mut background = self.background_catalog_rebase.lock().unwrap();
-                if let Some(job) = &mut background.job
-                    && job.id == start.id
-                    && matches!(job.phase, CatalogBackgroundRebasePhase::Armed)
-                {
-                    job.phase = CatalogBackgroundRebasePhase::Building;
-                    true
-                } else {
-                    false
-                }
-            };
-            if start_now {
-                self.queue_catalog_rebase(start);
-            }
-        }
-        Ok(())
-    }
-
-    /// Make the in-process lazy overlay match a root that has just become
-    /// authoritative. Sharded maps own the potentially large routing bytes;
-    /// the root retains only authenticated references to them.
-    fn refresh_lazy_catalog_root(&self, root: &DeltaCatalog) -> io::Result<()> {
-        let mut lazy = self.lazy_catalog.write().unwrap();
-        let Some(base) = &lazy.base else {
-            lazy.run_refs.clear();
-            lazy.root_deltas.clear();
-            return Ok(());
-        };
-        let mut references = root.runs.clone();
-        for reference in references.values_mut() {
-            let Some(query) = reference.query.as_mut() else {
-                continue;
-            };
-            if query.routing.is_empty() {
-                query.routing = base
-                    .map
-                    .run_routing
-                    .get(&reference.digest)
-                    .cloned()
-                    .ok_or_else(|| {
-                        io::Error::other("sharded catalog map is missing run routing")
-                    })?;
-            }
-            decode_catalog_run_routing(query)?;
-        }
-        lazy.run_refs = references;
-        lazy.root_deltas = root.deltas.clone();
-        Ok(())
-    }
-
-    fn queue_catalog_rebase(&self, start: CatalogRebaseSnapshot) {
-        self.background_catalog_rebase.lock().unwrap().pending = Some(start);
-    }
-
-    pub(super) fn take_catalog_maintenance(self: &Arc<Self>) -> Option<super::CatalogMaintenance> {
-        let start = self
-            .background_catalog_rebase
-            .lock()
-            .unwrap()
-            .pending
-            .take()?;
-        let id = start.id;
-        let packed = self.clone();
-        let cleanup = self.clone();
-        Some(super::CatalogMaintenance::new(
-            async move {
-                packed
-                    .build_queued_catalog_rebase(start)
-                    .await
-                    .map_err(Into::into)
-            },
-            move || {
-                let mut background = cleanup.background_catalog_rebase.lock().unwrap();
-                if background.job.as_ref().is_some_and(|job| job.id == id) {
-                    background.job = None;
-                }
-            },
-        ))
-    }
-
-    async fn build_queued_catalog_rebase(&self, start: CatalogRebaseSnapshot) -> io::Result<()> {
-        let result = match (&start.root, &start.base) {
-            (Some(root), Some(base)) => self.rebase_catalog_shards_streaming(root, base).await,
-            _ => {
-                self.rebase_catalog_shards(&start.candidate, &start.lazy)
-                    .await
-            }
-        };
-        let mut background = self.background_catalog_rebase.lock().unwrap();
-        let Some(job) = &mut background.job else {
-            return Ok(());
-        };
-        if job.id != start.id || !matches!(job.phase, CatalogBackgroundRebasePhase::Building) {
-            return Ok(());
-        }
-        match result {
-            Ok(base) => job.phase = CatalogBackgroundRebasePhase::Ready(base),
-            Err(error) => {
-                job.phase = CatalogBackgroundRebasePhase::Failed(Box::new(start));
-                self.index_dirty.store(true, Ordering::Release);
-                return Err(io::Error::other(format!(
-                    "background catalog rebase failed: {error}"
-                )));
-            }
-        }
-        self.index_dirty.store(true, Ordering::Release);
-        Ok(())
-    }
-
-    fn install_rebased_base_with_overlay(
-        &self,
-        base: ShardedIndexBase,
-        candidate: &Index,
-        committed: &IndexMutations,
-    ) -> io::Result<()> {
-        let mut overlay = Index {
-            manifests_complete: true,
-            ..Index::default()
-        };
-        let mut lazy = LazyCatalogOverlay {
-            base: Some(base),
-            ..LazyCatalogOverlay::default()
-        };
-        if !committed.is_empty() {
-            let delta = encode_index_mutations(candidate, committed)?;
-            let decoded = decode_index_delta(&delta)?;
-            lazy.apply(&decoded);
-            apply_decoded_index_delta(&mut overlay, decoded);
-        }
-        let mut current = self.index.write().unwrap();
-        let pending = self.pending_catalog.lock().unwrap();
-        if !pending.is_empty() {
-            let delta = encode_index_mutations(&current, &pending)?;
-            let decoded = decode_index_delta(&delta)?;
-            lazy.apply(&decoded);
-            apply_decoded_index_delta(&mut overlay, decoded);
-        }
-        *current = overlay;
-        *self.lazy_catalog.write().unwrap() = lazy;
-        self.catalog_run_indexes.lock().unwrap().clear();
-        Ok(())
-    }
-
-    fn install_rebased_base(&self, base: ShardedIndexBase) -> io::Result<()> {
-        let mut current = self.index.write().unwrap();
-        let pending = self.pending_catalog.lock().unwrap();
-        let mut overlay = Index {
-            manifests_complete: true,
-            ..Index::default()
-        };
-        let mut lazy = LazyCatalogOverlay {
-            base: Some(base),
-            ..LazyCatalogOverlay::default()
-        };
-        if !pending.is_empty() {
-            let delta = encode_index_mutations(&current, &pending)?;
-            let decoded = decode_index_delta(&delta)?;
-            lazy.apply(&decoded);
-            apply_decoded_index_delta(&mut overlay, decoded);
-        }
-        *current = overlay;
-        *self.lazy_catalog.write().unwrap() = lazy;
-        self.catalog_run_indexes.lock().unwrap().clear();
-        Ok(())
-    }
-
-    async fn flush_locked(&self) -> io::Result<()> {
+    async fn flush_locked(&self, writer: &mut staging::Writer<'_>) -> io::Result<()> {
         self.flush_sidecars().await?;
-        let batch = {
-            let mut staging = self.staging.lock().await;
-            if staging.is_empty() {
-                return Ok(());
-            }
-            let batch = Arc::new(std::mem::take(&mut *staging));
-            #[cfg(test)]
-            self.pause_at_flush_handoff().await;
-            // Install before releasing `staging` so readers never observe the
-            // batch in neither place.
-            *self.inflight.lock().await = Some(Arc::clone(&batch));
-            batch
+        #[cfg(test)]
+        self.pause_at_flush_handoff().await;
+        let Some(sealed) = writer.seal()? else {
+            return Ok(());
         };
-        let result = match seal(&batch) {
-            Ok(sealed) => put_object(
-                &self.object_store,
-                &pack_path(&self.base, &sealed.id),
-                sealed.bytes.clone(),
-                true,
-            )
-            .await
-            .map_err(io::Error::other)
-            .map(|()| sealed),
-            Err(error) => Err(error),
+        put_object(
+            &self.object_store,
+            &pack_path(&self.base, &sealed.id),
+            sealed.bytes.clone(),
+            true,
+        )
+        .await
+        .map_err(io::Error::other)?;
+
+        // Cache independent frames so reads share one budget regardless of
+        // whether the bytes came from publication or a remote fetch.
+        let evictions = {
+            let mut cache = self.fetch.cache.lock().unwrap();
+            sealed
+                .entries
+                .iter()
+                .map(|entry| {
+                    let start = entry.offset as usize;
+                    cache.insert(
+                        entry.digest,
+                        &sealed.bytes[start..start + entry.framed_len as usize],
+                    )
+                })
+                .sum()
         };
-        drop(batch);
-        match result {
-            Ok(sealed) => {
-                // Cache independent frames so reads share one budget regardless of
-                // whether the bytes came from publication or a remote fetch.
-                let evictions = {
-                    let mut cache = self.fetch.cache.lock().unwrap();
-                    sealed
-                        .entries
-                        .iter()
-                        .map(|entry| {
-                            let start = entry.offset as usize;
-                            cache.insert(
-                                entry.digest,
-                                &sealed.bytes[start..start + entry.framed_len as usize],
-                            )
-                        })
-                        .sum()
-                };
-                self.read_counters
-                    .cache_evictions
-                    .fetch_add(evictions, Ordering::Relaxed);
-                {
-                    let mut index = self.index.write().unwrap();
-                    // In the authoritative state catalog a new publication can
-                    // deliberately reintroduce identical, previously retired bytes.
-                    if self.uses_state_catalog() {
-                        index.superseded.remove(&sealed.id);
-                    }
-                    index.add_pack(sealed.id, sealed.bytes.len() as u64, sealed.entries);
-                    self.record_pack_mutation(sealed.id);
-                    self.index_dirty.store(true, Ordering::Release);
-                }
-                // The pack is indexed above, so clearing here leaves no gap.
-                *self.inflight.lock().await = None;
-                Ok(())
+        self.read_counters
+            .cache_evictions
+            .fetch_add(evictions, Ordering::Relaxed);
+        {
+            let mut index = self.index.write().unwrap();
+            // In the authoritative state catalog a new publication can
+            // deliberately reintroduce identical, previously retired bytes.
+            if self.uses_state_catalog() {
+                index.superseded.remove(&sealed.id);
             }
-            Err(error) => {
-                let mut staging = self.staging.lock().await;
-                let failed = self.inflight.lock().await.take().expect("inflight batch");
-                let failed = Arc::try_unwrap(failed).unwrap_or_else(|shared| Batch::clone(&shared));
-                let staging = &mut *staging;
-                let mut chunks: Vec<_> = failed
-                    .chunks
-                    .into_iter()
-                    .filter(|(meta, _)| staging.digests.insert(meta.digest))
-                    .collect();
-                chunks.append(&mut staging.chunks);
-                staging.chunks = chunks;
-                staging.bytes = staging
-                    .chunks
-                    .iter()
-                    .map(|(_, bytes)| bytes.len() as u64)
-                    .sum();
-                Err(error)
-            }
+            index.add_pack(sealed.id, sealed.bytes.len() as u64, sealed.entries);
+            self.record_pack_mutation(sealed.id);
+            self.index_dirty.store(true, Ordering::Release);
         }
+        writer.indexed();
+        Ok(())
     }
 
     pub(crate) fn list(&self) -> BoxStream<'_, io::Result<ChunkId>> {
@@ -4158,29 +2750,6 @@ impl PackedChunks {
         }
     }
 
-    async fn is_staged(&self, digest: &ChunkId) -> bool {
-        let staging = self.staging.lock().await;
-        staging.digests.contains(digest)
-            || self
-                .inflight
-                .lock()
-                .await
-                .as_ref()
-                .is_some_and(|batch| batch.digests.contains(digest))
-    }
-
-    async fn staged(&self, digest: &ChunkId) -> Option<(u64, Bytes)> {
-        let staging = self.staging.lock().await;
-        if let Some(found) = staging.get(digest) {
-            return Some(found);
-        }
-        self.inflight
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|batch| batch.get(digest))
-    }
-
     async fn read_location(&self, digest: ChunkId, location: Location) -> io::Result<Bytes> {
         self.reader().read_location(digest, location).await
     }
@@ -4480,1793 +3049,6 @@ impl PackedChunks {
             .await
     }
 
-    #[cfg(test)]
-    fn record_index_build(&self, started: Instant) {
-        self.read_counters.index_build_nanos.fetch_add(
-            started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        self.read_counters
-            .index_build_calls
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn publication_snapshot(&self, index: &Index) -> Index {
-        #[cfg(test)]
-        let started = Instant::now();
-        let snapshot = index.clone();
-        #[cfg(test)]
-        {
-            self.read_counters.index_snapshot_nanos.fetch_add(
-                started.elapsed().as_nanos().try_into().unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-            let accounting = Instant::now();
-            // Count the payload the snapshot shares, separately from clone
-            // timing. Collections are shared copy-on-write, so this is the
-            // state a snapshot keeps alive, not bytes copied per snapshot. It
-            // is a lower bound, not a claim about exact allocator consumption.
-            let bytes = std::mem::size_of_val(index.chunks.base.as_slice())
-                + std::mem::size_of_val(index.chunks.fanout.as_ref())
-                + index.chunks.overlay.len() * std::mem::size_of::<(ChunkId, Location)>()
-                + index.chunks.overlay_duplicates.len()
-                    * std::mem::size_of::<(ChunkId, Vec<Location>)>()
-                + index
-                    .chunks
-                    .overlay_duplicates
-                    .values()
-                    .map(|v| std::mem::size_of_val(v.as_slice()))
-                    .sum::<usize>()
-                + index.packs.len() * std::mem::size_of::<(PackId, Vec<PackEntry>)>()
-                + index
-                    .packs
-                    .values()
-                    .map(|v| std::mem::size_of_val(v.as_slice()))
-                    .sum::<usize>()
-                + index.pack_lengths.len() * std::mem::size_of::<(PackId, u64)>()
-                + index.superseded.len() * std::mem::size_of::<PackId>()
-                + index.tombstoned.len() * std::mem::size_of::<(PackId, HashSet<ChunkId>)>()
-                + index
-                    .tombstoned
-                    .values()
-                    .map(|v| v.len() * std::mem::size_of::<ChunkId>())
-                    .sum::<usize>()
-                + index.tombstone_records.len() * std::mem::size_of::<(PackId, HashSet<Digest>)>()
-                + index
-                    .tombstone_records
-                    .values()
-                    .map(|v| v.len() * std::mem::size_of::<Digest>())
-                    .sum::<usize>()
-                + std::mem::size_of_val(index.manifests.base.as_slice())
-                + std::mem::size_of_val(index.manifests.fanout.as_ref())
-                + (index.manifests.overlay.len() + index.manifests.removed.len())
-                    * std::mem::size_of::<BlobId>();
-            self.read_counters
-                .index_snapshot_payload_bytes_lower_bound
-                .fetch_add(bytes as u64, Ordering::Relaxed);
-            self.read_counters
-                .index_snapshot_calls
-                .fetch_add(1, Ordering::Relaxed);
-            self.read_counters
-                .index_snapshot_accounting_nanos
-                .fetch_add(
-                    accounting
-                        .elapsed()
-                        .as_nanos()
-                        .try_into()
-                        .unwrap_or(u64::MAX),
-                    Ordering::Relaxed,
-                );
-        }
-        snapshot
-    }
-
-    #[tracing::instrument(
-        name = "blob.pack_index.publish",
-        skip_all,
-        fields(force = force)
-    )]
-    async fn publish_current_index(&self, force: bool) -> io::Result<()> {
-        let _checkpoint = self.checkpoint_lock.lock().await;
-        if !force && !self.index_dirty.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        // Hold the process-shared lock across snapshot selection, merge and
-        // pointer CAS. Waiting happens before taking pending mutations, so
-        // cancellation while waiting leaves all unpublished work intact.
-        let local_lock = match &self.local_durability {
-            Some(local) => Some(local.lock_catalog().await?),
-            None => None,
-        };
-        let dirty = self.index_dirty.swap(false, Ordering::AcqRel);
-        if !force && !dirty {
-            return Ok(());
-        }
-        if let Err(error) = self.ensure_catalog_runs_loaded().await {
-            self.index_dirty.store(dirty, Ordering::Release);
-            return Err(error);
-        }
-        // Every mutation takes the index lock before the mutation lock. Taking
-        // both here makes the snapshot and its exact change set indivisible.
-        let (mut candidate, mutations, mut lazy) = {
-            let index = self.index.read().unwrap();
-            let mut pending = self.pending_catalog.lock().unwrap();
-            let lazy = self.lazy_catalog.read().unwrap().clone();
-            (
-                self.publication_snapshot(&index),
-                std::mem::take(&mut *pending),
-                lazy,
-            )
-        };
-        let mut preparation = CatalogPreparation {
-            packed: self,
-            changes: Some(mutations),
-            background_start: None,
-            replay_cleanup: ReplayCleanup::LeaveUntouched,
-        };
-        let mutations = preparation.changes.as_ref().unwrap();
-        let delta = if mutations.is_empty() {
-            None
-        } else {
-            Some(encode_index_mutations(&candidate, mutations)?)
-        };
-        let mut witness = self.index_catalog.lock().unwrap().clone();
-        for _ in 0..MAX_INDEX_PUBLISH_ATTEMPTS {
-            match self
-                .publish_index_catalog(
-                    &candidate,
-                    delta.as_deref(),
-                    force,
-                    &witness,
-                    &lazy,
-                    local_lock.as_ref(),
-                )
-                .await
-            {
-                Ok(mut next) => {
-                    let rebased = next.prepared_rebase.take();
-                    let published_map = next.prepared_map.take();
-                    if let Some(base) = rebased {
-                        self.install_rebased_base(base)?;
-                        *self.index_catalog.lock().unwrap() = next;
-                        self.published_retirements
-                            .lock()
-                            .unwrap()
-                            .extend(preparation.changes.take().unwrap().retirements);
-                        return Ok(());
-                    }
-                    // Preserve mutations that landed after the snapshot while
-                    // also retaining unrelated state learned after contention.
-                    let mut current = self.index.write().unwrap();
-                    let pending = self.pending_catalog.lock().unwrap();
-                    if !pending.is_empty() {
-                        let pending_delta = encode_index_mutations(&current, &pending)?;
-                        let decoded = decode_index_delta(&pending_delta)?;
-                        lazy.apply(&decoded);
-                        apply_decoded_index_delta(&mut candidate, decoded);
-                    }
-                    if let (Some(current), Some(base)) = (&mut lazy.base, published_map) {
-                        *current = base;
-                    }
-                    *current = candidate;
-                    *self.lazy_catalog.write().unwrap() = lazy;
-                    *self.index_catalog.lock().unwrap() = next;
-                    self.published_retirements
-                        .lock()
-                        .unwrap()
-                        .extend(preparation.changes.take().unwrap().retirements);
-                    return Ok(());
-                }
-                Err(error) if index_publish_contended(&error) => {
-                    let loaded = self
-                        .load_authoritative_index_catalog(false)
-                        .await?
-                        .expect("catalog reuse is disabled during CAS retry");
-                    witness = loaded.witness;
-                    lazy = loaded.lazy;
-                    if let Some(mut latest) = loaded.index {
-                        if let Some(delta) = &delta {
-                            let decoded = decode_index_delta(delta)?;
-                            lazy.apply(&decoded);
-                            apply_decoded_index_delta(&mut latest, decoded);
-                        } else {
-                            latest.merge(candidate);
-                        }
-                        candidate = latest;
-                    } else {
-                        return Err(io::Error::other(
-                            "contended pack catalog could not be reconstructed",
-                        ));
-                    }
-                }
-                Err(error) => {
-                    return Err(io::Error::other(error));
-                }
-            }
-        }
-        Err(io::Error::other("pack index catalog remained contended"))
-    }
-
-    async fn publish_index_catalog(
-        &self,
-        candidate: &Index,
-        delta: Option<&[u8]>,
-        force: bool,
-        witness: &IndexCatalogWitness,
-        lazy: &LazyCatalogOverlay,
-        local_lock: Option<&LocalCatalogLock>,
-    ) -> Result<IndexCatalogWitness, object_store::Error> {
-        #[cfg(test)]
-        let build_started = Instant::now();
-        let (mut next, catalog) = self
-            .build_index_catalog(candidate, delta, force, true, witness, lazy)
-            .await?;
-        #[cfg(test)]
-        self.record_index_build(build_started);
-        self.read_counters
-            .index_put_requests
-            .fetch_add(1, Ordering::Relaxed);
-        self.read_counters
-            .index_put_bytes
-            .fetch_add(catalog.len() as u64, Ordering::Relaxed);
-        let mode = match &witness.version {
-            Some(version) => PutMode::Update(version.clone()),
-            None => PutMode::Create,
-        };
-        let catalog_path = self.base.clone().join(INDEX_POINTER_NAME);
-        let result = if let Some(local) = local_lock {
-            let published = local
-                .compare_and_put(
-                    &catalog_path,
-                    catalog.clone(),
-                    witness.pointer_digest.map(|digest| *digest.as_bytes()),
-                )
-                .await
-                .map_err(|source| object_store::Error::Generic {
-                    store: "durable local pack catalog",
-                    source: Box::new(source),
-                })?;
-            if !published {
-                return Err(object_store::Error::Precondition {
-                    path: catalog_path.to_string(),
-                    source: Box::new(io::Error::other(
-                        "local catalog advanced during publication",
-                    )),
-                });
-            }
-            object_store::PutResult {
-                e_tag: None,
-                version: None,
-                extensions: Default::default(),
-            }
-        } else {
-            // The pointer is the shared catalog's compare-and-swap. A store
-            // that cannot condition the write would let concurrent publishers
-            // overwrite each other, so refuse rather than degrade to `put`.
-            self.object_store
-                .put_opts(
-                    &catalog_path,
-                    catalog.clone().into(),
-                    PutOptions {
-                        mode,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(|error| match error {
-                    object_store::Error::NotImplemented { .. }
-                    | object_store::Error::NotSupported { .. } => {
-                        object_store::Error::NotSupported {
-                            source: Box::new(io::Error::other(format!(
-                                "pack catalog publication requires conditional writes \
-                                 from the object store (for a local directory, use \
-                                 ChunkedBlobStore::local_packed): {error}"
-                            ))),
-                        }
-                    }
-                    error => error,
-                })?
-        };
-        next.version = Some(result.into());
-        next.pointer_digest = Some(blake3::hash(&catalog).into());
-        Ok(next)
-    }
-
-    fn catalog_rebase_due(&self, previous: &DeltaCatalog, next: &[u8]) -> bool {
-        let run_bytes = previous
-            .runs
-            .values()
-            .map(|run| run.encoded_bytes)
-            .chain(previous.deltas.iter().map(|delta| delta.len() as u64 + 8))
-            .fold(next.len() as u64 + 8, u64::saturating_add);
-        let routing_bytes = previous.runs.values().fold(0_u64, |total, run| {
-            total.saturating_add(CATALOG_RUN_REF_BYTES).saturating_add(
-                run.query.as_ref().map_or(0, |query| {
-                    CATALOG_RUN_QUERY_REF_BYTES.saturating_add(query.routing.len() as u64)
-                }),
-            )
-        });
-        run_bytes >= self.catalog_rebase_run_bytes.load(Ordering::Relaxed)
-            || (!matches!(previous.base, CatalogBase::Sharded { .. })
-                && routing_bytes >= CATALOG_REBASE_INLINE_ROUTING_BYTES)
-            || previous.runs.len() >= CATALOG_REBASE_RUN_REFS
-    }
-
-    async fn build_background_rebase_catalog(
-        &self,
-        candidate: &Index,
-        mutations: &IndexMutations,
-        previous: &IndexCatalogWitness,
-        ready: &ShardedIndexBase,
-    ) -> Result<(IndexCatalogWitness, Bytes, ShardedIndexBase), object_store::Error> {
-        let generation =
-            previous
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: "pack index catalog generation overflow".into(),
-                })?;
-        let mut installed = ready.clone();
-        let mut root = DeltaCatalog {
-            sidecars: None,
-            generation,
-            base: CatalogBase::Inline(Bytes::new()),
-            runs: BTreeMap::new(),
-            deltas: Vec::new(),
-        };
-        let mut loaded_runs = BTreeMap::new();
-        let delta = if mutations.is_empty() {
-            None
-        } else {
-            Some(
-                encode_index_mutations(candidate, mutations).map_err(|error| {
-                    object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    }
-                })?,
-            )
-        };
-        if let Some(delta) = delta {
-            if !delta_catalog_needs_compaction(&root, &delta) {
-                root.deltas.push(delta);
-            } else {
-                let run = CatalogRun {
-                    first_generation: generation,
-                    last_generation: generation,
-                    delta,
-                };
-                let encoded =
-                    encode_catalog_run(&run).map_err(|error| object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    })?;
-                let mut query = catalog_run_query_ref(&encoded).map_err(|error| {
-                    object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    }
-                })?;
-                let digest = Digest::from(blake3::hash(&encoded));
-                self.mark_catalog_reclaim_due().await.map_err(|error| {
-                    object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    }
-                })?;
-                self.put_catalog_object(digest, encoded.clone())
-                    .await
-                    .map_err(|error| object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    })?;
-                let mut map = (*ready.map).clone();
-                map.run_routing.insert(digest, query.routing.clone());
-                query.routing = Bytes::new();
-                let map_bytes =
-                    encode_shard_map(&map).map_err(|error| object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    })?;
-                let map_digest = Digest::from(blake3::hash(&map_bytes));
-                self.put_catalog_object(map_digest, map_bytes)
-                    .await
-                    .map_err(|error| object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    })?;
-                installed = ShardedIndexBase { map: Arc::new(map) };
-                root.runs.insert(
-                    0,
-                    CatalogRunRef {
-                        digest,
-                        first_generation: generation,
-                        last_generation: generation,
-                        encoded_bytes: encoded.len() as u64,
-                        query: Some(query),
-                    },
-                );
-                loaded_runs.insert(0, run);
-            }
-        }
-        let map =
-            encode_shard_map(&installed.map).map_err(|error| object_store::Error::Generic {
-                store: "pack index catalog",
-                source: Box::new(error),
-            })?;
-        root.base = CatalogBase::Sharded {
-            root: Digest::from(blake3::hash(&map)),
-            shard_bits: installed.map.shard_bits,
-        };
-        let catalog =
-            encode_delta_catalog(&root).map_err(|error| object_store::Error::Generic {
-                store: "pack index catalog",
-                source: Box::new(error),
-            })?;
-        Ok((
-            IndexCatalogWitness {
-                version: previous.version.clone(),
-                external: None,
-                pointer_digest: previous.pointer_digest,
-                generation,
-                root: Some(root),
-                runs: loaded_runs,
-                prepared_rebase: None,
-                prepared_map: None,
-            },
-            catalog,
-            installed,
-        ))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_catalog_rebase_run_bytes_for_test(&self, bytes: u64) {
-        assert!(bytes > 0, "catalog rebase threshold must be non-zero");
-        self.catalog_rebase_run_bytes
-            .store(bytes, Ordering::Relaxed);
-    }
-
-    #[cfg(test)]
-    pub(super) async fn wait_for_background_catalog_rebase(&self) -> io::Result<()> {
-        let pending = self
-            .background_catalog_rebase
-            .lock()
-            .unwrap()
-            .pending
-            .take();
-        if let Some(start) = pending {
-            self.build_queued_catalog_rebase(start).await?;
-        }
-        let completed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            loop {
-                let status = {
-                    let background = self.background_catalog_rebase.lock().unwrap();
-                    background.job.as_ref().map(|job| match &job.phase {
-                        CatalogBackgroundRebasePhase::Ready(_) => Ok(true),
-                        CatalogBackgroundRebasePhase::Failed(_) => {
-                            Err(io::Error::other("background catalog rebase failed"))
-                        }
-                        CatalogBackgroundRebasePhase::Armed
-                        | CatalogBackgroundRebasePhase::Building => Ok(false),
-                    })
-                };
-                match status {
-                    Some(Ok(true)) => return Ok(()),
-                    Some(Err(error)) => return Err(error),
-                    Some(Ok(false)) => {
-                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-                    }
-                    None => return Err(io::Error::other("no background catalog rebase")),
-                }
-            }
-        })
-        .await;
-        completed.unwrap_or_else(|_| {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "background catalog rebase did not finish within 30 seconds",
-            ))
-        })
-    }
-
-    async fn put_catalog_object(&self, digest: Digest, bytes: Bytes) -> io::Result<()> {
-        self.read_counters
-            .index_put_requests
-            .fetch_add(1, Ordering::Relaxed);
-        self.read_counters
-            .index_put_bytes
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        let path = sharded_path(&self.base, INDEXES_KIND, &digest);
-        if let Some(local) = &self.local_durability {
-            local.put(&path, bytes).await
-        } else {
-            put_object(&self.object_store, &path, bytes, true)
-                .await
-                .map_err(io::Error::other)
-        }
-    }
-
-    fn catalog_object_publication(&self) -> CatalogObjectPublication<'_> {
-        CatalogObjectPublication {
-            packed: self,
-            pending: FuturesUnordered::new(),
-            prepared: Vec::new(),
-        }
-    }
-
-    async fn mark_catalog_reclaim_due(&self) -> io::Result<()> {
-        if self.uses_state_catalog() && self.local_durability.is_none() {
-            return Ok(());
-        }
-        let marker = self.base.clone().join(INDEX_RECLAIM_MARKER_NAME);
-        let bytes = Bytes::from_static(b"catalog garbage may be present\n");
-        if let Some(local) = &self.local_durability {
-            local.put(&marker, bytes).await?;
-        } else {
-            self.object_store
-                .put(&marker, bytes.into())
-                .await
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn catalog_reclaim_due(&self) -> io::Result<bool> {
-        let marker = self.base.clone().join(INDEX_RECLAIM_MARKER_NAME);
-        match self.object_store.head(&marker).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(error) => Err(io::Error::other(error)),
-        }
-    }
-
-    /// Remove immutable catalog objects unreachable from the installed root or
-    /// any explicitly pinned historical root.
-    ///
-    /// The checkpoint lock fences publication in this handle. Callers must
-    /// additionally exclude publishers and readers in every other process;
-    /// [`Repository::vacuum`](crate::repository::Repository::vacuum) owns that
-    /// admission boundary, including maintenance through publication or discard.
-    /// Other callers must also protect unpublished maintenance candidates.
-    #[tracing::instrument(name = "blob.pack_index.reclaim", skip_all, fields(pinned_catalogs = pinned_catalogs.len()))]
-    pub(crate) async fn reclaim_catalog_objects(
-        &self,
-        pinned_catalogs: &[Bytes],
-    ) -> io::Result<CatalogReclaimStats> {
-        self.reclaim_catalog_objects_inner(pinned_catalogs, None)
-            .await
-    }
-
-    /// Advisory cleanup can stop between settled batches when another writer
-    /// admits new catalog protection. Keep the marker for a fresh mark later.
-    pub(crate) async fn reclaim_catalog_metadata_pinned(
-        &self,
-        store: Arc<dyn crate::metadata::PinStore>,
-        owned_claims: BTreeSet<crate::metadata::PinToken>,
-    ) -> io::Result<()> {
-        match self
-            .reclaim_catalog_objects_pinned(store, owned_claims)
-            .await
-        {
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|error| error.is::<CatalogPinsChanged>()) =>
-            {
-                tracing::debug!("catalog cleanup deferred after catalog pins changed");
-                Ok(())
-            }
-            result => result.map(|_| ()),
-        }
-    }
-
-    pub(crate) async fn reclaim_catalog_objects_pinned(
-        &self,
-        store: Arc<dyn crate::metadata::PinStore>,
-        owned_claims: BTreeSet<crate::metadata::PinToken>,
-    ) -> io::Result<CatalogReclaimStats> {
-        let inventory = Arc::new(store.inventory().await.map_err(io::Error::other)?);
-        let mut catalogs = BTreeSet::new();
-        for pin in inventory.pins.values() {
-            if let Some(catalog) = &pin.catalog {
-                catalogs.insert(Bytes::copy_from_slice(catalog));
-            }
-            for resource in &pin.resources {
-                if let crate::metadata::PinResource::Catalog(catalog) = resource {
-                    catalogs.insert(Bytes::copy_from_slice(catalog));
-                }
-            }
-        }
-        let mark = CatalogPinMark {
-            store,
-            inventory,
-            owned_claims: Arc::new(owned_claims),
-        };
-        self.reclaim_catalog_objects_inner(&catalogs.into_iter().collect::<Vec<_>>(), Some(&mark))
-            .await
-    }
-
-    async fn reclaim_catalog_objects_inner(
-        &self,
-        pinned_catalogs: &[Bytes],
-        pin_mark: Option<&CatalogPinMark>,
-    ) -> io::Result<CatalogReclaimStats> {
-        const DELETE_BATCH: usize = 1_000;
-
-        let _checkpoint = self.checkpoint_lock.lock().await;
-        if self.catalog_prepared.load(Ordering::Acquire) {
-            return Err(io::Error::other(
-                "cannot reclaim catalog objects while a state commit is prepared",
-            ));
-        }
-
-        let current = {
-            let witness = self.index_catalog.lock().unwrap();
-            match witness.external {
-                Some(reference) => Some(reference.encode()),
-                None => witness
-                    .root
-                    .as_ref()
-                    .map(encode_delta_catalog)
-                    .transpose()?,
-            }
-        };
-        let mut retained = HashSet::new();
-        if let Some(current) = &current {
-            self.mark_catalog_objects(current, &mut retained).await?;
-        }
-        for catalog in pinned_catalogs {
-            self.mark_catalog_objects(catalog, &mut retained).await?;
-        }
-
-        let retained_paths: HashSet<_> = pin_mark
-            .into_iter()
-            .flat_map(|mark| mark.inventory.pins.values())
-            .flat_map(|pin| &pin.resources)
-            .filter_map(|resource| match resource {
-                crate::metadata::PinResource::StorageObject(path) => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
-        let prefix = kind_prefix(&self.base, INDEXES_KIND);
-        let mut listed = self.object_store.list(Some(&prefix));
-        let mut deletes = Vec::with_capacity(DELETE_BATCH);
-        let mut delete_bytes = 0usize;
-        let mut stats = CatalogReclaimStats::default();
-        while let Some(object) = listed.next().await {
-            let object = object.map_err(io::Error::other)?;
-            stats.listed_objects = stats.listed_objects.saturating_add(1);
-            let Ok(digest) = digest_from_location(&object.location) else {
-                // Foreign or malformed objects in the namespace are not ours
-                // to delete automatically.
-                continue;
-            };
-            if retained.contains(&digest) || retained_paths.contains(object.location.as_ref()) {
-                stats.retained_objects = stats.retained_objects.saturating_add(1);
-                continue;
-            }
-            stats.deleted_objects = stats.deleted_objects.saturating_add(1);
-            stats.deleted_bytes = stats.deleted_bytes.saturating_add(object.size);
-            // Bound the durable claim by encoded size as well as object count;
-            // long repository prefixes must still fit the local GC reserve.
-            let resource_bytes = object.location.as_ref().len().saturating_add(9);
-            if !deletes.is_empty() && delete_bytes.saturating_add(resource_bytes) > 32 * 1024 {
-                self.delete_catalog_batch(std::mem::take(&mut deletes), pin_mark)
-                    .await?;
-                delete_bytes = 0;
-            }
-            delete_bytes = delete_bytes.saturating_add(resource_bytes);
-            deletes.push(object.location);
-            if deletes.len() == DELETE_BATCH {
-                self.delete_catalog_batch(std::mem::take(&mut deletes), pin_mark)
-                    .await?;
-                delete_bytes = 0;
-            }
-        }
-        if !deletes.is_empty() {
-            self.delete_catalog_batch(deletes, pin_mark).await?;
-        }
-        if pinned_catalogs.is_empty() && pin_mark.is_none_or(|mark| mark.inventory.pins.is_empty())
-        {
-            let marker = self.base.clone().join(INDEX_RECLAIM_MARKER_NAME);
-            self.delete_catalog_batch(vec![marker], pin_mark).await?;
-        }
-        tracing::info!(
-            listed_objects = stats.listed_objects,
-            retained_objects = stats.retained_objects,
-            deleted_objects = stats.deleted_objects,
-            deleted_bytes = stats.deleted_bytes,
-            "pack catalog reclamation completed"
-        );
-        Ok(stats)
-    }
-
-    async fn mark_catalog_objects(
-        &self,
-        catalog: &[u8],
-        retained: &mut HashSet<Digest>,
-    ) -> io::Result<()> {
-        let resolved = if let Some(reference) = external::ExternalCatalog::decode(catalog)? {
-            retained.insert(reference.digest);
-            Some(self.resolve_state_catalog(catalog).await?)
-        } else {
-            None
-        };
-        let root = decode_delta_catalog(resolved.as_deref().unwrap_or(catalog))?;
-        for run in root.runs.values() {
-            retained.insert(run.digest);
-        }
-        match root.base {
-            CatalogBase::Inline(_) => Ok(()),
-            CatalogBase::Checkpoint(digest) => {
-                retained.insert(digest);
-                Ok(())
-            }
-            CatalogBase::Sharded { root, shard_bits } => {
-                retained.insert(root);
-                let path = sharded_path(&self.base, INDEXES_KIND, &root);
-                let bytes = self
-                    .object_store
-                    .get(&path)
-                    .await
-                    .map_err(io::Error::other)?
-                    .bytes()
-                    .await
-                    .map_err(io::Error::other)?;
-                if Digest::from(blake3::hash(&bytes)) != root {
-                    return Err(io::Error::other("catalog shard-map identity mismatch"));
-                }
-                let map = decode_shard_map(&bytes)?;
-                if map.shard_bits != shard_bits {
-                    return Err(io::Error::other("catalog shard-map width mismatch"));
-                }
-                retained.extend(
-                    map.chunks
-                        .iter()
-                        .chain(&map.manifests)
-                        .chain(&map.packs)
-                        .map(|reference| reference.digest),
-                );
-                Ok(())
-            }
-        }
-    }
-
-    async fn delete_catalog_batch(
-        &self,
-        paths: Vec<Path>,
-        mark: Option<&CatalogPinMark>,
-    ) -> io::Result<()> {
-        let local = self.local_durability.clone();
-        let objects = self.object_store.clone();
-        let mark = mark.cloned();
-        let (send, receive) = tokio::sync::oneshot::channel();
-        crate::metadata::spawn_lease_task(async move {
-            let result = async {
-                let token = if let Some(mark) = &mark {
-                    loop {
-                        let inventory = mark.store.inventory().await.map_err(io::Error::other)?;
-                        if inventory.collector != mark.inventory.collector {
-                            return Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "collector changed during catalog reclamation",
-                            ));
-                        }
-                        if !inventory.same_payload_pins(&mark.inventory) {
-                            if inventory.collector.is_some() && inventory.logical_prune.is_none() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::WouldBlock,
-                                    CatalogPinsChanged,
-                                ));
-                            }
-                            return Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "catalog pins changed during reclamation",
-                            ));
-                        }
-                        let resources: BTreeSet<_> = paths
-                            .iter()
-                            .map(|path| {
-                                crate::metadata::PinResource::StorageObject(path.to_string())
-                            })
-                            .collect();
-                        let covered: BTreeSet<_> = inventory
-                            .deletions
-                            .iter()
-                            .filter(|(token, _)| mark.owned_claims.contains(token))
-                            .flat_map(|(_, resources)| resources.iter().cloned())
-                            .collect();
-                        let resources: BTreeSet<_> =
-                            resources.difference(&covered).cloned().collect();
-                        if resources.is_empty() {
-                            break None;
-                        }
-                        if !mark.store.allows_deletion(&inventory)
-                            || inventory
-                                .pins
-                                .values()
-                                .any(|pin| !pin.resources.is_disjoint(&resources))
-                            || inventory.deletions.iter().any(|(token, claim)| {
-                                !mark.owned_claims.contains(token) && !claim.is_disjoint(&resources)
-                            })
-                        {
-                            return Err(io::Error::new(
-                                io::ErrorKind::WouldBlock,
-                                "catalog deletion conflicts with a pin or deletion",
-                            ));
-                        }
-                        if let Some(token) = mark
-                            .store
-                            .claim_deletions(inventory.revision, resources)
-                            .await
-                            .map_err(io::Error::other)?
-                        {
-                            break Some(token);
-                        }
-                        // Concurrent disjoint compactions also advance this
-                        // ledger. Retry admission against their settled state.
-                    }
-                } else {
-                    None
-                };
-                if let Some(local) = local {
-                    if paths.len() == 1 {
-                        local.delete(&paths[0]).await?;
-                    } else {
-                        local.delete_many(paths).await?;
-                    }
-                } else {
-                    let locations =
-                        futures::stream::iter(paths.into_iter().map(Ok::<_, object_store::Error>))
-                            .boxed();
-                    let mut deletes = objects.delete_stream(locations);
-                    while let Some(result) = deletes.next().await {
-                        match result {
-                            Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
-                            Err(error) => return Err(io::Error::other(error)),
-                        }
-                    }
-                }
-                if let (Some(mark), Some(token)) = (&mark, token) {
-                    mark.store
-                        .finish_deletions(&token)
-                        .await
-                        .map_err(io::Error::other)?;
-                }
-                Ok(())
-            }
-            .await;
-            drop(send.send(result));
-            Ok(())
-        });
-        receive.await.map_err(io::Error::other)?
-    }
-
-    async fn stage_catalog_root_overlay(
-        &self,
-        root: &DeltaCatalog,
-        base: &ShardedIndexBase,
-    ) -> io::Result<CatalogRunReaders> {
-        let mut staged = Vec::with_capacity(root.runs.len() + root.deltas.len());
-        let mut references = root.runs.values().cloned().collect::<Vec<_>>();
-        references.sort_unstable_by_key(|reference| reference.first_generation);
-        for mut reference in references {
-            if let Some(query) = reference.query.as_mut()
-                && query.routing.is_empty()
-            {
-                query.routing = base
-                    .map
-                    .run_routing
-                    .get(&reference.digest)
-                    .cloned()
-                    .ok_or_else(|| io::Error::other("catalog rebase map is missing run routing"))?;
-            }
-            staged.push(self.stage_catalog_run(reference).await?);
-        }
-        let delta_first = root
-            .generation
-            .checked_sub(root.deltas.len() as u64)
-            .and_then(|generation| generation.checked_add(1))
-            .ok_or_else(|| io::Error::other("catalog rebase delta generations underflow"))?;
-        for (ordinal, delta) in root.deltas.iter().enumerate() {
-            let generation = delta_first + ordinal as u64;
-            let run = CatalogRun {
-                first_generation: generation,
-                last_generation: generation,
-                delta: delta.clone(),
-            };
-            let encoded = encode_catalog_run(&run)?;
-            let reference = CatalogRunRef {
-                digest: Digest::from(blake3::hash(&encoded)),
-                first_generation: generation,
-                last_generation: generation,
-                encoded_bytes: encoded.len() as u64,
-                query: Some(catalog_run_query_ref(&encoded)?),
-            };
-            staged.push(stage_bytes(&encoded, reference)?);
-        }
-        staged.sort_unstable_by_key(|run| run.reference.first_generation);
-        tokio::task::spawn_blocking(move || {
-            let prepared = merge_staged_runs(&staged)?;
-            stage_file(prepared.file, prepared.reference)?.into_readers()
-        })
-        .await
-        .map_err(io::Error::other)?
-    }
-
-    /// Fold one frozen run epoch into the immutable shard base without ever
-    /// constructing the repository-wide Index. At most one old shard, one new
-    /// shard, the changed-pack routing set, and small iterator buffers are live.
-    async fn rebase_catalog_shards_streaming(
-        &self,
-        root: &DeltaCatalog,
-        old: &ShardedIndexBase,
-    ) -> io::Result<ShardedIndexBase> {
-        self.mark_catalog_reclaim_due().await?;
-        let mut overlay = self.stage_catalog_root_overlay(root, old).await?;
-        let changed_packs = overlay
-            .changed_packs()
-            .iter()
-            .copied()
-            .collect::<HashSet<_>>();
-        let base_entries = old
-            .map
-            .chunks
-            .iter()
-            .map(|shard| shard.entries)
-            .sum::<u64>();
-        let shard_bits = old.map.shard_bits.max(recommended_shard_bits(
-            base_entries.saturating_add(overlay.chunk_entries()),
-            DEFAULT_SHARD_TARGET_BYTES,
-        )?);
-        let expansion = shard_bits - old.map.shard_bits;
-        let parent_ref = |refs: &[ShardRef], prefix: u32| {
-            let parent = prefix >> expansion;
-            refs.binary_search_by_key(&parent, |reference| reference.prefix)
-                .ok()
-                .map(|at| refs[at])
-        };
-        let prefix_count = 1_u32 << shard_bits;
-        let mut publication = self.catalog_object_publication();
-
-        let mut chunk_refs = Vec::new();
-        let mut next_chunk = overlay.next_chunk()?;
-        for prefix in 0..prefix_count {
-            let has_overlay = next_chunk.as_ref().is_some_and(|entry| {
-                digest_prefix(entry.digest.as_digest(), shard_bits)
-                    .is_ok_and(|known| known == prefix)
-            });
-            let parent = parent_ref(&old.map.chunks, prefix);
-            if parent.is_none() && !has_overlay {
-                continue;
-            }
-            let mut entries = if let Some(reference) = parent {
-                let bytes = self.load_catalog_shard(reference).await?;
-                decode_chunk_shard(&bytes, reference.prefix)?
-                    .into_iter()
-                    .filter(|entry| {
-                        !changed_packs.contains(&entry.location.pack)
-                            && digest_prefix(entry.digest.as_digest(), shard_bits)
-                                .is_ok_and(|known| known == prefix)
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            while next_chunk.as_ref().is_some_and(|entry| {
-                digest_prefix(entry.digest.as_digest(), shard_bits)
-                    .is_ok_and(|known| known == prefix)
-            }) {
-                entries.push(next_chunk.take().expect("matched streamed chunk"));
-                next_chunk = overlay.next_chunk()?;
-            }
-            if !entries.is_empty() {
-                let (reference, bytes) =
-                    encode_chunk_shard_object(shard_bits, prefix, &mut entries)?;
-                publication.put(reference.digest, bytes).await?;
-                chunk_refs.push(reference);
-            }
-        }
-        if next_chunk.is_some() {
-            return Err(io::Error::other("streamed chunk lies outside shard width"));
-        }
-
-        let mut manifest_refs = Vec::new();
-        let mut next_added = overlay.next_added_manifest()?;
-        let mut next_removed = overlay.next_removed_manifest()?;
-        for prefix in 0..prefix_count {
-            let added_here = next_added.as_ref().is_some_and(|manifest| {
-                digest_prefix(manifest.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            });
-            let removed_here = next_removed.as_ref().is_some_and(|manifest| {
-                digest_prefix(manifest.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            });
-            let parent = parent_ref(&old.map.manifests, prefix);
-            if parent.is_none() && !added_here && !removed_here {
-                continue;
-            }
-            let mut removed = HashSet::new();
-            while next_removed.as_ref().is_some_and(|manifest| {
-                digest_prefix(manifest.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            }) {
-                removed.insert(next_removed.take().expect("matched removed manifest"));
-                next_removed = overlay.next_removed_manifest()?;
-            }
-            let mut manifests = if let Some(reference) = parent {
-                let bytes = self.load_catalog_shard(reference).await?;
-                list_manifest_shard(&bytes, reference.prefix)?
-                    .into_iter()
-                    .filter(|manifest| {
-                        !removed.contains(manifest)
-                            && digest_prefix(manifest.as_digest(), shard_bits)
-                                .is_ok_and(|known| known == prefix)
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            while next_added.as_ref().is_some_and(|manifest| {
-                digest_prefix(manifest.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            }) {
-                manifests.push(next_added.take().expect("matched added manifest"));
-                next_added = overlay.next_added_manifest()?;
-            }
-            manifests.sort_unstable();
-            manifests.dedup();
-            if !manifests.is_empty() {
-                let (reference, bytes) =
-                    encode_manifest_shard_object(shard_bits, prefix, &manifests)?;
-                publication.put(reference.digest, bytes).await?;
-                manifest_refs.push(reference);
-            }
-        }
-        if next_added.is_some() || next_removed.is_some() {
-            return Err(io::Error::other(
-                "streamed manifest lies outside shard width",
-            ));
-        }
-
-        let mut pack_refs = Vec::new();
-        let mut next_pack = overlay.next_pack()?;
-        let mut next_removed_pack = overlay.next_removed_pack()?;
-        let mut next_superseded = overlay.next_superseded()?;
-        for prefix in 0..prefix_count {
-            let present_here = next_pack.as_ref().is_some_and(|(pack, _)| {
-                digest_prefix(pack.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            });
-            let removed_here = next_removed_pack.as_ref().is_some_and(|pack| {
-                digest_prefix(pack.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            });
-            let superseded_here = next_superseded.as_ref().is_some_and(|pack| {
-                digest_prefix(pack.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            });
-            let parent = parent_ref(&old.map.packs, prefix);
-            if parent.is_none() && !present_here && !removed_here && !superseded_here {
-                continue;
-            }
-            while next_removed_pack.as_ref().is_some_and(|pack| {
-                digest_prefix(pack.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            }) {
-                next_removed_pack = overlay.next_removed_pack()?;
-            }
-            let mut merged = Index::default();
-            if let Some(reference) = parent {
-                let bytes = self.load_catalog_shard(reference).await?;
-                let base = decode_pack_shard(&bytes, reference.prefix, reference.entries)?;
-                for (pack, entries) in base.packs {
-                    if changed_packs.contains(&pack)
-                        || digest_prefix(pack.as_digest(), shard_bits)? != prefix
-                    {
-                        continue;
-                    }
-                    let pack_len = base.pack_lengths.get(&pack).copied().unwrap_or_default();
-                    merged.add_pack_metadata(pack, pack_len, entries);
-                    if let Some(dead) = base.tombstoned.get(&pack) {
-                        merged.tombstoned.insert(pack, dead.clone());
-                    }
-                    if let Some(records) = base.tombstone_records.get(&pack) {
-                        merged.tombstone_records.insert(pack, records.clone());
-                    }
-                }
-                merged
-                    .superseded
-                    .extend(base.superseded.into_iter().filter(|pack| {
-                        !changed_packs.contains(pack)
-                            && digest_prefix(pack.as_digest(), shard_bits)
-                                .is_ok_and(|known| known == prefix)
-                    }));
-            }
-            while next_pack.as_ref().is_some_and(|(pack, _)| {
-                digest_prefix(pack.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            }) {
-                let (pack, single) = next_pack.take().expect("matched streamed pack");
-                let entries = single.packs.get(&pack).cloned().ok_or_else(|| {
-                    io::Error::other("streamed pack record contains the wrong pack")
-                })?;
-                merged.add_pack_metadata(
-                    pack,
-                    single.pack_lengths.get(&pack).copied().unwrap_or_default(),
-                    entries,
-                );
-                if let Some(dead) = single.tombstoned.get(&pack) {
-                    merged.tombstoned.insert(pack, dead.clone());
-                }
-                if let Some(records) = single.tombstone_records.get(&pack) {
-                    merged.tombstone_records.insert(pack, records.clone());
-                }
-                next_pack = overlay.next_pack()?;
-            }
-            while next_superseded.as_ref().is_some_and(|pack| {
-                digest_prefix(pack.as_digest(), shard_bits).is_ok_and(|known| known == prefix)
-            }) {
-                merged
-                    .superseded
-                    .insert(next_superseded.take().expect("matched superseded pack"));
-                next_superseded = overlay.next_superseded()?;
-            }
-            if !merged.packs.is_empty() || !merged.superseded.is_empty() {
-                let (reference, bytes) = encode_pack_shard_object(shard_bits, prefix, &merged)?;
-                publication.put(reference.digest, bytes).await?;
-                pack_refs.push(reference);
-            }
-        }
-        if next_pack.is_some() || next_removed_pack.is_some() || next_superseded.is_some() {
-            return Err(io::Error::other("streamed pack lies outside shard width"));
-        }
-
-        let map = Arc::new(ShardMap {
-            shard_bits,
-            chunks: chunk_refs,
-            manifests: manifest_refs,
-            packs: pack_refs,
-            run_routing: BTreeMap::new(),
-        });
-        let map_bytes = encode_shard_map(&map)?;
-        let map_digest = Digest::from(blake3::hash(&map_bytes));
-        publication.put(map_digest, map_bytes).await?;
-        publication.finish().await?;
-        Ok(ShardedIndexBase { map })
-    }
-
-    async fn rebase_catalog_shards(
-        &self,
-        candidate: &Index,
-        lazy: &LazyCatalogOverlay,
-    ) -> io::Result<ShardedIndexBase> {
-        // Write the persistent cleanup hint before any new immutable object. A
-        // process crash at any later point therefore leaves startup maintenance
-        // enough information to collect both superseded and never-published
-        // shards.
-        self.mark_catalog_reclaim_due().await?;
-        let mut publication = self.catalog_object_publication();
-        let Some(old) = &lazy.base else {
-            let shard_bits =
-                recommended_shard_bits(candidate.chunks.len() as u64, DEFAULT_SHARD_TARGET_BYTES)?;
-            let encoded = encode_index_shards(candidate, shard_bits)?;
-            for (digest, bytes) in encoded.objects {
-                publication.put(digest, bytes).await?;
-            }
-            let map = Arc::new(decode_shard_map(&encoded.map)?);
-            publication.put(encoded.map_digest, encoded.map).await?;
-            publication.finish().await?;
-            return Ok(ShardedIndexBase { map });
-        };
-
-        let base_entries = old
-            .map
-            .chunks
-            .iter()
-            .map(|shard| shard.entries)
-            .sum::<u64>();
-        let added_entries = lazy
-            .changed_packs
-            .iter()
-            .filter_map(|pack| candidate.packs.get(pack))
-            .map(|entries| entries.len() as u64)
-            .sum::<u64>();
-        let shard_bits = old.map.shard_bits.max(recommended_shard_bits(
-            base_entries.saturating_add(added_entries),
-            DEFAULT_SHARD_TARGET_BYTES,
-        )?);
-        let expansion = shard_bits - old.map.shard_bits;
-
-        let expanded = |refs: &[ShardRef]| {
-            let mut prefixes = BTreeSet::new();
-            for reference in refs {
-                let first = reference.prefix << expansion;
-                for suffix in 0..(1_u32 << expansion) {
-                    prefixes.insert(first | suffix);
-                }
-            }
-            prefixes
-        };
-        let parent_ref = |refs: &[ShardRef], prefix: u32| {
-            let parent = prefix >> expansion;
-            refs.binary_search_by_key(&parent, |reference| reference.prefix)
-                .ok()
-                .map(|at| refs[at])
-        };
-
-        let mut overlay_chunks: BTreeMap<u32, Vec<IndexedLocation>> = BTreeMap::new();
-        for pack in &lazy.changed_packs {
-            if candidate.superseded.contains(pack) {
-                continue;
-            }
-            let Some(entries) = candidate.packs.get(pack) else {
-                continue;
-            };
-            let pack_len = candidate
-                .pack_lengths
-                .get(pack)
-                .copied()
-                .unwrap_or_default();
-            let dead = candidate.tombstoned.get(pack);
-            for entry in entries {
-                if dead.is_some_and(|dead| dead.contains(&entry.digest)) {
-                    continue;
-                }
-                overlay_chunks
-                    .entry(digest_prefix(entry.digest.as_digest(), shard_bits)?)
-                    .or_default()
-                    .push(IndexedLocation {
-                        digest: entry.digest,
-                        location: Location {
-                            pack: *pack,
-                            pack_len,
-                            offset: entry.offset,
-                            framed_len: entry.framed_len,
-                            uncompressed_len: entry.uncompressed_len,
-                        },
-                    });
-            }
-        }
-        let mut chunk_prefixes = expanded(&old.map.chunks);
-        chunk_prefixes.extend(overlay_chunks.keys().copied());
-        let mut chunk_refs = Vec::new();
-        for prefix in chunk_prefixes {
-            let mut entries = if let Some(reference) = parent_ref(&old.map.chunks, prefix) {
-                let bytes = self.load_catalog_shard(reference).await?;
-                decode_chunk_shard(&bytes, reference.prefix)?
-                    .into_iter()
-                    .filter(|entry| {
-                        !lazy.changed_packs.contains(&entry.location.pack)
-                            && digest_prefix(entry.digest.as_digest(), shard_bits)
-                                .is_ok_and(|known| known == prefix)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            entries.extend(overlay_chunks.remove(&prefix).unwrap_or_default());
-            if entries.is_empty() {
-                continue;
-            }
-            let (reference, bytes) = encode_chunk_shard_object(shard_bits, prefix, &mut entries)?;
-            publication.put(reference.digest, bytes).await?;
-            chunk_refs.push(reference);
-        }
-
-        let local_manifests = candidate.manifests.sorted_ids();
-        let mut overlay_manifests: BTreeMap<u32, Vec<BlobId>> = BTreeMap::new();
-        for manifest in &local_manifests {
-            overlay_manifests
-                .entry(digest_prefix(manifest.as_digest(), shard_bits)?)
-                .or_default()
-                .push(*manifest);
-        }
-        let mut manifest_prefixes = expanded(&old.map.manifests);
-        manifest_prefixes.extend(overlay_manifests.keys().copied());
-        let local_manifest_set = local_manifests.iter().copied().collect::<HashSet<_>>();
-        let mut manifest_refs = Vec::new();
-        for prefix in manifest_prefixes {
-            let mut manifests = if let Some(reference) = parent_ref(&old.map.manifests, prefix) {
-                let bytes = self.load_catalog_shard(reference).await?;
-                list_manifest_shard(&bytes, reference.prefix)?
-                    .into_iter()
-                    .filter(|manifest| {
-                        !lazy.removed_manifests.contains(manifest)
-                            && !local_manifest_set.contains(manifest)
-                            && digest_prefix(manifest.as_digest(), shard_bits)
-                                .is_ok_and(|known| known == prefix)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            manifests.extend(overlay_manifests.remove(&prefix).unwrap_or_default());
-            manifests.sort_unstable();
-            manifests.dedup();
-            if manifests.is_empty() {
-                continue;
-            }
-            let (reference, bytes) = encode_manifest_shard_object(shard_bits, prefix, &manifests)?;
-            publication.put(reference.digest, bytes).await?;
-            manifest_refs.push(reference);
-        }
-
-        let mut overlay_packs: BTreeMap<u32, Vec<PackId>> = BTreeMap::new();
-        for pack in &lazy.changed_packs {
-            if candidate.packs.contains_key(pack) || candidate.superseded.contains(pack) {
-                overlay_packs
-                    .entry(digest_prefix(pack.as_digest(), shard_bits)?)
-                    .or_default()
-                    .push(*pack);
-            }
-        }
-        let mut pack_prefixes = expanded(&old.map.packs);
-        pack_prefixes.extend(overlay_packs.keys().copied());
-        let mut pack_refs = Vec::new();
-        for prefix in pack_prefixes {
-            let mut merged = Index::default();
-            if let Some(reference) = parent_ref(&old.map.packs, prefix) {
-                let bytes = self.load_catalog_shard(reference).await?;
-                let base = decode_pack_shard(&bytes, reference.prefix, reference.entries)?;
-                for (pack, entries) in base.packs {
-                    if lazy.changed_packs.contains(&pack)
-                        || digest_prefix(pack.as_digest(), shard_bits)? != prefix
-                    {
-                        continue;
-                    }
-                    let pack_len = base.pack_lengths.get(&pack).copied().unwrap_or_default();
-                    merged.add_pack_metadata(pack, pack_len, entries);
-                    if let Some(dead) = base.tombstoned.get(&pack) {
-                        merged.tombstoned.insert(pack, dead.clone());
-                    }
-                    if let Some(records) = base.tombstone_records.get(&pack) {
-                        merged.tombstone_records.insert(pack, records.clone());
-                    }
-                }
-                merged
-                    .superseded
-                    .extend(base.superseded.into_iter().filter(|pack| {
-                        !lazy.changed_packs.contains(pack)
-                            && digest_prefix(pack.as_digest(), shard_bits)
-                                .is_ok_and(|known| known == prefix)
-                    }));
-            }
-            for pack in overlay_packs.remove(&prefix).unwrap_or_default() {
-                if let Some(entries) = candidate.packs.get(&pack) {
-                    merged.add_pack_metadata(
-                        pack,
-                        candidate
-                            .pack_lengths
-                            .get(&pack)
-                            .copied()
-                            .unwrap_or_default(),
-                        entries.clone(),
-                    );
-                    if let Some(dead) = candidate.tombstoned.get(&pack) {
-                        merged.tombstoned.insert(pack, dead.clone());
-                    }
-                    if let Some(records) = candidate.tombstone_records.get(&pack) {
-                        merged.tombstone_records.insert(pack, records.clone());
-                    }
-                }
-                if candidate.superseded.contains(&pack) {
-                    merged.superseded.insert(pack);
-                }
-            }
-            if merged.packs.is_empty() && merged.superseded.is_empty() {
-                continue;
-            }
-            let (reference, bytes) = encode_pack_shard_object(shard_bits, prefix, &merged)?;
-            publication.put(reference.digest, bytes).await?;
-            pack_refs.push(reference);
-        }
-
-        let map = Arc::new(ShardMap {
-            shard_bits,
-            chunks: chunk_refs,
-            manifests: manifest_refs,
-            packs: pack_refs,
-            run_routing: BTreeMap::new(),
-        });
-        let map_bytes = encode_shard_map(&map)?;
-        let map_digest = Digest::from(blake3::hash(&map_bytes));
-        publication.put(map_digest, map_bytes).await?;
-        publication.finish().await?;
-        Ok(ShardedIndexBase { map })
-    }
-
-    async fn externalize_catalog_run_routing(
-        &self,
-        base: &CatalogBase,
-        refs: &mut BTreeMap<u8, CatalogRunRef>,
-        current: Option<&ShardMap>,
-    ) -> io::Result<(CatalogBase, Option<ShardedIndexBase>)> {
-        let CatalogBase::Sharded { shard_bits, .. } = base else {
-            return Ok((base.clone(), None));
-        };
-        let current =
-            current.ok_or_else(|| io::Error::other("sharded catalog has no loaded map"))?;
-        if current.shard_bits != *shard_bits {
-            return Err(io::Error::other("sharded catalog map width changed"));
-        }
-        let mut map = current.clone();
-        let previous_routing = std::mem::take(&mut map.run_routing);
-        for reference in refs.values_mut() {
-            let Some(query) = reference.query.as_mut() else {
-                continue;
-            };
-            let routing = if query.routing.is_empty() {
-                previous_routing
-                    .get(&reference.digest)
-                    .cloned()
-                    .ok_or_else(|| io::Error::other("catalog run has no external routing"))?
-            } else {
-                query.routing.clone()
-            };
-            let mut authenticated = query.clone();
-            authenticated.routing = routing.clone();
-            decode_catalog_run_routing(&authenticated)?;
-            map.run_routing.insert(reference.digest, routing);
-            query.routing = Bytes::new();
-        }
-        let encoded = encode_shard_map(&map)?;
-        let digest = Digest::from(blake3::hash(&encoded));
-        self.put_catalog_object(digest, encoded).await?;
-        let installed = ShardedIndexBase { map: Arc::new(map) };
-        Ok((
-            CatalogBase::Sharded {
-                root: digest,
-                shard_bits: *shard_bits,
-            },
-            Some(installed),
-        ))
-    }
-
-    async fn build_index_catalog(
-        &self,
-        candidate: &Index,
-        delta: Option<&[u8]>,
-        force: bool,
-        synchronous_rebase: bool,
-        witness: &IndexCatalogWitness,
-        lazy: &LazyCatalogOverlay,
-    ) -> Result<(IndexCatalogWitness, Bytes), object_store::Error> {
-        if force && lazy.base.is_some() {
-            return Err(object_store::Error::Generic {
-                store: "pack index catalog",
-                source: "cannot checkpoint a partially materialized sharded catalog".into(),
-            });
-        }
-        // A publication without index mutations, such as one that only updates
-        // sidecars, would otherwise fall through to the checkpoint branch below
-        // and rebuild the base from `candidate`. After a lazy open of a sharded
-        // base, `candidate` holds only the entries this process materialized,
-        // so that checkpoint would silently drop every other chunk, pack and
-        // manifest. Publish an empty delta over the unchanged base instead.
-        let empty_delta;
-        let delta = match delta {
-            None if !force && lazy.base.is_some() && witness.root.is_some() => {
-                empty_delta = encode_index_mutations(candidate, &IndexMutations::default())
-                    .map_err(|error| object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    })?;
-                Some(&empty_delta[..])
-            }
-            delta => delta,
-        };
-        let generation =
-            witness
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: "pack index catalog generation overflow".into(),
-                })?;
-        let (root, loaded_runs, prepared_rebase, prepared_map) = if synchronous_rebase
-            && !force
-            && let (Some(previous), Some(delta)) = (&witness.root, delta)
-            && self.catalog_rebase_due(previous, delta)
-        {
-            let rebased = self
-                .rebase_catalog_shards(candidate, lazy)
-                .await
-                .map_err(|error| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                })?;
-            let map =
-                encode_shard_map(&rebased.map).map_err(|error| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                })?;
-            let root_digest = Digest::from(blake3::hash(&map));
-            (
-                DeltaCatalog {
-                    sidecars: None,
-                    generation,
-                    base: CatalogBase::Sharded {
-                        root: root_digest,
-                        shard_bits: rebased.map.shard_bits,
-                    },
-                    runs: BTreeMap::new(),
-                    deltas: Vec::new(),
-                },
-                BTreeMap::new(),
-                Some(rebased),
-                None,
-            )
-        } else if !force
-            && let (Some(previous), Some(delta)) = (&witness.root, delta)
-            && !delta_catalog_needs_compaction(previous, delta)
-        {
-            let mut root = previous.clone();
-            root.generation = generation;
-            root.deltas.push(Bytes::copy_from_slice(delta));
-            (root, witness.runs.clone(), None, None)
-        } else if !force && let (Some(previous), Some(delta)) = (&witness.root, delta) {
-            let first_generation = generation
-                .checked_sub(previous.deltas.len() as u64)
-                .ok_or_else(|| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: "catalog delta generations underflow".into(),
-                })?;
-            let batch = previous
-                .deltas
-                .iter()
-                .map(Bytes::clone)
-                .chain(std::iter::once(Bytes::copy_from_slice(delta)))
-                .enumerate()
-                .map(|(ordinal, delta)| CatalogRun {
-                    first_generation: first_generation + ordinal as u64,
-                    last_generation: first_generation + ordinal as u64,
-                    delta,
-                })
-                .collect::<Vec<_>>();
-            let incoming =
-                merge_catalog_runs(&batch).map_err(|error| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                })?;
-            let target_level = (0..run::MAX_CATALOG_RUN_LEVELS)
-                .find(|level| !previous.runs.contains_key(level))
-                .ok_or_else(|| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: "catalog run levels are exhausted".into(),
-                })?;
-            let encoded =
-                encode_catalog_run(&incoming).map_err(|error| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                })?;
-            let incoming_reference = CatalogRunRef {
-                digest: Digest::from(blake3::hash(&encoded)),
-                first_generation: incoming.first_generation,
-                last_generation: incoming.last_generation,
-                encoded_bytes: encoded.len() as u64,
-                query: Some(catalog_run_query_ref(&encoded).map_err(|error| {
-                    object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    }
-                })?),
-            };
-
-            // Sharded roots externalize routing into their map. A lazily
-            // opened catalog holds that map as its base. A checkpoint that
-            // outgrew the inline limit publishes a sharded root while this
-            // process keeps its index materialized, so the map is read back
-            // instead: installing it as a lazy base would claim the
-            // materialized index is only an overlay.
-            let loaded_map = match (&previous.base, &lazy.base) {
-                (CatalogBase::Sharded { root, .. }, None) => {
-                    Some(self.load_catalog_map(*root).await.map_err(|error| {
-                        object_store::Error::Generic {
-                            store: "pack index catalog",
-                            source: Box::new(error),
-                        }
-                    })?)
-                }
-                _ => None,
-            };
-            let current_map = lazy
-                .base
-                .as_ref()
-                .map(|base| &*base.map)
-                .or(loaded_map.as_ref());
-
-            let mut staged = Vec::with_capacity(usize::from(target_level) + 1);
-            for level in 0..target_level {
-                let reference =
-                    previous
-                        .runs
-                        .get(&level)
-                        .ok_or_else(|| object_store::Error::Generic {
-                            store: "pack index catalog",
-                            source: "catalog run carry has a missing lower level".into(),
-                        })?;
-                // The lazy references are the authenticated, hydrated copies.
-                let mut reference = lazy
-                    .run_refs
-                    .values()
-                    .find(|hydrated| hydrated.digest == reference.digest)
-                    .unwrap_or(reference)
-                    .clone();
-                if let Some(query) = reference.query.as_mut()
-                    && query.routing.is_empty()
-                    && let Some(map) = current_map
-                {
-                    query.routing =
-                        map.run_routing
-                            .get(&reference.digest)
-                            .cloned()
-                            .ok_or_else(|| object_store::Error::Generic {
-                                store: "pack index catalog",
-                                source: "sharded catalog map is missing run routing".into(),
-                            })?;
-                }
-                staged.push(self.stage_catalog_run(reference).await.map_err(|error| {
-                    object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    }
-                })?);
-            }
-            staged.push(stage_bytes(&encoded, incoming_reference).map_err(|error| {
-                object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                }
-            })?);
-            staged.sort_unstable_by_key(|run| run.reference.first_generation);
-            let prepared = tokio::task::spawn_blocking(move || merge_staged_runs(&staged))
-                .await
-                .map_err(|error| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                })?
-                .map_err(|error| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                })?;
-            self.mark_catalog_reclaim_due().await.map_err(|error| {
-                object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                }
-            })?;
-            let merged_reference =
-                self.put_prepared_catalog_run(prepared)
-                    .await
-                    .map_err(|error| object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    })?;
-            let mut refs = previous.runs.clone();
-            for level in 0..=target_level {
-                refs.remove(&level);
-            }
-            refs.insert(target_level, merged_reference);
-            let (base, prepared_map) = self
-                .externalize_catalog_run_routing(&previous.base, &mut refs, current_map)
-                .await
-                .map_err(|error| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                })?;
-            (
-                DeltaCatalog {
-                    sidecars: None,
-                    generation,
-                    base,
-                    runs: refs,
-                    deltas: Vec::new(),
-                },
-                witness
-                    .runs
-                    .iter()
-                    .filter(|(level, _)| **level > target_level)
-                    .map(|(level, run)| (*level, run.clone()))
-                    .collect(),
-                None,
-                prepared_map,
-            )
-        } else {
-            // `candidate` is the complete index only without a lazy base.
-            if lazy.base.is_some() {
-                return Err(object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: "cannot checkpoint a partially materialized sharded catalog".into(),
-                });
-            }
-            let checkpoint = encode_index_checkpoint(
-                candidate,
-                Digest::from(blake3::hash(b"casita authoritative pack index v1\0")),
-            )
-            .map_err(|error| object_store::Error::Generic {
-                store: "pack index catalog",
-                source: Box::new(error),
-            })?;
-            let base = if checkpoint.len() <= INDEX_INLINE_BASE_MAX_BYTES {
-                CatalogBase::Inline(checkpoint)
-            } else {
-                drop(checkpoint);
-                let shard_bits = recommended_shard_bits(
-                    candidate.chunks.len() as u64,
-                    DEFAULT_SHARD_TARGET_BYTES,
-                )
-                .map_err(|error| object_store::Error::Generic {
-                    store: "pack index catalog",
-                    source: Box::new(error),
-                })?;
-                let sharded = encode_index_shards(candidate, shard_bits).map_err(|error| {
-                    object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    }
-                })?;
-                self.mark_catalog_reclaim_due().await.map_err(|error| {
-                    object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    }
-                })?;
-                let mut publication = self.catalog_object_publication();
-                for (digest, bytes) in &sharded.objects {
-                    publication
-                        .put(*digest, bytes.clone())
-                        .await
-                        .map_err(|error| object_store::Error::Generic {
-                            store: "pack index catalog",
-                            source: Box::new(error),
-                        })?;
-                }
-                publication
-                    .put(sharded.map_digest, sharded.map)
-                    .await
-                    .map_err(|error| object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    })?;
-                publication
-                    .finish()
-                    .await
-                    .map_err(|error| object_store::Error::Generic {
-                        store: "pack index catalog",
-                        source: Box::new(error),
-                    })?;
-                CatalogBase::Sharded {
-                    root: sharded.map_digest,
-                    shard_bits,
-                }
-            };
-            (
-                DeltaCatalog {
-                    sidecars: None,
-                    generation,
-                    base,
-                    runs: Default::default(),
-                    deltas: Vec::new(),
-                },
-                BTreeMap::new(),
-                None,
-                None,
-            )
-        };
-        let catalog =
-            encode_delta_catalog(&root).map_err(|error| object_store::Error::Generic {
-                store: "pack index catalog",
-                source: Box::new(error),
-            })?;
-        Ok((
-            IndexCatalogWitness {
-                version: witness.version.clone(),
-                external: None,
-                pointer_digest: witness.pointer_digest,
-                generation,
-                root: Some(root),
-                runs: loaded_runs,
-                prepared_rebase,
-                prepared_map,
-            },
-            catalog,
-        ))
-    }
-
     async fn put_replacement_marker(&self, old: PackId, new: Option<PackId>) -> io::Result<()> {
         let marker = encode_replacement(old, new);
         let marker_id = Digest::from(blake3::hash(&marker));
@@ -6501,13 +3283,6 @@ impl PackedChunks {
             .fetch_add(1, Ordering::Relaxed);
         Ok(PackCompaction::Complete)
     }
-}
-
-fn index_publish_contended(error: &object_store::Error) -> bool {
-    matches!(
-        error,
-        object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }
-    )
 }
 
 fn object_store_io_error(error: object_store::Error) -> io::Error {
@@ -7016,6 +3791,13 @@ mod tests {
         catalog_deletes: Arc<AtomicU64>,
         delete_resume: Arc<tokio::sync::Notify>,
         fail_pack_puts: AtomicBool,
+        pack_pause: StdMutex<Option<PackPause>>,
+    }
+
+    #[derive(Debug)]
+    struct PackPause {
+        reached: tokio::sync::oneshot::Sender<()>,
+        resume: tokio::sync::oneshot::Receiver<()>,
     }
 
     impl FailingCatalogPutStore {
@@ -7028,6 +3810,7 @@ mod tests {
                 catalog_deletes: Arc::new(AtomicU64::new(0)),
                 delete_resume: Arc::new(tokio::sync::Notify::new()),
                 fail_pack_puts: AtomicBool::new(false),
+                pack_pause: StdMutex::new(None),
             }
         }
 
@@ -7068,13 +3851,18 @@ mod tests {
             payload: PutPayload,
             options: PutOptions,
         ) -> object_store::Result<PutResult> {
-            if self.fail_pack_puts.load(Ordering::SeqCst)
-                && location.parts().any(|part| part.as_ref() == PACKS_KIND)
-            {
-                return Err(object_store::Error::Generic {
-                    store: "pack-put-test",
-                    source: "injected pack PUT failure".into(),
-                });
+            if location.parts().any(|part| part.as_ref() == PACKS_KIND) {
+                let pause = self.pack_pause.lock().unwrap().take();
+                if let Some(pause) = pause {
+                    let _ = pause.reached.send(());
+                    let _ = pause.resume.await;
+                }
+                if self.fail_pack_puts.load(Ordering::SeqCst) {
+                    return Err(object_store::Error::Generic {
+                        store: "pack-put-test",
+                        source: "injected pack PUT failure".into(),
+                    });
+                }
             }
             if location.as_ref().contains("/pack-indexes/") {
                 let ordinal = self.catalog_puts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -7291,42 +4079,76 @@ mod tests {
 
     #[tokio::test]
     async fn staged_chunk_stays_visible_across_flush_handoff() {
-        let packed = PackedChunks::open_with_state_catalog(
-            Arc::new(InMemory::new()),
-            Path::from("flush-handoff"),
-            u64::MAX,
-            0,
-            &PackedChunks::empty_state_catalog().unwrap(),
-        )
-        .await
-        .unwrap();
-        let (meta, bytes) = chunk(b"read while its batch changes hands");
-        packed.put(meta.clone(), bytes.clone()).await.unwrap();
-        let (reached_tx, reached) = tokio::sync::oneshot::channel();
-        let (resume, resume_rx) = tokio::sync::oneshot::channel();
-        *packed.flush_handoff_hook.lock().unwrap() = Some(FlushHandoffHook {
-            reached: reached_tx,
-            resume: resume_rx,
-        });
-        let flush = tokio::spawn({
-            let packed = packed.clone();
-            async move { packed.flush().await }
-        });
-        reached.await.unwrap();
-        // The flush task is parked in the handoff and, on this single threaded
-        // runtime, only advances once the reads below yield. They therefore
-        // observe the handoff state itself, or wait for it to complete.
-        resume.send(()).unwrap();
-        let probed = packed.probe(&meta.digest).await.unwrap();
-        let read = packed.get(&meta.digest).await.unwrap();
-        flush.await.unwrap().unwrap();
-        assert!(probed, "probe missed a chunk mid flush");
-        assert_eq!(read, Some(bytes.clone()), "read missed a chunk mid flush");
-        assert_eq!(packed.get(&meta.digest).await.unwrap(), Some(bytes));
+        for cancel in [false, true] {
+            let fault = Arc::new(FailingCatalogPutStore::new());
+            let packed = PackedChunks::open_with_state_catalog(
+                fault.clone(),
+                Path::from("flush-handoff"),
+                u64::MAX,
+                0,
+                &PackedChunks::empty_state_catalog().unwrap(),
+            )
+            .await
+            .unwrap();
+            let (meta, bytes) = chunk(b"read during upload");
+            packed.put(meta.clone(), bytes.clone()).await.unwrap();
+            let (reached_tx, reached) = tokio::sync::oneshot::channel();
+            let (resume, resume_rx) = tokio::sync::oneshot::channel();
+            *fault.pack_pause.lock().unwrap() = Some(PackPause {
+                reached: reached_tx,
+                resume: resume_rx,
+            });
+            let flush = tokio::spawn({
+                let packed = packed.clone();
+                async move { packed.flush().await }
+            });
+            reached.await.unwrap();
+            assert!(packed.probe(&meta.digest).await.unwrap());
+            assert_eq!(
+                packed.metadata(&meta.digest).await.unwrap(),
+                Some(meta.size)
+            );
+            assert_eq!(packed.get(&meta.digest).await.unwrap(), Some(bytes.clone()));
+            if cancel {
+                flush.abort();
+                assert!(flush.await.unwrap_err().is_cancelled());
+                // A later upload must not displace the cancelled batch.
+                let (next, compressed) = chunk(b"next chunk");
+                packed.put(next.clone(), compressed).await.unwrap();
+                packed.flush().await.unwrap();
+                assert!(packed.location(&next.digest).await.unwrap().is_some());
+            } else {
+                resume.send(()).unwrap();
+                flush.await.unwrap().unwrap();
+            }
+            assert!(!packed.staging.contains(&meta.digest));
+            assert!(packed.location(&meta.digest).await.unwrap().is_some());
+            assert_eq!(packed.get(&meta.digest).await.unwrap(), Some(bytes));
+        }
     }
 
     #[tokio::test]
-    async fn failed_pack_upload_requeues_batch_in_order() {
+    async fn failed_full_pack_must_flush_before_another_chunk_is_admitted() {
+        let fault = Arc::new(FailingCatalogPutStore::new());
+        let writer = PackedChunks::open(fault.clone(), Path::from("full-retry"), 1)
+            .await
+            .unwrap();
+        let (first, bytes) = chunk(b"first");
+        let (next, more) = chunk(b"next");
+        fault.fail_pack_puts.store(true, Ordering::SeqCst);
+        writer.put(first.clone(), bytes).await.unwrap_err();
+        writer.put(next.clone(), more.clone()).await.unwrap_err();
+        assert!(writer.staging.contains(&first.digest));
+        assert!(!writer.staging.contains(&next.digest));
+        fault.fail_pack_puts.store(false, Ordering::SeqCst);
+        writer.put(next.clone(), more).await.unwrap();
+        let a = writer.location(&first.digest).await.unwrap().unwrap();
+        let b = writer.location(&next.digest).await.unwrap().unwrap();
+        assert_ne!(a.pack, b.pack);
+    }
+
+    #[tokio::test]
+    async fn failed_pack_upload_preserves_batch_in_order() {
         let fault = Arc::new(FailingCatalogPutStore::new());
         let objects: Arc<dyn ObjectStore> = fault.clone();
         let writer = PackedChunks::open(objects, Path::from("failed-pack-upload"), u64::MAX)
@@ -7341,23 +4163,22 @@ mod tests {
         fault.fail_pack_puts.store(true, Ordering::SeqCst);
         let error = writer.flush().await.unwrap_err();
         assert!(error.to_string().contains("injected pack PUT failure"));
-        {
-            let staging = writer.staging.lock().await;
-            let order: Vec<_> = staging.chunks.iter().map(|(meta, _)| meta.digest).collect();
-            let expected: Vec<_> = chunks.iter().map(|(meta, _)| meta.digest).collect();
-            assert_eq!(order, expected);
-            assert_eq!(staging.digests.len(), chunks.len());
-            let bytes: u64 = chunks.iter().map(|(_, bytes)| bytes.len() as u64).sum();
-            assert_eq!(staging.bytes, bytes);
+        let mut expected = Batch::default();
+        for (meta, bytes) in &chunks {
+            expected.push(meta.clone(), bytes.clone());
         }
-        assert!(writer.inflight.lock().await.is_none());
+        let expected = seal(&expected).unwrap();
         for (meta, bytes) in &chunks {
             assert_eq!(writer.get(&meta.digest).await.unwrap(), Some(bytes.clone()));
         }
         fault.fail_pack_puts.store(false, Ordering::SeqCst);
         writer.flush().await.unwrap();
-        assert!(writer.staging.lock().await.is_empty());
         for (meta, bytes) in &chunks {
+            assert!(!writer.staging.contains(&meta.digest));
+            assert_eq!(
+                writer.location(&meta.digest).await.unwrap().unwrap().pack,
+                expected.id
+            );
             assert_eq!(writer.get(&meta.digest).await.unwrap(), Some(bytes.clone()));
         }
     }
@@ -10216,34 +7037,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn retirement_queue_restores_pending_and_unvisited_paths_without_replaying_finished_batches() {
-        let original: HashSet<_> = (0..2501)
-            .map(|n| Path::from(format!("retired/{n}")))
-            .collect();
-        let ready = StdMutex::new(original.clone());
-        let mut cleanup = RetirementCleanup {
-            ready: &ready,
-            paths: std::mem::take(&mut *ready.lock().unwrap()).into_iter(),
-            pending: Vec::new(),
-        };
-        assert!(cleanup.next_batch());
-        assert_eq!(cleanup.pending.len(), 1000);
-        let held = cleanup.pending[0].clone();
-        let removed: HashSet<_> = cleanup.pending.iter().skip(1).cloned().collect();
-        cleanup.finish_batch(vec![held.clone()]);
-        let concurrent = Path::from("new/retirement");
-        ready.lock().unwrap().insert(concurrent.clone());
-        assert!(cleanup.next_batch());
-        assert_eq!(cleanup.pending.len(), 1000);
-        assert_eq!(cleanup.paths.len(), 501);
-        drop(cleanup); // Cancellation/error during the second batch.
-        let mut expected: HashSet<_> = original.difference(&removed).cloned().collect();
-        expected.insert(concurrent);
-        assert_eq!(*ready.lock().unwrap(), expected);
-        assert!(ready.lock().unwrap().contains(&held));
-    }
-
     #[tokio::test]
     async fn payload_cleanup_visits_an_all_held_queue_once_and_reclaims_after_release() {
         use crate::metadata::{DataPin, PinResource, PinScope, PinStore};
@@ -11292,11 +8085,9 @@ mod tests {
             .await
             .unwrap();
         let ledger = Arc::new(crate::metadata::MemoryPinStore::default());
-        let mark = CatalogPinMark {
-            store: ledger.clone(),
-            inventory: Arc::new(ledger.inventory().await.unwrap()),
-            owned_claims: Arc::default(),
-        };
+        let mark = CatalogPinMark::capture(ledger.clone(), BTreeSet::new())
+            .await
+            .unwrap();
         let token = ledger
             .register(DataPin {
                 scope: PinScope::Staging,
@@ -11978,6 +8769,70 @@ mod tests {
             deltas: Vec::new(),
         };
         assert!(fresh.catalog_rebase_due(&reference_limited, &[0; 8]));
+    }
+
+    #[tokio::test]
+    async fn cancelled_standalone_run_load_leaves_changes_for_the_next_flush() {
+        let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let base = Path::from("cancelled-run-load");
+        let shards = encode_index_shards(&Index::default(), 2).unwrap();
+        let run = encode_catalog_run(&CatalogRun {
+            first_generation: 2,
+            last_generation: 2,
+            delta: encode_index_mutations(&Index::default(), &IndexMutations::default()).unwrap(),
+        })
+        .unwrap();
+        let reference = CatalogRunRef {
+            digest: blake3::hash(&run).into(),
+            first_generation: 2,
+            last_generation: 2,
+            encoded_bytes: run.len() as u64,
+            query: Some(catalog_run_query_ref(&run).unwrap()),
+        };
+        for (digest, bytes) in [(shards.map_digest, shards.map), (reference.digest, run)] {
+            put_object(
+                &objects,
+                &sharded_path(&base, INDEXES_KIND, &digest),
+                bytes,
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        let catalog = encode_delta_catalog(&DeltaCatalog {
+            sidecars: None,
+            generation: 2,
+            base: CatalogBase::Sharded {
+                root: shards.map_digest,
+                shard_bits: 2,
+            },
+            runs: BTreeMap::from([(0, reference)]),
+            deltas: Vec::new(),
+        })
+        .unwrap();
+        put_object(
+            &objects,
+            &base.clone().join(INDEX_POINTER_NAME),
+            catalog,
+            false,
+        )
+        .await
+        .unwrap();
+        let writer = PackedChunks::open(objects.clone(), base.clone(), u64::MAX)
+            .await
+            .unwrap();
+        let added = BlobId::new(blake3::hash(b"new manifest").into());
+        writer.register_manifest(added);
+        {
+            // Stop the flush at the first run load, before it captures pending changes.
+            let _load = writer.catalog_run_load.lock().await;
+            let mut flush = std::pin::pin!(writer.flush());
+            assert!(futures::poll!(&mut flush).is_pending());
+        }
+        assert!(writer.index_dirty.load(Ordering::Acquire));
+        writer.flush().await.unwrap();
+        let reopened = PackedChunks::open(objects, base, u64::MAX).await.unwrap();
+        assert!(reopened.catalog_contains_manifest(added).await.unwrap());
     }
 
     #[tokio::test]
