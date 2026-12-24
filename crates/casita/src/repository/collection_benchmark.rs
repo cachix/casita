@@ -156,6 +156,8 @@ async fn benchmark_root_eviction() {
             assert!(snapshot.scan(&prefix, None, 1).await.unwrap().is_empty());
             drop(snapshot);
             assert!(reopened.fsck().await.unwrap().is_clean());
+            // Drain the fsck reader before its temporary repository disappears.
+            crate::flush_repository_leases().await.unwrap();
         }
         println!("eviction_{count}_nanos {}", elapsed / iterations as u128);
         println!(

@@ -1931,6 +1931,16 @@
       "correctness": ["conditional mixed-policy commits", "exact surviving roots and object counts", "byte-exact checkout after eviction", "final vacuum and clean fsck after reopen"]
     },
     {
+      "id": "build-cache-vacuum",
+      "suite_id": "collection-and-fsck",
+      "title": "Vacuum phase timings for full and selective build cache holds",
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": ["--probe", "build-cache-vacuum", "--iterations", "1"],
+      "profiles": ["custom"],
+      "correctness": ["complete per-vacuum phase traces", "exact surviving roots and object counts", "byte-exact deferred checkout", "clean fsck after reopen"]
+    },
+    {
       "id": "root-eviction",
       "suite_id": "collection-and-fsck",
       "title": "Batched local pressure eviction with shared build artifacts",

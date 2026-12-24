@@ -716,6 +716,23 @@ Additional coverage is available through:
   Reproduce with `benchmark run build-cache-retention --iterations 2
   --repetitions 3 --output benchmarks/results/build-cache-retention.json`
   or `benchmark all --suites build-cache-retention,root-eviction --profile smoke`.
+- `build-cache-vacuum` profiles the same local build cache workload in a
+  separate process with collection timing enabled. Run
+  `benchmark run build-cache-vacuum --iterations 2 --repetitions 3
+  --output benchmarks/results/build-cache-vacuum.json` for both hold orders
+  or `benchmark all --suites build-cache-vacuum --profile smoke` for one.
+  Each sample's `profiles` maps case names to the pressure pass and the
+  cleanup vacuum after checkout. `pressure.scan_seconds` covers candidate
+  selection. Each item in `pressure.batches` separates root removal time
+  (`release_seconds`) from vacuum time (`seconds`). The serial `phases` and
+  `other_seconds` account for that vacuum. Database work inside pruning
+  and pack compaction inside sweeping are nested diagnostics. For concurrent
+  compactions, `busy_seconds` counts overlapping intervals once. Both windows
+  include `pin_ledger.journal_append_sync` with the number of journal syncs
+  and their summed duration inside the measured phases. Raw events remain in
+  `stdout`. The driver checks every vacuum boundary and phase, including
+  cleanup. Use `build-cache-retention`
+  for end-to-end timings without the tracing subscriber.
 - `root-eviction` measures publication separately from pressure
   eviction and vacuum for 1 to 4,096 evictable names. It also times a pressure
   pass over 4,096 permanent names and checks that all survive.

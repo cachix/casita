@@ -136,6 +136,7 @@ SMOKE = {
     "deletion-ordering": ["--iterations", "1"],
     "root-eviction": [],
     "build-cache-retention": [],
+    "build-cache-vacuum": [],
     "catalog-maintenance": ["--iterations", "100"],
     "catalog-durability": ["--iterations", "10"],
     "catalog-synchronization": ["--iterations", "10", "--entries", "256"],

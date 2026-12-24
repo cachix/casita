@@ -16,6 +16,7 @@ PROBES = {
     "deletion-ordering": "repository::collection_benchmark::benchmark_collection_deletion_ordering",
     "root-eviction": "repository::collection_benchmark::benchmark_root_eviction",
     "build-cache-retention": "repository::build_cache_benchmark::benchmark_build_cache_retention",
+    "build-cache-vacuum": "repository::build_cache_benchmark::benchmark_build_cache_vacuum",
     "catalog-maintenance": "blob::pack::benchmarks::benchmark_catalog_reclaim_marker_probe",
     "catalog-durability": "blob::pack::benchmarks::benchmark_local_catalog_durable_publication",
     "logical-state": "metadata::s3wal_shard::tests::benchmark_logical_state_shards_scale",
@@ -48,6 +49,7 @@ SUITES = {
     "deletion-ordering": "collection-and-fsck",
     "root-eviction": "collection-and-fsck",
     "build-cache-retention": "collection-and-fsck",
+    "build-cache-vacuum": "collection-and-fsck",
 }
 
 def checkpoint_corpora(value):
@@ -197,10 +199,13 @@ def build_cache_metrics(metrics, iterations):
                 prefix = f"cache_{count}_{scope}_i{iteration}_"
                 expected.update(prefix + key for key in ("publication_nanos", "eviction_nanos",
                                 "vacuums", "retained_objects", "checkout_nanos", "cleanup_nanos"))
+                if (metrics.get(prefix + "vacuums") != (12 if count == 1024 else 24)
+                        or metrics.get(prefix + "retained_objects") != (count if scope == "snapshot" else 64)):
+                    raise common.BenchmarkError("build cache full matrix requires exact vacuum and live object counts")
                 if scope == "selected":
                     expected.add(prefix + "narrow_nanos")
     if not expected.issubset(metrics) or metrics.get("cache_iterations") != iterations:
-        raise common.BenchmarkError("build-cache-retention probe did not complete its full matrix")
+        raise common.BenchmarkError("build cache probe did not complete its full matrix")
     return metrics
 
 def main(argv=None):
@@ -264,8 +269,11 @@ def main(argv=None):
                 validate_checkpoint_traversal(metrics)
             if args.probe == "s3wal-publication-checkpoints":
                 validate_checkpoint_publication(metrics, args.checkpoint_corpora)
-            if args.probe == "build-cache-retention":
+            if args.probe in {"build-cache-retention", "build-cache-vacuum"}:
                 metrics = build_cache_metrics(metrics, args.iterations)
+            if args.probe == "build-cache-vacuum":
+                from benchmarks.suites.build_cache_vacuum import parse_profiles
+                timing["profiles"] = parse_profiles(output, metrics)
             if args.probe == "root-eviction":
                 metrics = {key: value for key, value in metrics.items() if key.startswith("eviction_")}
                 expected = {f"eviction_{count}_{metric}"

@@ -1,6 +1,7 @@
-//! Standalone local build cache workload for `benchmark run build-cache-retention`.
+//! Shared local workload for the build-cache-retention and build-cache-vacuum probes.
 
 use super::*;
+use crate::gc_timing::Timings;
 use std::time::Instant;
 
 // Each group is one build tree and its independently reusable compiler outputs.
@@ -83,7 +84,17 @@ async fn populate(repo: &Local, count: usize, release: &RootName) -> u128 {
     publication
 }
 
-async fn run_case(count: usize, selected: bool, iteration: usize) {
+// Exact test selection gives the tracing subscriber one pressure loop at a time.
+// Drain the trace outside the measured interval, before checkout or integrity work.
+fn record_profile(timings: &Timings, label: &str, window: &str, start: Instant) {
+    let events = serde_json::json!({
+        "phases": timings.take(start),
+        "ledger": timings.take_ledger(),
+    });
+    println!("vacuum_profile {label} {window} {events}");
+}
+
+async fn run_case(count: usize, selected: bool, iteration: usize, timings: Option<&Timings>) {
     let directory = tempfile::tempdir().unwrap();
     let repo = Repository::local(directory.path()).await.unwrap();
     let release = RootName::try_from("release").unwrap();
@@ -115,6 +126,9 @@ async fn run_case(count: usize, selected: bool, iteration: usize) {
     crate::flush_repository_leases().await.unwrap();
 
     // Keep pressure active independently of the size and load of the host disk.
+    if let Some(timings) = timings {
+        timings.reset();
+    }
     let mut probes = 0;
     let started = Instant::now();
     let released = repo
@@ -125,6 +139,9 @@ async fn run_case(count: usize, selected: bool, iteration: usize) {
         .await
         .unwrap();
     let eviction = started.elapsed().as_nanos();
+    if let Some(timings) = timings {
+        record_profile(timings, &label, "pressure", started);
+    }
     assert_eq!(released, count);
     assert_eq!(probes - 1, if count == 1024 { 12 } else { 24 });
     println!("{label}_eviction_nanos {eviction}");
@@ -159,9 +176,15 @@ async fn run_case(count: usize, selected: bool, iteration: usize) {
     }
     drop(hold);
     crate::flush_repository_leases().await.unwrap();
+    if let Some(timings) = timings {
+        timings.reset();
+    }
     let started = Instant::now();
     let removed = repo.vacuum().await.unwrap().removed.logical_objects;
     let cleanup = started.elapsed().as_nanos();
+    if let Some(timings) = timings {
+        record_profile(timings, &label, "cleanup", started);
+    }
     assert_eq!(removed, retained - GROUP);
     drop(repo);
     let reopened = Repository::local(directory.path()).await.unwrap();
@@ -170,6 +193,8 @@ async fn run_case(count: usize, selected: bool, iteration: usize) {
         Some(RootRetention::Permanent)
     );
     assert!(reopened.fsck().await.unwrap().is_clean());
+    // Drain the fsck reader before its temporary repository disappears.
+    crate::flush_repository_leases().await.unwrap();
 
     println!("{label}_retained_objects {retained}");
     println!("{label}_checkout_nanos {checkout}");
@@ -179,6 +204,16 @@ async fn run_case(count: usize, selected: bool, iteration: usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "performance probe; run through benchmark run build-cache-retention"]
 async fn benchmark_build_cache_retention() {
+    run_cases(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "phase profile; run through benchmark run build-cache-vacuum"]
+async fn benchmark_build_cache_vacuum() {
+    run_cases(Some(&Timings::install())).await;
+}
+
+async fn run_cases(timings: Option<&Timings>) {
     let iterations: usize = std::env::var("CASITA_BUILD_CACHE_BENCH_ITERATIONS")
         .unwrap_or_else(|_| "1".into())
         .parse()
@@ -188,7 +223,7 @@ async fn benchmark_build_cache_retention() {
         for count in [1024, 4096] {
             let selected_first = !iteration.is_multiple_of(2);
             for selected in [selected_first, !selected_first] {
-                run_case(count, selected, iteration).await;
+                run_case(count, selected, iteration, timings).await;
             }
         }
     }

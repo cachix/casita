@@ -13,8 +13,8 @@ use crate::metadata::{MetadataChange, MetadataCheck, MetadataKey, MetadataMutati
 use crate::{NamespaceId, RootName};
 
 use super::{
-    BlobGc, BlobStore, ConditionalPublishResult, MetadataError, MetadataStore, ObjectKey,
-    Repository, RepositoryError, RootBatch,
+    BlobGc, BlobStore, CollectionPhase, ConditionalPublishResult, MetadataError, MetadataStore,
+    ObjectKey, Repository, RepositoryError, RootBatch,
 };
 
 /// Whether disk-pressure collection may release a named root.
@@ -280,10 +280,13 @@ where
             return Ok(0);
         }
 
+        let scan = CollectionPhase::new("pressure_candidates");
         let mut candidates = self.eviction_candidates().await?;
+        drop(scan);
         let mut batch_size = 1;
         let mut released = 0;
         while !candidates.is_empty() {
+            let release = CollectionPhase::new("pressure_release");
             let mut batch = Vec::with_capacity(batch_size);
             while batch.len() < batch_size
                 && let Some(Reverse(candidate)) = candidates.pop()
@@ -291,12 +294,15 @@ where
                 batch.push(candidate);
             }
             let removed = self.evict_batch(batch).await?;
+            drop(release);
             if removed == 0 {
                 continue;
             }
             released += removed;
             tracing::info!(removed, released, "evicted roots under disk pressure");
+            let vacuum = CollectionPhase::new("pressure_vacuum");
             self.try_vacuum().await?;
+            drop(vacuum);
             if !probe()
                 .await?
                 .used_percent_at_least(PRESSURE_RECOVERY_USED_PERCENT)

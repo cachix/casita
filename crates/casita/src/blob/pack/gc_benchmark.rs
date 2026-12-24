@@ -1,11 +1,9 @@
 //! End-to-end local GC while historical selected readers remain live.
 use super::*;
+use crate::gc_timing::Timings;
 use crate::metadata::{MetadataStore, RootChange, flush_repository_leases};
 use crate::sync::{TransferSelection, TransferSource};
 use tokio::io::AsyncReadExt;
-
-#[path = "../../../benches/bench_util/gc_timing.rs"]
-mod gc_timing;
 
 fn payload(seed: usize) -> Vec<u8> {
     (0..128)
@@ -42,7 +40,7 @@ async fn benchmark_held_catalog_gc() {
         .parse()
         .unwrap();
     assert!(count >= 2 && holds > 0);
-    let timings = gc_timing::Timings::install();
+    let timings = Timings::install();
     let directory = tempfile::tempdir().unwrap();
     let source = crate::repository::Repository::local(directory.path())
         .await

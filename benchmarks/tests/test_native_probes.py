@@ -245,6 +245,10 @@ class NativeProbeTests(unittest.TestCase):
             with self.assertRaisesRegex(suite.common.BenchmarkError, "full matrix"):
                 suite.build_cache_metrics(incomplete, 2)
 
+        for key in ("cache_1024_selected_i1_retained_objects", "cache_4096_snapshot_i0_vacuums"):
+            with self.assertRaisesRegex(suite.common.BenchmarkError, "full matrix"):
+                suite.build_cache_metrics({**metrics, key: 0}, 2)
+
     def test_root_eviction_reports_publication_and_permanent_only_costs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -268,6 +272,7 @@ class NativeProbeTests(unittest.TestCase):
             for probe, metrics in [
                 ("root-eviction", "eviction_iterations 100 eviction_1_nanos 10"),
                 ("build-cache-retention", "cache_iterations 100 cache_1024_snapshot_i0_vacuums 12"),
+                ("build-cache-vacuum", "cache_iterations 100 cache_1024_snapshot_i0_vacuums 12"),
             ]:
                 binary = fake_probe(root, metrics)
                 with self.assertRaisesRegex(suite.common.BenchmarkError, "full matrix"):
