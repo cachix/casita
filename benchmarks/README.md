@@ -732,6 +732,7 @@ Additional coverage is available through:
   Run `benchmark run build-cache-batches --iterations 2 --repetitions 3
   --output benchmarks/results/build-cache-batches.json` or
   `benchmark all --suites build-cache-batches --profile smoke`.
+  See the [paired timings and recovery tradeoffs](reports/2026-12-24-build-cache-batches/README.md).
 - `build-cache-vacuum` profiles the same local build cache workload in a
   separate process with collection timing enabled. Run
   `benchmark run build-cache-vacuum --iterations 2 --repetitions 3
