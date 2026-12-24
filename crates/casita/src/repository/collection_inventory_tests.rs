@@ -409,7 +409,7 @@ async fn pinned_payloads_keep_chunks_across_spill_and_page_boundaries() {
     // stale, but every chunk stays live while the pin holds. More than one
     // frontier of chunk pins crosses the pin inventory's batch boundary.
     let mut chunk_pinned = Vec::new();
-    for index in 0..CLOSURE_FRONTIER + 4 {
+    for index in 0..TRAVERSAL_PAGE + 4 {
         chunk_pinned.push(
             mutation
                 .stage_blob(&Repeated(2).bytes(2000 + index))
@@ -457,7 +457,7 @@ async fn pinned_payloads_keep_chunks_across_spill_and_page_boundaries() {
         assert!(chunks.len() >= 2);
         pinned_chunks.extend(chunks.into_iter().map(|chunk| chunk.digest));
     }
-    assert!(pinned_chunks.len() > CLOSURE_FRONTIER);
+    assert!(pinned_chunks.len() > TRAVERSAL_PAGE);
     assert!(pinned_chunks.is_disjoint(&orphan_chunks));
     // Absent pins precede no physical data and must be tolerated.
     let resources: BTreeSet<_> = pinned
@@ -466,7 +466,7 @@ async fn pinned_payloads_keep_chunks_across_spill_and_page_boundaries() {
         .chain((0..3u8).map(|index| PinResource::Blob(BlobId::new(Digest::hash(&[b'p', index])))))
         .chain(pinned_chunks.iter().copied().map(PinResource::Chunk))
         .collect();
-    assert!(resources.len() > 2 * CLOSURE_FRONTIER);
+    assert!(resources.len() > 2 * TRAVERSAL_PAGE);
     let ledger = repository.metadata().pin_store().await.unwrap();
     let pin = DataPinLease::acquire(
         ledger,

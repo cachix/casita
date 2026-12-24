@@ -1871,7 +1871,7 @@
     {
       "id": "graph-traversal",
       "suite_id": "graph-traversal",
-      "title": "Forced-spill verification and collection",
+      "title": "Forced-spill fsck and collection",
       "kind": "module",
       "target": "benchmarks.suites.graph",
       "profiles": [
@@ -1879,6 +1879,44 @@
         "standard",
         "frontier"
       ]
+    },
+    {
+      "id": "graph-fanout",
+      "suite_id": "graph-traversal",
+      "title": "Direct closure verification and collection across the 256-link page boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.graph_fanout",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact complete closure", "verified spill and memory controls", "zero GC removals", "unchanged revision and checkout", "no leftover spill files"]
+    },
+    {
+      "id": "collection-phases",
+      "suite_id": "graph-traversal",
+      "title": "Collection phases and untraced controls across the 256-link page boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.graph_fanout",
+      "default_arguments": ["--collection-phases"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["complete ordered collection timings", "exact root listing control", "zero GC removals", "unchanged revision and checkout", "verified spill and cleanup"]
+    },
+    {
+      "id": "collection-reuse",
+      "suite_id": "graph-traversal",
+      "title": "First and repeated collections on one open repository",
+      "kind": "module",
+      "target": "benchmarks.suites.collection_reuse",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["clean fsck with exact counts", "zero removals on every pass", "unchanged root, revision and checkout", "verified spill and cleanup"]
+    },
+    {
+      "id": "spill-phases",
+      "suite_id": "graph-traversal",
+      "title": "Spill database open, read and write time during collection",
+      "kind": "module",
+      "target": "benchmarks.suites.collection_reuse",
+      "default_arguments": ["--profile-spill"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact spill open count", "bounded phase durations", "exact fit and overflow", "zero removals", "clean fsck and unchanged checkout", "spill cleanup"]
     },
     {
       "id": "git-scale",
@@ -3106,7 +3144,7 @@
       "layer": "scale",
       "status": "implemented",
       "runner": "benchmark run graph-traversal",
-      "summary": "Forced-spill closure verification and collection across wide-tree object-count and spill-budget sweeps; depth and restart sweeps remain future work.",
+      "summary": "Closure verification, fsck and collection across directory widths, page boundaries and spill limits.",
       "dimensions": [
         "correctness",
         "latency",
@@ -3118,7 +3156,14 @@
       ],
       "operations": [
         "verify-closure",
-        "collect"
+        "object-show",
+        "collect",
+        "collect-traced",
+        "collect-first",
+        "collect-reused",
+        "collect-first-profiled",
+        "collect-reused-profiled",
+        "root-ls"
       ],
       "comparators": []
     },

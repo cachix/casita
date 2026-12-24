@@ -249,7 +249,7 @@ where
         let mut records = snapshot
             .objects_unordered()
             .map_ok(|record| record.key().clone())
-            .try_chunks(CLOSURE_FRONTIER);
+            .try_chunks(TRAVERSAL_PAGE);
         while let Some(keys) = records.next().await {
             let keys = keys.map_err(|error| error.1)?;
             logical_objects += live_objects
@@ -1101,7 +1101,7 @@ where
         loop {
             let keys = logical
                 .live_objects
-                .page(after.clone(), CLOSURE_FRONTIER)
+                .page(after.clone(), TRAVERSAL_PAGE)
                 .await?;
             let Some(last) = keys.last().cloned() else {
                 break;
@@ -1134,7 +1134,7 @@ where
         // one-chunk payloads without one guaranteed-miss object-store GET per
         // payload during the chunk mark pass.
         let mut physical_blobs = SpillSet::new(area.clone(), "physical-blobs");
-        let mut blobs = self.payloads.list_blobs().try_chunks(CLOSURE_FRONTIER);
+        let mut blobs = self.payloads.list_blobs().try_chunks(TRAVERSAL_PAGE);
         while let Some(page) = blobs.next().await {
             physical_blobs
                 .insert_batch(&page.map_err(|error| error.1)?)
@@ -1146,7 +1146,7 @@ where
         let mut live_chunks = LiveChunks::new(area.clone());
         let mut after = None;
         loop {
-            let payloads = live_payloads.page(after, CLOSURE_FRONTIER).await?;
+            let payloads = live_payloads.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = payloads.last().copied() else {
                 break;
             };
@@ -1181,7 +1181,7 @@ where
         // manifest may still be in flight; retain existing representations and
         // tolerate the absent ones until the write completes.
         let mut pinned_payloads = SpillSet::new(area.clone(), "pinned-payloads");
-        let mut blobs = Vec::with_capacity(CLOSURE_FRONTIER);
+        let mut blobs = Vec::with_capacity(TRAVERSAL_PAGE);
         let resources = logical
             .pins
             .pins
@@ -1191,7 +1191,7 @@ where
             match resource {
                 crate::metadata::PinResource::Blob(blob) => {
                     blobs.push(*blob);
-                    if blobs.len() == CLOSURE_FRONTIER {
+                    if blobs.len() == TRAVERSAL_PAGE {
                         pinned_payloads.insert_batch(&blobs).await?;
                         blobs.clear();
                     }
@@ -1207,7 +1207,7 @@ where
         let pinned_payloads = pinned_payloads.freeze().await?;
         let mut after = None;
         loop {
-            let page = pinned_payloads.page(after, CLOSURE_FRONTIER).await?;
+            let page = pinned_payloads.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = page.last().copied() else {
                 break;
             };
@@ -1232,7 +1232,7 @@ where
         let mut stale_blobs = SpillSet::new(area.clone(), "stale-blobs");
         let mut after = None;
         loop {
-            let blobs = physical_blobs.page(after, CLOSURE_FRONTIER).await?;
+            let blobs = physical_blobs.page(after, TRAVERSAL_PAGE).await?;
             let Some(last) = blobs.last().copied() else {
                 break;
             };
@@ -1257,7 +1257,7 @@ where
         drop(physical_blobs);
         let live_chunks = live_chunks.freeze().await?;
         let mut stale_chunks = SpillSet::new(area.clone(), "stale-chunks");
-        let mut chunks = self.payloads.list_chunks().try_chunks(CLOSURE_FRONTIER);
+        let mut chunks = self.payloads.list_chunks().try_chunks(TRAVERSAL_PAGE);
         while let Some(page) = chunks.next().await {
             let page = page.map_err(|error| error.1)?;
             let live = live_chunks.contains_batch(&page).await?;
@@ -1310,7 +1310,7 @@ impl LiveChunks {
     fn new(area: SpillArea) -> Self {
         Self {
             marked: SpillSet::new(area, "live-chunks"),
-            pending: Vec::with_capacity(CLOSURE_FRONTIER),
+            pending: Vec::with_capacity(TRAVERSAL_PAGE),
         }
     }
 
@@ -1325,7 +1325,7 @@ impl LiveChunks {
                 continue;
             }
             self.pending.push(chunk);
-            if self.pending.len() == CLOSURE_FRONTIER {
+            if self.pending.len() == TRAVERSAL_PAGE {
                 self.flush().await?;
             }
         }
@@ -1360,12 +1360,9 @@ async fn live_chunk_buffer_stays_bounded_across_manifests_and_pins() {
     let capacity = chunks.pending.capacity();
     let digest = |i: usize| ChunkId::new(crate::Digest::hash(&i.to_le_bytes()));
     chunks.mark([digest(0)]).await.unwrap();
-    chunks
-        .mark((1..CLOSURE_FRONTIER).map(digest))
-        .await
-        .unwrap();
+    chunks.mark((1..TRAVERSAL_PAGE).map(digest)).await.unwrap();
     assert!(chunks.pending.is_empty());
-    let end = 16 * CLOSURE_FRONTIER + 1;
+    let end = 16 * TRAVERSAL_PAGE + 1;
     chunks.mark((0..end).map(digest)).await.unwrap();
     assert_eq!(chunks.pending.capacity(), capacity);
     assert_eq!(chunks.pending, [digest(end - 1)]);
@@ -1435,23 +1432,6 @@ pub(super) struct CollectionPlan {
     pub(super) preview: CollectionPreview,
 }
 
-/// An absent record still needs a slot. Otherwise a zip can silently skip
-/// the object limit, validation and link expansion for the remaining keys.
-async fn mark_records(
-    snapshot: &dyn MetadataSnapshot,
-    keys: &[ObjectKey],
-) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
-    let records = snapshot.object_batch(keys).await?;
-    if records.len() != keys.len() {
-        return Err(MetadataError::Backend(format!(
-            "collection marking requested {} records but received {} results",
-            keys.len(),
-            records.len()
-        )));
-    }
-    Ok(records)
-}
-
 /// Mark everything reachable from every named root.
 ///
 /// The marked set spills like any other traversal, so collection on a
@@ -1470,25 +1450,13 @@ pub(super) async fn mark_named_roots(
         queue.push((None, root.target().clone())).await?;
     }
     drop(roots);
-    loop {
-        // Resolved a frontier at a time for the same reason the closure walk
-        // is: the mark pass reads every live record, and a per-record state
-        // call costs far more than the record.
-        let mut frontier = Vec::new();
-        while frontier.len() < CLOSURE_FRONTIER {
-            let Some(step) = queue.pop().await? else {
-                break;
-            };
-            frontier.push(step);
-        }
-        if frontier.is_empty() {
-            break;
-        }
+    let mut frontier = Frontier::default();
+    while frontier.load(&mut queue, TRAVERSAL_PAGE).await?.is_some() {
         // Mark before fetching so repeated edges are read once. Validate
         // earlier records before the next insertion can spend spill budget
         // shared with the queue. Keep the original FIFO frontier intact.
-        let mut steps = frontier.into_iter();
-        while !steps.as_slice().is_empty() {
+        let mut steps = frontier.drain().peekable();
+        while steps.peek().is_some() {
             let mut visited = marked.len();
             let mut pending = Vec::new();
             for (from, key) in steps.by_ref() {
@@ -1503,7 +1471,7 @@ pub(super) async fn mark_named_roots(
                 break;
             }
             let keys: Vec<_> = pending.iter().map(|(_, key)| key.clone()).collect();
-            let found = mark_records(snapshot, &keys).await?;
+            let found = RecordSource::Snapshot(snapshot).batch(&keys).await?;
 
             for ((from, key), record) in pending.into_iter().zip(found) {
                 visited += 1;
@@ -1556,9 +1524,7 @@ pub(super) async fn mark_pin_scopes(
             if marked.insert(record.key().clone()).await? {
                 // An old incomplete object can gain a committed dependency
                 // later. Retain that dependency to keep the current graph valid.
-                for target in record.links() {
-                    queue.push((None, target.clone())).await?;
-                }
+                queue.push_links(None, record.links()).await?;
             }
             if marked.len() > max_objects {
                 return Err(RepositoryError::LimitExceeded(format!(
@@ -1589,7 +1555,7 @@ pub(super) async fn mark_pin_scopes(
     };
     loop {
         let mut keys = Vec::new();
-        while keys.len() < CLOSURE_FRONTIER {
+        while keys.len() < TRAVERSAL_PAGE {
             let Some((_, key)) = queue.pop().await? else {
                 break;
             };
@@ -1602,7 +1568,9 @@ pub(super) async fn mark_pin_scopes(
         if pending.keys().is_empty() {
             continue;
         }
-        let records = mark_records(snapshot, pending.keys()).await?;
+        let records = RecordSource::Snapshot(snapshot)
+            .batch(pending.keys())
+            .await?;
         for record in records {
             let Some((record, count)) = pending.insert_next(record).await? else {
                 continue;
@@ -1612,9 +1580,7 @@ pub(super) async fn mark_pin_scopes(
                     "collection mark exceeded {max_objects} objects"
                 )));
             }
-            for target in record.links() {
-                queue.push((None, target.clone())).await?;
-            }
+            queue.push_links(None, record.links()).await?;
         }
     }
 }
