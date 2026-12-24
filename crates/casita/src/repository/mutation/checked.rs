@@ -60,14 +60,19 @@ impl<PS: BlobStore, SS: MetadataStore> Repository<PS, SS> {
     ) -> Result<MetadataCommitResult, RepositoryError> {
         let session = self.mutation_session().await?;
         loop {
-            let snapshot = self.state.snapshot().await?;
-            let revision = snapshot.revision();
-            for (check_index, (name, expected)) in commit.checks.iter().enumerate() {
-                if snapshot.root(name).await?.as_ref() != expected.as_ref() {
-                    return Ok(MetadataCommitResult::Conflict { check_index });
+            let revision = if commit.checks.is_empty() {
+                self.state.snapshot().await?.revision()
+            } else {
+                // A retry can read different root shards from those protected
+                // when the session opened. Pin this view through the last lookup.
+                let (snapshot, _pin) = crate::metadata::read_snapshot(self.state.as_ref()).await?;
+                for (check_index, (name, expected)) in commit.checks.iter().enumerate() {
+                    if snapshot.root(name).await?.as_ref() != expected.as_ref() {
+                        return Ok(MetadataCommitResult::Conflict { check_index });
+                    }
                 }
-            }
-            drop(snapshot);
+                snapshot.revision()
+            };
             match session
                 .publish_at_revision(revision, Vec::new(), commit.changes.clone())
                 .await

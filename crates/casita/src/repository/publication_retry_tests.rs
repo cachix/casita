@@ -1,8 +1,9 @@
 use super::*;
-use crate::metadata::{MemoryMetadataStore, PinResource};
+use crate::metadata::{MemoryMetadataStore, PinResource, PinStore};
 use crate::{
     MemoryBlobStore, MetadataChange, MetadataCheck, MetadataCommitResult, MetadataKey, NamespaceId,
 };
+use futures::stream::BoxStream;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,12 +11,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 enum Failure {
     Fenced,
     Mixed,
+    StaleWithNewShard,
     CommitThenTransient,
 }
 
 struct Script {
     remaining: AtomicUsize,
     attempts: AtomicUsize,
+    root_reads: AtomicUsize,
     failure: Failure,
     payload: Mutex<Option<BlobId>>,
     repoint: Mutex<Option<(RootName, ObjectKey)>>,
@@ -27,6 +30,55 @@ struct RetryStore {
     records: bool,
     inner: MemoryMetadataStore,
     script: Arc<Script>,
+}
+
+// Each revision needs a different immutable shard for lazy root lookups.
+struct ShardedSnapshot {
+    inner: Arc<dyn MetadataSnapshot>,
+    shard: PinResource,
+    pins: Arc<dyn PinStore>,
+    script: Arc<Script>,
+}
+
+#[async_trait]
+impl MetadataSnapshot for ShardedSnapshot {
+    fn revision(&self) -> crate::RepositoryRevision {
+        self.inner.revision()
+    }
+
+    fn generation(&self) -> Result<u64, MetadataError> {
+        self.inner.generation()
+    }
+
+    fn retention_resources(&self) -> BTreeSet<PinResource> {
+        BTreeSet::from([self.shard.clone()])
+    }
+
+    async fn root(&self, name: &RootName) -> Result<Option<ObjectKey>, MetadataError> {
+        let inventory = self.pins.inventory().await?;
+        assert!(
+            inventory
+                .pins
+                .values()
+                .any(|pin| pin.resources.contains(&self.shard)),
+            "unprotected root lookup in {:?}",
+            self.shard
+        );
+        self.script.root_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.root(name).await
+    }
+
+    async fn object(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, MetadataError> {
+        self.inner.object(key).await
+    }
+
+    fn objects(&self) -> BoxStream<'static, Result<ObjectRecord, MetadataError>> {
+        self.inner.objects()
+    }
+
+    fn roots(&self) -> BoxStream<'static, Result<crate::RootRecord, MetadataError>> {
+        self.inner.roots()
+    }
 }
 
 #[async_trait]
@@ -50,15 +102,25 @@ impl MetadataStore for RetryStore {
     }
 
     fn coordinates_payload_catalog(&self) -> bool {
-        self.inner.coordinates_payload_catalog()
+        matches!(self.script.failure, Failure::StaleWithNewShard)
+            || self.inner.coordinates_payload_catalog()
     }
 
-    async fn pin_store(&self) -> Result<Arc<dyn crate::metadata::PinStore>, MetadataError> {
+    async fn pin_store(&self) -> Result<Arc<dyn PinStore>, MetadataError> {
         self.inner.pin_store().await
     }
 
     async fn snapshot(&self) -> Result<Arc<dyn MetadataSnapshot>, MetadataError> {
-        self.inner.snapshot().await
+        let inner = self.inner.snapshot().await?;
+        if !matches!(self.script.failure, Failure::StaleWithNewShard) {
+            return Ok(inner);
+        }
+        Ok(Arc::new(ShardedSnapshot {
+            shard: PinResource::MetadataObject(format!("roots-{}", inner.revision())),
+            inner,
+            pins: self.pin_store().await?,
+            script: self.script.clone(),
+        }))
     }
 
     async fn commit(
@@ -101,7 +163,7 @@ impl MetadataStore for RetryStore {
                 Failure::Mixed if attempt.is_multiple_of(2) => {
                     Err(MetadataError::MaintenanceFenced)
                 }
-                Failure::Mixed => {
+                Failure::Mixed | Failure::StaleWithNewShard => {
                     let result = self.inner.commit(expected, MetadataMutation::new()).await?;
                     Err(MetadataError::StaleRevision {
                         expected: *expected,
@@ -140,12 +202,36 @@ fn retry_store(
         script: Arc::new(Script {
             remaining: AtomicUsize::new(failures),
             attempts: AtomicUsize::new(0),
+            root_reads: AtomicUsize::new(0),
             failure,
             payload: Mutex::new(None),
             repoint: Mutex::new(None),
             pause,
         }),
     }
+}
+
+#[tokio::test]
+async fn checked_commit_pins_the_new_root_shard_after_a_stale_revision() {
+    let repository = repository(Failure::StaleWithNewShard, 1, None);
+    let name = RootName::try_from("watched").unwrap();
+    let outcome = repository
+        .commit_metadata(
+            vec![MetadataCheck::Root {
+                name: name.clone(),
+                expected: None,
+            }],
+            vec![MetadataChange::RemoveRoot { name }],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, MetadataCommitResult::Committed { .. }));
+    let script = &repository.state.script;
+    assert_eq!(script.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(script.root_reads.load(Ordering::SeqCst), 2);
+    crate::flush_repository_leases().await.unwrap();
+    let pins = repository.state.pin_store().await.unwrap();
+    assert!(pins.inventory().await.unwrap().pins.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
