@@ -716,6 +716,22 @@ Additional coverage is available through:
   Reproduce with `benchmark run build-cache-retention --iterations 2
   --repetitions 3 --output benchmarks/results/build-cache-retention.json`
   or `benchmark all --suites build-cache-retention,root-eviction --profile smoke`.
+- `build-cache-batches` holds just the three selected builds and compares
+  two fixed schedules in a test-only loop. Both start with one root, use
+  the same candidate scan, checked removals and vacuums, and cap batches at
+  256. Doubling takes 2, 4, 8, 16, 32, 64 and 128 roots before the cap.
+  Pairing takes 6, 24, 96 and 128. Each iteration reverses the order.
+  The probe drains each fresh cache and records cumulative time after each
+  vacuum. Each sample's `recovery` groups all possible recovery goals by the
+  first vacuum that could stop eviction. For a goal of 32 names, for example,
+  doubling stops at 63 and pairing stops at 127. The difference is 64
+  additional names. The model assumes recovery after a given number of
+  released names, independent of how many physical bytes were reclaimed.
+  The probe checks every batch boundary, all 45 checked-out files, the
+  surviving release and the reopened repository's integrity.
+  Run `benchmark run build-cache-batches --iterations 2 --repetitions 3
+  --output benchmarks/results/build-cache-batches.json` or
+  `benchmark all --suites build-cache-batches --profile smoke`.
 - `build-cache-vacuum` profiles the same local build cache workload in a
   separate process with collection timing enabled. Run
   `benchmark run build-cache-vacuum --iterations 2 --repetitions 3

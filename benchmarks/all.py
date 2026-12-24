@@ -135,6 +135,7 @@ SMOKE = {
     "metadata-durability": ["--iterations", "10"],
     "deletion-ordering": ["--iterations", "1"],
     "root-eviction": [],
+    "build-cache-batches": [],
     "build-cache-retention": [],
     "build-cache-vacuum": [],
     "catalog-maintenance": ["--iterations", "100"],

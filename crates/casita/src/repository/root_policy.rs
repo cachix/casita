@@ -434,3 +434,32 @@ where
         Ok(0)
     }
 }
+
+// Replay an explicit schedule in the standalone benchmark only. Both arms
+// use the same scan, conditional removal and vacuum. The fixture has no
+// concurrent writers, so every candidate must still match at commit.
+#[cfg(all(test, unix))]
+impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
+    pub(super) async fn measure_eviction_batches(&self, growth: &[usize]) -> Vec<(usize, u128)> {
+        let start = std::time::Instant::now();
+        let mut candidates = self.eviction_candidates().await.unwrap();
+        let mut sizes = growth
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(MAX_EVICTION_BATCH));
+        let mut released = 0;
+        let mut checkpoints = Vec::new();
+        while !candidates.is_empty() {
+            let size = sizes.next().unwrap();
+            assert!((1..=MAX_EVICTION_BATCH.min(self.limits.max_root_changes)).contains(&size));
+            let count = size.min(candidates.len());
+            let batch = (0..count).map(|_| candidates.pop().unwrap().0).collect();
+            let removed = self.evict_batch(batch).await.unwrap();
+            assert_eq!(removed, count);
+            released += removed;
+            self.try_vacuum().await.unwrap();
+            checkpoints.push((released, start.elapsed().as_nanos()));
+        }
+        checkpoints
+    }
+}

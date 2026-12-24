@@ -12,7 +12,7 @@ from benchmarks import cli
 
 class AllSuiteTests(unittest.TestCase):
     def test_pressure_suites_share_the_library_probe_in_all(self):
-        probes = ["root-eviction", "build-cache-retention", "build-cache-vacuum"]
+        probes = ["root-eviction", "build-cache-batches", "build-cache-retention", "build-cache-vacuum"]
         commands = runner.build_commands(probes, pathlib.Path("/build"))
         self.assertEqual(len(commands), 1)
         self.assertIn("--lib", commands[0])

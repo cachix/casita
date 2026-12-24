@@ -1921,6 +1921,16 @@
       ]
     },
     {
+      "id": "build-cache-batches",
+      "suite_id": "collection-and-fsck",
+      "title": "Build cache eviction time and extra roots released before recovery",
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": ["--probe", "build-cache-batches", "--iterations", "1"],
+      "profiles": ["custom"],
+      "correctness": ["exact doubling and paired batch boundaries", "cumulative vacuum timings through the final root", "64 live objects and byte-exact deferred checkout", "clean fsck after reopen"]
+    },
+    {
       "id": "build-cache-retention",
       "suite_id": "collection-and-fsck",
       "title": "Local compiler results and deferred build checkout under pressure",

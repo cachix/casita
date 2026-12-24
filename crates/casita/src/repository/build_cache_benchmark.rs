@@ -1,4 +1,4 @@
-//! Shared local workload for the build-cache-retention and build-cache-vacuum probes.
+//! Shared local workload for the standalone build cache probes.
 
 use super::*;
 use crate::gc_timing::Timings;
@@ -94,11 +94,25 @@ fn record_profile(timings: &Timings, label: &str, window: &str, start: Instant) 
     println!("vacuum_profile {label} {window} {events}");
 }
 
-async fn run_case(count: usize, selected: bool, iteration: usize, timings: Option<&Timings>) {
+#[derive(Clone, Copy)]
+enum Case {
+    Snapshot,
+    Selected,
+    Doubling,
+    Paired,
+}
+
+async fn run_case(count: usize, case: Case, iteration: usize, timings: Option<&Timings>) {
     let directory = tempfile::tempdir().unwrap();
     let repo = Repository::local(directory.path()).await.unwrap();
     let release = RootName::try_from("release").unwrap();
-    let scope = if selected { "selected" } else { "snapshot" };
+    let selected = !matches!(case, Case::Snapshot);
+    let (scope, growth): (_, Option<&[usize]>) = match case {
+        Case::Snapshot => ("snapshot", None),
+        Case::Selected => ("selected", None),
+        Case::Doubling => ("doubling", Some(&[1, 2, 4, 8, 16, 32, 64, 128])),
+        Case::Paired => ("paired", Some(&[1, 6, 24, 96, 128])),
+    };
     let label = format!("cache_{count}_{scope}_i{iteration}");
     let publication = populate(&repo, count, &release).await;
     println!("{label}_publication_nanos {publication}");
@@ -125,27 +139,41 @@ async fn run_case(count: usize, selected: bool, iteration: usize, timings: Optio
     }
     crate::flush_repository_leases().await.unwrap();
 
-    // Keep pressure active independently of the size and load of the host disk.
-    if let Some(timings) = timings {
-        timings.reset();
+    if let Some(growth) = growth {
+        // Record cumulative elapsed time at each point where the caller
+        // could observe recovery. Keep printing outside the measured loop.
+        let checkpoints = repo.measure_eviction_batches(growth).await;
+        let (released, eviction) = *checkpoints.last().unwrap();
+        assert_eq!(released, count);
+        assert_eq!(checkpoints.len(), growth.len() + count / 256);
+        for (roots, nanos) in &checkpoints {
+            println!("{label}_through_{roots}_nanos {nanos}");
+        }
+        println!("{label}_eviction_nanos {eviction}");
+        println!("{label}_vacuums {}", checkpoints.len());
+    } else {
+        // Keep pressure active independently of the size and load of the host disk.
+        if let Some(timings) = timings {
+            timings.reset();
+        }
+        let mut probes = 0;
+        let started = Instant::now();
+        let released = repo
+            .evict_roots_until(|| {
+                probes += 1;
+                std::future::ready(crate::DiskUsage::new(100, 25))
+            })
+            .await
+            .unwrap();
+        let eviction = started.elapsed().as_nanos();
+        if let Some(timings) = timings {
+            record_profile(timings, &label, "pressure", started);
+        }
+        assert_eq!(released, count);
+        assert_eq!(probes - 1, if count == 1024 { 12 } else { 24 });
+        println!("{label}_eviction_nanos {eviction}");
+        println!("{label}_vacuums {}", probes - 1);
     }
-    let mut probes = 0;
-    let started = Instant::now();
-    let released = repo
-        .evict_roots_until(|| {
-            probes += 1;
-            std::future::ready(crate::DiskUsage::new(100, 25))
-        })
-        .await
-        .unwrap();
-    let eviction = started.elapsed().as_nanos();
-    if let Some(timings) = timings {
-        record_profile(timings, &label, "pressure", started);
-    }
-    assert_eq!(released, count);
-    assert_eq!(probes - 1, if count == 1024 { 12 } else { 24 });
-    println!("{label}_eviction_nanos {eviction}");
-    println!("{label}_vacuums {}", probes - 1);
     let live = repo.metadata().snapshot().await.unwrap();
     let roots = live.roots().try_collect::<Vec<_>>().await.unwrap();
     assert_eq!(roots.len(), 1);
@@ -204,16 +232,22 @@ async fn run_case(count: usize, selected: bool, iteration: usize, timings: Optio
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "performance probe; run through benchmark run build-cache-retention"]
 async fn benchmark_build_cache_retention() {
-    run_cases(None).await;
+    run_cases([Case::Snapshot, Case::Selected], None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "phase profile; run through benchmark run build-cache-vacuum"]
 async fn benchmark_build_cache_vacuum() {
-    run_cases(Some(&Timings::install())).await;
+    run_cases([Case::Snapshot, Case::Selected], Some(&Timings::install())).await;
 }
 
-async fn run_cases(timings: Option<&Timings>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "batch comparison; run through benchmark run build-cache-batches"]
+async fn benchmark_build_cache_batches() {
+    run_cases([Case::Doubling, Case::Paired], None).await;
+}
+
+async fn run_cases(cases: [Case; 2], timings: Option<&Timings>) {
     let iterations: usize = std::env::var("CASITA_BUILD_CACHE_BENCH_ITERATIONS")
         .unwrap_or_else(|_| "1".into())
         .parse()
@@ -221,9 +255,12 @@ async fn run_cases(timings: Option<&Timings>) {
     assert!(iterations > 0);
     for iteration in 0..iterations {
         for count in [1024, 4096] {
-            let selected_first = !iteration.is_multiple_of(2);
-            for selected in [selected_first, !selected_first] {
-                run_case(count, selected, iteration, timings).await;
+            let mut order = cases;
+            if !iteration.is_multiple_of(2) {
+                order.reverse();
+            }
+            for case in order {
+                run_case(count, case, iteration, timings).await;
             }
         }
     }

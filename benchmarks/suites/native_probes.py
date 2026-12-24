@@ -15,6 +15,7 @@ PROBES = {
     "metadata-durability": "metadata::benchmarks::benchmark_metadata_commit_durability",
     "deletion-ordering": "repository::collection_benchmark::benchmark_collection_deletion_ordering",
     "root-eviction": "repository::collection_benchmark::benchmark_root_eviction",
+    "build-cache-batches": "repository::build_cache_benchmark::benchmark_build_cache_batches",
     "build-cache-retention": "repository::build_cache_benchmark::benchmark_build_cache_retention",
     "build-cache-vacuum": "repository::build_cache_benchmark::benchmark_build_cache_vacuum",
     "catalog-maintenance": "blob::pack::benchmarks::benchmark_catalog_reclaim_marker_probe",
@@ -58,6 +59,7 @@ S3WAL_CORPUS_SHARDS = {512: 1, 8080: 1, 8081: 1, 8192: 1, 131072: 7}
 SUITES = {
     "deletion-ordering": "collection-and-fsck",
     "root-eviction": "collection-and-fsck",
+    "build-cache-batches": "collection-and-fsck",
     "build-cache-retention": "collection-and-fsck",
     "build-cache-vacuum": "collection-and-fsck",
 }
@@ -199,24 +201,61 @@ def validate_checkpoint_traversal(metrics):
     for count in (1023, 1024, 1025, 2047, 2048, 2049):
         check_checkpoint_reads(metrics, f"retain_{count}", 2 if 1024 < count < 2048 else 1, 0)
 
-def build_cache_metrics(metrics, iterations):
-    """Require both hold scopes and all measured phases at each cache size."""
+def build_cache_metrics(metrics, iterations, *, batches=False):
+    """Require both cases and all measured phases at each cache size."""
     metrics = {key: value for key, value in metrics.items() if key.startswith("cache_")}
     expected = {"cache_iterations"}
     for count in (1024, 4096):
-        for scope in ("snapshot", "selected"):
+        for scope in (("doubling", "paired") if batches else ("snapshot", "selected")):
+            passes = count // 256 + (5 if scope == "paired" else 8)
             for iteration in range(iterations):
                 prefix = f"cache_{count}_{scope}_i{iteration}_"
                 expected.update(prefix + key for key in ("publication_nanos", "eviction_nanos",
                                 "vacuums", "retained_objects", "checkout_nanos", "cleanup_nanos"))
-                if (metrics.get(prefix + "vacuums") != (12 if count == 1024 else 24)
+                if (metrics.get(prefix + "vacuums") != passes
                         or metrics.get(prefix + "retained_objects") != (count if scope == "snapshot" else 64)):
                     raise common.BenchmarkError("build cache full matrix requires exact vacuum and live object counts")
-                if scope == "selected":
+                if scope != "snapshot":
                     expected.add(prefix + "narrow_nanos")
     if not expected.issubset(metrics) or metrics.get("cache_iterations") != iterations:
         raise common.BenchmarkError("build cache probe did not complete its full matrix")
     return metrics
+
+def batch_recovery(metrics, iterations):
+    """Compare every possible recovery point using the measured vacuum boundaries."""
+    result = {}
+    for count in (1024, 4096):
+        tail = [*range(255, count, 256), count]
+        boundaries = {"doubling": [1, 3, 7, 15, 31, 63, 127, *tail],
+                      "paired": [1, 7, 31, 127, *tail]}
+        for iteration in range(iterations):
+            checkpoints = {}
+            for schedule, roots in boundaries.items():
+                prefix = f"cache_{count}_{schedule}_i{iteration}_"
+                expected = [f"{prefix}through_{n}_nanos" for n in roots]
+                actual = {key for key in metrics if key.startswith(prefix + "through_")}
+                if set(expected) != actual:
+                    raise common.BenchmarkError("unexpected batch recovery boundaries")
+                times = [metrics[key] for key in expected]
+                if (any(t <= prev for prev, t in zip([0, *times], times))
+                        or times[-1] != metrics[prefix + "eviction_nanos"]):
+                    raise common.BenchmarkError("invalid batch recovery timing")
+                checkpoints[schedule] = [
+                    dict(released=n, vacuums=i, elapsed_nanos=t)
+                    for i, (n, t) in enumerate(zip(roots, times), 1)]
+            # Paired growth skips three checkpoints. Within each doubling
+            # interval both schedules would stop at the same respective batch.
+            intervals = []
+            first = 1
+            for doubling in checkpoints["doubling"]:
+                last = doubling["released"]
+                paired = next(p for p in checkpoints["paired"] if p["released"] >= last)
+                intervals.append(dict(first_goal=first, last_goal=last,
+                                      additional_roots=paired["released"] - last,
+                                      doubling=doubling, paired=paired))
+                first = last + 1
+            result[f"cache_{count}_i{iteration}"] = intervals
+    return result
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -279,8 +318,10 @@ def main(argv=None):
                 validate_checkpoint_traversal(metrics)
             if args.probe == "s3wal-publication-checkpoints":
                 validate_checkpoint_publication(metrics, args.checkpoint_corpora)
-            if args.probe in {"build-cache-retention", "build-cache-vacuum"}:
-                metrics = build_cache_metrics(metrics, args.iterations)
+            if args.probe in {"build-cache-retention", "build-cache-vacuum", "build-cache-batches"}:
+                metrics = build_cache_metrics(metrics, args.iterations, batches=args.probe == "build-cache-batches")
+            if args.probe == "build-cache-batches":
+                timing["recovery"] = batch_recovery(metrics, args.iterations)
             if args.probe == "build-cache-vacuum":
                 from benchmarks.suites.build_cache_vacuum import parse_profiles
                 timing["profiles"] = parse_profiles(output, metrics)

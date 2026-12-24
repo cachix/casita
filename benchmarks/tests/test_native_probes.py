@@ -226,6 +226,49 @@ class NativeProbeTests(unittest.TestCase):
                 self.assertFalse(output.exists())
             self.assertEqual(suite.main(arguments + [str(fake_probe(root, complete))]), 0)
 
+    def test_build_cache_batches_compare_every_recovery_goal(self):
+        metrics = {"cache_iterations": 1}
+        for count in (1024, 4096):
+            for schedule, first in (("doubling", [1, 3, 7, 15, 31, 63, 127]), ("paired", [1, 7, 31, 127])):
+                prefix = f"cache_{count}_{schedule}_i0_"
+                for phase in ("publication", "narrow", "checkout", "cleanup"):
+                    metrics[prefix + phase + "_nanos"] = 1
+                checkpoints = [*first, *range(255, count, 256), count]
+                for i, released in enumerate(checkpoints, 1):
+                    metrics[f"{prefix}through_{released}_nanos"] = i * 10
+                metrics[prefix + "eviction_nanos"] = len(checkpoints) * 10
+                metrics[prefix + "vacuums"] = len(checkpoints)
+                metrics[prefix + "retained_objects"] = 64
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            output = root / "report.json"
+            binary = fake_probe(root, "\n".join(f"{key} {value}" for key, value in metrics.items()))
+            suite.main(["--probe", "build-cache-batches", "--iterations", "1", "--blobs", "4096",
+                        "--repetitions", "1", "--output", str(output), "--probe-binary", str(binary)])
+            recovery = json.loads(output.read_text())["samples"][0]["recovery"]
+        for count in (1024, 4096):
+            rows = recovery[f"cache_{count}_i0"]
+            self.assertEqual([(r["first_goal"], r["last_goal"], r["additional_roots"])
+                              for r in rows if r["additional_roots"]], [(2, 3, 4), (8, 15, 16), (32, 63, 64)])
+            self.assertEqual([n for r in rows for n in range(r["first_goal"], r["last_goal"] + 1)],
+                             list(range(1, count + 1)))
+            self.assertEqual(rows[0]["paired"], rows[0]["doubling"])
+            self.assertEqual(rows[1]["paired"], dict(released=7, vacuums=2, elapsed_nanos=20))
+            self.assertEqual(rows[-1]["paired"]["released"], count)
+            self.assertEqual(rows[-1]["doubling"]["vacuums"] - rows[-1]["paired"]["vacuums"], 3)
+
+        prefix = "cache_1024_paired_i0_"
+        for field in ("vacuums", "retained_objects"):
+            with self.assertRaises(suite.common.BenchmarkError):
+                suite.build_cache_metrics(metrics | {prefix + field: 0}, 1, batches=True)
+        for field in ("through_3_nanos", "through_7_nanos", "eviction_nanos"):
+            with self.assertRaises(suite.common.BenchmarkError):
+                suite.batch_recovery(metrics | {prefix + field: 1}, 1)
+        del metrics[prefix + "through_7_nanos"]
+        with self.assertRaises(suite.common.BenchmarkError):
+            suite.batch_recovery(metrics, 1)
+
     def test_build_cache_reports_every_hold_and_repetition(self):
         metrics = {"running": 1, "cache_iterations": 2}
         for count in (1024, 4096):
