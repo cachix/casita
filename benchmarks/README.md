@@ -733,6 +733,7 @@ Additional coverage is available through:
   `stdout`. The driver checks every vacuum boundary and phase, including
   cleanup. Use `build-cache-retention`
   for end-to-end timings without the tracing subscriber.
+  See the [Btrfs and tmpfs phase breakdown](reports/2026-12-24-build-cache-vacuum/README.md).
 - `root-eviction` measures publication separately from pressure
   eviction and vacuum for 1 to 4,096 evictable names. It also times a pressure
   pass over 4,096 permanent names and checks that all survive.

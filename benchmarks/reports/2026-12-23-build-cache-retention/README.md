@@ -17,7 +17,7 @@ Narrowing the hold took a median of 0.77 ms at 1,024 entries and 0.57 ms at 4,09
 
 The full hold kept every object live through pressure eviction. The selective hold let Casita collect 4,032 objects before checkout in the larger case. That shifted work into the pressure pass. Even including the final vacuum, median combined collection time was higher with selective retention at 4,096 entries, 6.50 s versus 3.86 s. These are medians of the per-run sums.
 
-At 4,096 entries, eviction ranged from 3.18 to 6.94 s with selective retention and 3.20 to 4.12 s with the full hold. The median difference persisted in both run orders. A useful next experiment would measure time spent marking, pruning and reclaiming packs in each of the 24 vacuums.
+At 4,096 entries, eviction ranged from 3.18 to 6.94 s with selective retention and 3.20 to 4.12 s with the full hold. The median difference persisted in both run orders. The [follow-up profile](../2026-12-24-build-cache-vacuum/README.md) measures marking, pruning and pack reclamation in each vacuum on Btrfs and tmpfs.
 
 ## Workload and checks
 
