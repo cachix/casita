@@ -153,8 +153,10 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 ### Changed
 
 - Local disk-pressure eviction scans policies and roots in name order,
-  skipping the root scan when there are no policies. It vacuums after each
-  batch, starting with one root and doubling up to 256 while pressure persists.
+  skipping the root scan when there are no policies. It starts with one
+  root and vacuums after each batch. At or above 80% usage it combines
+  adjacent doubling steps that fit the batch limit of 256 roots. This can
+  release more evictable names before the next disk check.
 
 - The experimental S3 profile uses [s3wal](https://github.com/cachix/s3wal).
   Existing wal3 logs require a fresh repository prefix and re-import with the

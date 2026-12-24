@@ -89,6 +89,56 @@ async fn pressure_eviction_selects_oldest_opted_in_root_and_preserves_shared_dat
 }
 
 #[tokio::test]
+async fn pressure_eviction_combines_steps_only_while_pressure_is_high() {
+    // Each reading after the first follows one successful vacuum. Use a
+    // final reading below 75% to verify the exact surviving LRU suffix.
+    for (limit, readings, expected) in [
+        (256, &[80, 74][..], 1),
+        (256, &[80, 79, 74], 3),
+        (256, &[80, 80, 74], 7),
+        (256, &[80, 80, 75, 74], 15),
+        (256, &[80, 80, 80, 74], 31),
+        (5, &[80, 80, 80, 74], 7),
+        (6, &[80, 80, 80, 74], 13),
+        (1, &[80, 80, 80, 74], 3),
+    ] {
+        let mut repo = repository();
+        let session = repo.mutation_session().await.unwrap();
+        let object = session.stage_blob(b"shared").await.unwrap();
+        let key = object.record().key().clone();
+        let mut batch = RootBatch::new();
+        let names: Vec<RootName> = (0..32)
+            .map(|i| format!("cache/{i:02}").parse().unwrap())
+            .collect();
+        for name in &names {
+            batch.set_with_retention(name.clone(), key.clone(), RootRetention::Evictable);
+        }
+        session
+            .publish_root_batch(vec![object], batch)
+            .await
+            .unwrap();
+        drop(session);
+        repo.limits.max_root_changes = limit;
+        let mut probes = readings.iter();
+        let released = repo
+            .evict_roots_until(|| {
+                std::future::ready(crate::DiskUsage::new(100, 100 - probes.next().unwrap()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(released, expected, "limit {limit}, readings {readings:?}");
+        assert_eq!(probes.len(), 0);
+        let snapshot = repo.metadata().snapshot().await.unwrap();
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(
+                snapshot.root(name).await.unwrap(),
+                (i >= expected).then(|| key.clone())
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn pressure_eviction_rechecks_touched_repointed_and_promoted_candidates() {
     let repository = repository();
     let session = repository.mutation_session().await.unwrap();

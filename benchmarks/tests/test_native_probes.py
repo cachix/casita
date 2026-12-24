@@ -256,6 +256,10 @@ class NativeProbeTests(unittest.TestCase):
             cases = [f"eviction_{count}_{metric} 1"
                      for count in (1, 2, 255, 256, 511, 512, 1022, 1023, 1024, 1025, 4096)
                      for metric in ("nanos", "publication_nanos", "vacuums")]
+            for (used, goal), (passes, extra) in suite.EVICTION_RECOVERY.items():
+                prefix = f"eviction_202_used{used}_goal{goal}_"
+                cases.extend([prefix + "nanos 1", prefix + "publication_nanos 1",
+                              f"{prefix}vacuums {passes}", f"{prefix}extra_roots {extra}"])
             binary = fake_probe(root, "\n".join(["running 1 test", "eviction_iterations 1",
                                                 "eviction_permanent_4096_nanos 2", *cases]))
             suite.main(["--probe", "root-eviction", "--blobs", "4096", "--iterations", "1",
@@ -263,6 +267,13 @@ class NativeProbeTests(unittest.TestCase):
             metrics = json.loads(output.read_text())["samples"][0]["metrics"]
             self.assertEqual(metrics["eviction_permanent_4096_nanos"], 2)
             self.assertEqual(metrics["eviction_4096_publication_nanos"], 1)
+            self.assertEqual(metrics["eviction_202_used80_goal202_vacuums"], 5)
+            self.assertEqual(metrics["eviction_202_used79_goal202_vacuums"], 8)
+            self.assertEqual(metrics["eviction_202_used80_goal32_extra_roots"], 95)
+            binary.write_text(binary.read_text().replace("goal32_extra_roots 95", "goal32_extra_roots 0"))
+            with self.assertRaisesRegex(suite.common.BenchmarkError, "exact recovery counts"):
+                suite.main(["--probe", "root-eviction", "--blobs", "4096", "--iterations", "1",
+                            "--repetitions", "1", "--output", str(output), "--probe-binary", str(binary)])
             self.assertNotIn("running", metrics)
 
     def test_native_probes_reject_an_incomplete_matrix(self):

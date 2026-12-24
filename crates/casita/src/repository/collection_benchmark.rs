@@ -59,7 +59,7 @@ async fn benchmark_root_eviction() {
         permanent_elapsed / iterations as u128
     );
 
-    for (count, expected_passes) in [
+    let sustained = [
         (1usize, 1usize),
         (2, 2),
         (255, 8),
@@ -71,7 +71,36 @@ async fn benchmark_root_eviction() {
         (1024, 12),
         (1025, 12),
         (4096, 24),
-    ] {
+    ]
+    .into_iter()
+    .map(|(count, passes)| (count.to_string(), count, 75, count, count, passes));
+    // At 79% and 80% compare the same 202-name graph. Simulate recovery
+    // after the first root and just inside each pair of doubling steps.
+    let recovery = [
+        (79, 1, 1, 1),
+        (80, 1, 1, 1),
+        (79, 2, 3, 2),
+        (80, 2, 7, 2),
+        (79, 8, 15, 4),
+        (80, 8, 31, 3),
+        (79, 32, 63, 6),
+        (80, 32, 127, 4),
+        (79, 202, 202, 8),
+        (80, 202, 202, 5),
+    ]
+    .into_iter()
+    .map(|(used, goal, released, passes)| {
+        (
+            format!("202_used{used}_goal{goal}"),
+            202,
+            used,
+            goal,
+            released,
+            passes,
+        )
+    });
+    for (label, count, used, goal, expected_released, expected_passes) in sustained.chain(recovery)
+    {
         let mut elapsed = 0;
         let mut vacuums = 0;
         let mut publication = 0;
@@ -116,32 +145,45 @@ async fn benchmark_root_eviction() {
             drop(session);
             repo.flush().await.unwrap();
 
+            let marker: RootName = format!("cache/{:05}", goal - 1).parse().unwrap();
             let mut probes = 0usize;
             let started = Instant::now();
             let released = repo
                 .evict_roots_until(|| {
                     probes += 1;
-                    std::future::ready(crate::DiskUsage::new(100, 25))
+                    let (repo, marker) = (&repo, &marker);
+                    async move {
+                        // Sustained cases need no metadata lookups in the probe.
+                        let recovered = goal < count
+                            && repo
+                                .metadata()
+                                .snapshot()
+                                .await?
+                                .root(marker)
+                                .await?
+                                .is_none();
+                        crate::DiskUsage::new(100, if recovered { 26 } else { 100 - used })
+                    }
                 })
                 .await
                 .unwrap();
             elapsed += started.elapsed().as_nanos();
-            assert_eq!(released, count);
+            assert_eq!(released, expected_released);
             assert_eq!(probes - 1, expected_passes);
             vacuums += probes - 1;
             drop(repo);
             let reopened = Repository::local(directory.path()).await.unwrap();
             let snapshot = reopened.metadata().snapshot().await.unwrap();
-            assert_eq!(
-                snapshot
-                    .roots()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap()
-                    .len(),
-                1
-            );
+            let roots = snapshot.roots().try_collect::<Vec<_>>().await.unwrap();
+            assert_eq!(roots.len(), count - released + 1);
+            for (i, root) in (released..count).zip(&roots) {
+                assert_eq!(root.name().as_str(), format!("cache/{i:05}"));
+            }
             assert_eq!(snapshot.root(&permanent).await.unwrap(), Some(keep));
+            let remaining_groups = (released..count)
+                .map(|i| i / 16)
+                .chain([0])
+                .collect::<BTreeSet<_>>();
             assert_eq!(
                 snapshot
                     .objects()
@@ -149,22 +191,27 @@ async fn benchmark_root_eviction() {
                     .await
                     .unwrap()
                     .len(),
-                1
+                remaining_groups.len()
             );
             let prefix =
                 crate::MetadataKey::new(root_policy::POLICY_NAMESPACE.parse().unwrap(), "");
-            assert!(snapshot.scan(&prefix, None, 1).await.unwrap().is_empty());
+            let policies = snapshot.scan(&prefix, None, 202).await.unwrap();
+            assert_eq!(policies.len(), count - released);
+            for (policy, root) in policies.iter().zip(&roots) {
+                assert_eq!(policy.key, root_policy::policy_key(root.name()));
+            }
             drop(snapshot);
             assert!(reopened.fsck().await.unwrap().is_clean());
             // Drain the fsck reader before its temporary repository disappears.
             crate::flush_repository_leases().await.unwrap();
         }
-        println!("eviction_{count}_nanos {}", elapsed / iterations as u128);
+        println!("eviction_{label}_nanos {}", elapsed / iterations as u128);
         println!(
-            "eviction_{count}_publication_nanos {}",
+            "eviction_{label}_publication_nanos {}",
             publication / iterations as u128
         );
-        println!("eviction_{count}_vacuums {}", vacuums / iterations);
+        println!("eviction_{label}_vacuums {}", vacuums / iterations);
+        println!("eviction_{label}_extra_roots {}", expected_released - goal);
     }
     println!("eviction_iterations {iterations}");
 }

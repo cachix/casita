@@ -231,8 +231,7 @@ where
     }
 }
 
-// Start with a single root so one large artifact can resolve pressure alone.
-// Limit overshoot even when a long run of tiny or shared builds frees little.
+// Always give a single large artifact a chance to resolve pressure alone.
 const MAX_EVICTION_BATCH: usize = 256;
 
 // Order by last use, then canonical name. Keep the exact target and policy
@@ -283,7 +282,8 @@ where
         let scan = CollectionPhase::new("pressure_candidates");
         let mut candidates = self.eviction_candidates().await?;
         drop(scan);
-        let mut batch_size = 1;
+        let mut step = 1;
+        let mut batch_size = step;
         let mut released = 0;
         while !candidates.is_empty() {
             let release = CollectionPhase::new("pressure_release");
@@ -303,13 +303,24 @@ where
             let vacuum = CollectionPhase::new("pressure_vacuum");
             self.try_vacuum().await?;
             drop(vacuum);
-            if !probe()
-                .await?
-                .used_percent_at_least(PRESSURE_RECOVERY_USED_PERCENT)
-            {
+            let usage = probe().await?;
+            if !usage.used_percent_at_least(PRESSURE_RECOVERY_USED_PERCENT) {
                 break;
             }
-            batch_size = (batch_size * 2).min(limit);
+
+            // At or above the collection threshold, combine consecutive
+            // doubling steps if both fit. At the default cap this combines
+            // 2+4, 8+16 and 32+64, then returns to 128 and 256. Keeping the
+            // original boundaries lets a falling disk reading resume the
+            // smaller steps immediately after any combined batch.
+            step = (step * 2).min(limit);
+            batch_size = step;
+            if usage.used_percent_at_least(crate::collection::DEFAULT_DISK_PRESSURE_USED_PERCENT)
+                && step * 3 <= limit
+            {
+                step *= 2;
+                batch_size += step;
+            }
         }
         Ok(released)
     }

@@ -33,6 +33,16 @@ PROBES = {
 # Its --blobs must cover the largest, or that batch would run short.
 RAW_BLOB_BATCHES = (512, 1024, 4096)
 
+# For a 202-name cache, check the number of vacuums and the number of
+# names released past simulated recovery, just below and at 80% usage.
+EVICTION_RECOVERY = {
+    (79, 1): (1, 0), (80, 1): (1, 0),
+    (79, 2): (2, 1), (80, 2): (2, 5),
+    (79, 8): (4, 7), (80, 8): (3, 23),
+    (79, 32): (6, 31), (80, 32): (4, 95),
+    (79, 202): (8, 0), (80, 202): (5, 0),
+}
+
 # Batch sizes of the s3wal-publication-checkpoints probe's single-batch
 # checkpoints (benchmark_s3wal_publication_checkpoints): both sides of a block.
 S3WAL_CHECKPOINT_BATCHES = (511, 512, 513)
@@ -280,6 +290,12 @@ def main(argv=None):
                             for count in (1, 2, 255, 256, 511, 512, 1022, 1023, 1024, 1025, 4096)
                             for metric in ("nanos", "publication_nanos", "vacuums")}
                 expected.add("eviction_permanent_4096_nanos")
+                for (used, goal), (passes, extra) in EVICTION_RECOVERY.items():
+                    prefix = f"eviction_202_used{used}_goal{goal}_"
+                    expected.update((prefix + "nanos", prefix + "publication_nanos"))
+                    if (metrics.get(prefix + "vacuums") != passes
+                            or metrics.get(prefix + "extra_roots") != extra):
+                        raise common.BenchmarkError("root-eviction full matrix requires exact recovery counts")
                 if not expected.issubset(metrics) or metrics.get("eviction_iterations") != args.iterations:
                     raise common.BenchmarkError("root-eviction probe did not complete its full matrix")
             samples.append({"status": "ok", "implementation": "casita", "operation": args.probe,

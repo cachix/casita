@@ -739,9 +739,16 @@ Additional coverage is available through:
   pass over 4,096 permanent names and checks that all survive.
   Sixteen build names share an artifact. One permanent root keeps
   the first artifact live. Cases cover batch growth, the 256-root cap and the
-  1,024-name scan page boundary. A fixed 75% usage probe keeps pressure active.
+  1,024-name scan page boundary. A fixed 75% usage probe keeps pressure active
+  in those cases. A separate 202-name graph compares 79% and 80% usage.
+  The probe reports recovery once the 1st, 2nd, 8th or 32nd oldest name
+  disappears, or keeps pressure active until all 202 names disappear.
+  The `eviction_202_used80_goal32_extra_roots` metric counts names released
+  beyond 32 before the probe sees recovery. The corresponding `_vacuums`
+  metric counts collection passes. The early recovery cases include a
+  metadata lookup per disk probe. Sustained cases omit that lookup.
   Each eviction case checks the release and vacuum counts, reopens the store, checks
-  the surviving root, object and policy inventory, and runs `fsck`.
+  the surviving roots, objects and policies, and runs `fsck`.
   Reproduce with `benchmark run root-eviction --iterations 1 --repetitions 3
   --output benchmarks/results/root-eviction.json` or
   `benchmark all --suites root-eviction --profile smoke`.

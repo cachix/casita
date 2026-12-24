@@ -1947,7 +1947,8 @@
       "kind": "module",
       "target": "benchmarks.suites.native_probes",
       "default_arguments": ["--probe", "root-eviction", "--iterations", "1"],
-      "profiles": ["custom"]
+      "profiles": ["custom"],
+      "correctness": ["vacuum and excess eviction counts at 79% and 80% usage", "exact surviving names and policies", "permanent release and reachable object counts", "clean fsck after reopen"]
     },
     {
       "id": "deletion-ordering",
