@@ -2045,6 +2045,21 @@
       ]
     },
     {
+      "id": "s3wal-recovered-append",
+      "suite_id": "state-and-publication",
+      "title": "RustFS recovery of an interrupted s3wal publication before a root replacement",
+      "boundaries": {"prior_deltas": [0, 7, 8], "peer_replacements": [0, 1]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-recovered-append"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
       "id": "s3wal-publication-checkpoints",
       "suite_id": "state-and-publication",
       "title": "s3wal publication of new, republished and rooted objects after checkpoints of 511/512/513 blobs and of 512-, 8,080-, 8,081-, 8,192- and 131,072-blob corpora",

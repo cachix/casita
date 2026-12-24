@@ -22,6 +22,7 @@ PROBES = {
     "s3wal-checkpoint-memory": "metadata::s3wal::experiments::benchmark_checkpoint_memory",
     "s3wal-checkpoint-replay": "metadata::s3wal::experiments::benchmark_checkpoint_replay",
     "s3wal-checkpoint-traversal": "metadata::s3wal::experiments::benchmark_checkpoint_traversal",
+    "s3wal-recovered-append": "metadata::s3wal::tests::recovery::benchmark_recovered_append",
     "s3wal-publication-checkpoints": "repository::s3wal_publication_benchmark::benchmark_s3wal_publication_checkpoints",
     "concurrent-publication": "repository::closure_benchmarks::benchmark_concurrent_publication",
 }
@@ -105,6 +106,15 @@ def check_publication_case(metrics, prefix, phases):
             any(not checkpoint_metrics_complete(metrics, f"{prefix}_{phase}") or
                 metrics.get(f"{prefix}_{phase}_shard_puts") != 0 for phase in phases)):
         raise common.BenchmarkError(f"missing or invalid checkpoint case: {prefix}")
+
+def validate_recovered_append(metrics):
+    for prior, replace in ((0, 0), (0, 1), (7, 1), (8, 1)):
+        phase = f"recovered_{prior}_{replace}"
+        for key in ("generations", "fragments", "manifests", "conflicts"):
+            expected = 1 if key == "conflicts" else 1 + replace
+            if metrics.get(f"{phase}_{key}") != expected:
+                raise common.BenchmarkError(f"expected {expected} {key} for {phase}")
+
 
 def validate_checkpoint_memory(metrics):
     if (metrics.get("memory_validated") != 1 or
@@ -238,6 +248,8 @@ def main(argv=None):
                 validate_checkpoint_replay(metrics)
             if args.probe == "s3wal-checkpoint-traversal":
                 validate_checkpoint_traversal(metrics)
+            if args.probe == "s3wal-recovered-append":
+                validate_recovered_append(metrics)
             if args.probe == "s3wal-publication-checkpoints":
                 validate_checkpoint_publication(metrics, args.checkpoint_corpora)
             samples.append({"status": "ok", "implementation": "casita", "operation": args.probe,
