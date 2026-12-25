@@ -98,18 +98,42 @@ for pending releases before and after the import. It counts calls to
 $ benchmark run s3-pack-index --files 128,512 --file-kib 8 --targets-mib 1 --repetitions 3
 ```
 
-Local RustFS 1.0.1 medians across three fresh buckets per size, using debug
-builds and the same instrumented helper on both revisions, were as follows.
+Both builds include the staging changes from #131. The table shows median
+pin-ledger calls for three single-client imports per size on RustFS 1.0.1,
+each in a fresh bucket. Both debug builds passed closure and reopen checks.
 
-| Files | GETs on `73f5382e` | GETs with version reuse | PUTs on `73f5382e` | PUTs with version reuse |
+| Files | GETs on `94677cd7` | GETs with version reuse | PUTs on `94677cd7` | PUTs with version reuse |
 |---:|---:|---:|---:|---:|
-| 128 | 24 | 1 | 24 | 24 |
-| 512 | 77 | 1 | 77 | 77 |
+| 128 | 24 | 1 | 24 | 23 |
+| 512 | 75 | 1 | 75 | 75 |
 
-Each import used a single client. The 512-file PUT counts ranged from 75 to
-78 across the six runs. Both builds passed the closure and reopen checks.
-Concurrent writers can invalidate each other's versions and increase PUT
-attempts. These results measure request counts only.
+Every import with version reuse read the ledger once. The first edit loads
+the inventory and subsequent edits use the version returned by the last
+successful PUT. Concurrent writers can force another read. PUT counts can
+also vary with batching. The 512-file baseline ranged from 70 to 76 PUTs.
+
+To reproduce the baseline in a fresh worktree at this change, restore
+only the pin implementation from #131 and keep the counters and runner
+identical. Use the same build command on both revisions.
+
+```sh
+# Baseline worktree only
+git restore --source=94677cd7 -- crates/casita/src/metadata/pins/persistent.rs \
+  crates/casita/src/metadata/pins/persistent/remote_benchmark.rs
+
+# Both worktrees
+cargo build -p casita --example pack_index_rustfs --no-default-features --features s3,experimental
+benchmark run s3-pack-index --files 128,512 --file-kib 8 --targets-mib 1 \
+  --repetitions 3 --no-build --helper "${CARGO_TARGET_DIR:-target}/debug/examples/pack_index_rustfs"
+```
+
+The separate `benchmark run s3wal-staging --repetitions 3` probe counts
+HTTP attempts during admission only. It requires one conditional PUT per
+session and one GET on the first admission. Later admissions after 1, 8
+and 9 commits require zero GETs, including the first checkpoint with two
+shards. The probe verifies protection before release and cleanup afterward.
+
+### Ledger size and contention
 
 If W is the active pin count and P the total retained resource count, an edit
 transfers and processes `Theta(W + P + catalog bytes + deletion/retired state)`.

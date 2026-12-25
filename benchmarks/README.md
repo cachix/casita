@@ -164,11 +164,14 @@ With RustFS on PATH, run
 The probe opens a mutation session on an empty log, after publishing one
 blob, at eight deltas and after the ninth commit checkpoints the blob.
 It counts HTTP attempts on the state pin ledger during admission only.
-Each stable head needs one conditional PUT and at most one GET. The
-probe inspects the live staging pin for the catalog and every referenced
-shard, then closes the session and checks that no pin remains. The
-counts exclude setup, validation and release. Total elapsed time includes
-those steps and RustFS startup.
+All four cases require one conditional PUT each. The first session reads
+the ledger once. Later sessions on the same client must reuse the version
+from the last successful PUT without another GET, including after rollover.
+
+The probe inspects the live staging pin for the catalog and every referenced
+shard, then closes the session and checks that no pin remains. The counts
+exclude setup, validation and release. Total elapsed time includes those
+steps and RustFS startup.
 
 ## s3wal recovery during publication
 
