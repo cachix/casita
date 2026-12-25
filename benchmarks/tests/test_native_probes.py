@@ -25,12 +25,13 @@ class NativeProbeTests(unittest.TestCase):
     def test_staging_bounds_pin_edits_across_checkpoint_rollover(self):
         metrics = {}
         for prior in (0, 1, 8, 9):
-            metrics[f"staging_{prior}_gets"] = 1
+            metrics[f"staging_{prior}_gets"] = int(prior == 0)
             metrics[f"staging_{prior}_puts"] = 1
             metrics[f"staging_{prior}_shards"] = int(prior == 9)
         suite.validate_staging(metrics)
-        suite.validate_staging(dict(metrics, staging_1_gets=0))
-        for key, value in (("staging_0_gets", 2), ("staging_1_puts", 0), ("staging_8_puts", 2),
+        for key, value in (("staging_0_gets", 0), ("staging_0_gets", 2), ("staging_1_gets", 1),
+                           ("staging_8_gets", 1), ("staging_9_gets", 1),
+                           ("staging_1_puts", 0), ("staging_8_puts", 2),
                            ("staging_8_shards", 1), ("staging_9_shards", 0)):
             with self.subTest(key=key), self.assertRaises(suite.common.BenchmarkError):
                 suite.validate_staging({**metrics, key: value})

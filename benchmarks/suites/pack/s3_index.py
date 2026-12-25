@@ -130,6 +130,8 @@ def parse_metrics(stdout: str) -> dict[str, int]:
             continue
     required = {
         "pack_count",
+        "import_pin_gets",
+        "import_pin_puts",
         "cold_wall_nanos",
         "cold_command_nanos",
         "cold_first_snapshot_nanos",
@@ -200,6 +202,8 @@ def parse_metrics(stdout: str) -> dict[str, int]:
     missing = required - metrics.keys()
     if missing:
         raise bench.BenchmarkError(f"RustFS helper omitted metrics: {sorted(missing)}")
+    if metrics["import_pin_puts"] <= 0 or metrics["import_pin_gets"] < 0:
+        raise bench.BenchmarkError("invalid import pin ledger counts")
     if metrics["cold_index_pointer_requests"] != 0:
         raise bench.BenchmarkError("cold s3wal open unexpectedly read the advisory pointer")
     if metrics["cold_list_requests"] != 0 or metrics["cold_footer_range_requests"] != 0:
@@ -309,6 +313,22 @@ def render_report(result: dict[str, object]) -> str:
             f"{median('warm_index_hash_nanos') / 1_000_000:.3f} ms | "
             f"{median('warm_index_decode_nanos') / 1_000_000:.3f} ms |"
         )
+    lines.extend(
+        [
+            "",
+            "## Pin ledger during import",
+            "",
+            "Median object-store calls to online-pins-v1 during the seed import, excluding SDK retries and subsequent reopen work.",
+            "",
+            "| Files | Target | Pin GETs | Conditional PUT attempts |",
+            "|---:|---:|---:|---:|",
+        ]
+    )
+    for (files, target), samples in sorted(grouped.items()):
+        gets = statistics.median(sample["import_pin_gets"] for sample in samples)
+        puts = statistics.median(sample["import_pin_puts"] for sample in samples)
+        lines.append(f"| {files} | {target} MiB | {gets:g} | {puts:g} |")
+
     lines.extend(
         [
             "",
@@ -529,7 +549,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         }
                     )
         result: dict[str, object] = {
-            "result_schema": "casita.s3-pack-index.v6",
+            "result_schema": "casita.s3-pack-index.v7",
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "configuration": {
                 "endpoint": rustfs.endpoint,

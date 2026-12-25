@@ -50,13 +50,18 @@ Relevant implementations:
 [WAL commit](../crates/casita/src/metadata/s3wal.rs), and
 [shard maintenance barrier](../crates/casita/src/metadata/s3wal_shard.rs).
 
-`attempt_edit` loads and decodes the **entire** inventory, applies the operation
-through `MemoryPinStore`, copies the resulting inventory, encodes/checksums it,
-and conditionally replaces the entire remote object. A lost CAS repeats the
-whole sequence against a fresh GET. There is no unconditional PUT fallback.
-The edit queue serializes one load/apply/PUT attempt per storage-client pointer
-and path. It releases the queue during conflict backoff. Independent processes
-have independent queues, so they still contend at the shared object.
+Each storage client serializes edits per ledger path. After a successful
+conditional PUT the queue can retain one decoded inventory and the version
+returned by that PUT. The next edit consumes this candidate before any I/O.
+A successful conditional PUT against that version proves the candidate was
+current. Every change advances the revision and replaces the whole ledger.
+A stale candidate costs an extra failed PUT when another client wrote first.
+
+Only a fresh GET can establish a refusal, an unchanged result or an inventory
+read. After a conflict or ambiguous response, the client reloads and checks
+for its original token before attempting another write. The queue is released
+during backoff. Cancellation leaves no candidate from the interrupted edit.
+Clients that receive no version from PUT continue to load before every edit.
 
 `WritePins::protect` also iterates every captured owner. The normal mutation
 write scope selects its own staging lease, but unscoped operations on a shared
@@ -66,35 +71,69 @@ Record captured owner count when attributing a publication's requests.
 
 ### Request accounting
 
-These are logical storage calls, excluding SDK/network retries:
+Count logical storage calls separately from SDK retries. Each successful
+state change takes one conditional PUT. The first edit on a cold client
+also takes one whole-ledger GET. Consecutive changes on the same client
+can reuse the preceding PUT version. Each explicit inventory inspection
+costs a GET. A repeated protection satisfied by `DataPinLease::confirmed`
+costs zero requests.
 
-* Successful state-changing registration, protection, release or claim: one
-  whole-ledger GET and one whole-ledger conditional PUT.
-* Refused or unchanged operation reaching the store: one GET, zero PUTs.
-* A repeated protection satisfied by `DataPinLease::confirmed`: zero requests.
-* Each failed conditional PUT: one additional GET and attempted whole PUT.
-* Explicit inventory inspection: one additional whole GET.
-
-Let A be registrations, U actual durable protection batches, L changed releases,
-G other successful collector/claim edits, N unchanged/refused store operations,
-I inventory reads, and C failed conditional attempts. Across a publication's
-complete lifetime, `GET = A + U + L + G + N + I + C` and
-`PUT attempts = A + U + L + G + C`. Charge only that publication's operations
-to its counters; report concurrent GC separately. Errors before PUT and SDK
-retries require additional counters, not assumptions about this equation.
-
-For a fresh single staging pin and R distinct sequential protection calls,
-registration through release costs `R + 2` GET/PUT pairs. Grouping known
-resources in batches of B costs `ceil(R/B) + 2`. At R=64 and B=8 this is
-66 versus 10 pairs, a 84.85% reduction in this isolated path. One hundred such
-pins require 6,600 versus 1,000 pairs without conflicts. This is not a claim
-that an entire Casita publication uses only those pairs: snapshot acquisition,
-metadata pins, catalog/pack uploads, retries and physical layout add work.
-There is no single fixed whole-publication count independent of those inputs.
+For one fresh staging pin and R distinct sequential protections, registration
+through release takes one GET and `R + 2` PUTs when every PUT returns its
+version and there are no competing edits. Grouping known resources in batches
+of B takes one GET and `ceil(R/B) + 2` PUTs. At R=64 and B=8 that reduces
+66 PUTs to 10. For 100 such pins sharing one queue the same probe expects one
+GET and 6,600 or 1,000 PUTs. Each conflict, recovery read, extra client,
+catalog upload and metadata pin can change the totals for a full publication.
 
 The permanent production-code probe checks these exact counts for 1/10/32/64/100
 active pins, 7/8/9/64 resources, and batches of 1/8. Its active-pin dimension is
 in one process, and is deliberately distinct from the process-model matrix.
+
+For a full import, run the existing `s3-pack-index` suite. The helper waits
+for pending releases before and after the import. It counts calls to
+`online-pins-v1` across the repository's ledgers, excluding SDK retries.
+
+```console
+$ benchmark run s3-pack-index --files 128,512 --file-kib 8 --targets-mib 1 --repetitions 3
+```
+
+Both builds include the staging changes from #131. The table shows median
+pin-ledger calls for three single-client imports per size on RustFS 1.0.1,
+each in a fresh bucket. Both debug builds passed closure and reopen checks.
+
+| Files | GETs on `94677cd7` | GETs with version reuse | PUTs on `94677cd7` | PUTs with version reuse |
+|---:|---:|---:|---:|---:|
+| 128 | 24 | 1 | 24 | 23 |
+| 512 | 75 | 1 | 75 | 75 |
+
+Every import with version reuse read the ledger once. The first edit loads
+the inventory and subsequent edits use the version returned by the last
+successful PUT. Concurrent writers can force another read. PUT counts can
+also vary with batching. The 512-file baseline ranged from 70 to 76 PUTs.
+
+To reproduce the baseline in a fresh worktree at this change, restore
+only the pin implementation from #131 and keep the counters and runner
+identical. Use the same build command on both revisions.
+
+```sh
+# Baseline worktree only
+git restore --source=94677cd7 -- crates/casita/src/metadata/pins/persistent.rs \
+  crates/casita/src/metadata/pins/persistent/remote_benchmark.rs
+
+# Both worktrees
+cargo build -p casita --example pack_index_rustfs --no-default-features --features s3,experimental
+benchmark run s3-pack-index --files 128,512 --file-kib 8 --targets-mib 1 \
+  --repetitions 3 --no-build --helper "${CARGO_TARGET_DIR:-target}/debug/examples/pack_index_rustfs"
+```
+
+The separate `benchmark run s3wal-staging --repetitions 3` probe counts
+HTTP attempts during admission only. It requires one conditional PUT per
+session and one GET on the first admission. Later admissions after 1, 8
+and 9 commits require zero GETs, including the first checkpoint with two
+shards. The probe verifies protection before release and cleanup afterward.
+
+### Ledger size and contention
 
 If W is the active pin count and P the total retained resource count, an edit
 transfers and processes `Theta(W + P + catalog bytes + deletion/retired state)`.

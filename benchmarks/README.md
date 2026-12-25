@@ -164,11 +164,14 @@ With RustFS on PATH, run
 The probe opens a mutation session on an empty log, after publishing one
 blob, at eight deltas and after the ninth commit checkpoints the blob.
 It counts HTTP attempts on the state pin ledger during admission only.
-Each stable head needs one conditional PUT and at most one GET. The
-probe inspects the live staging pin for the catalog and every referenced
-shard, then closes the session and checks that no pin remains. The
-counts exclude setup, validation and release. Total elapsed time includes
-those steps and RustFS startup.
+All four cases require one conditional PUT each. The first session reads
+the ledger once. Later sessions on the same client must reuse the version
+from the last successful PUT without another GET, including after rollover.
+
+The probe inspects the live staging pin for the catalog and every referenced
+shard, then closes the session and checks that no pin remains. The counts
+exclude setup, validation and release. Total elapsed time includes those
+steps and RustFS startup.
 
 ## s3wal recovery during publication
 
@@ -326,7 +329,9 @@ timeouts and checkpoint retry classification. Four permanent entrypoints run
 in `benchmark all`:
 
 * `remote-pin-cost`: actual optimistic pin edits and wire-codec request/byte
-  accounting at 1/10/32/64/100 active pins; no network or process scaling claim.
+  accounting at 1/10/32/64/100 active pins. Each case checks one cold GET,
+  the exact conditional PUT count, complete protection and final release
+  on one versioned client without network I/O.
 * `pin-protocol`: independent 1/10/32/64/100-process **protocol model**, with
   concurrent GC, killed writers, cancellation, lost write responses and fresh
   process readback. JSON/file-CAS results are not Casita/S3 throughput.
@@ -1671,6 +1676,12 @@ and Casita's real S3 payload plus s3wal state profile:
 $ benchmark run s3-pack-index \
     --targets-mib 16 --files 512,2048,8192 --file-kib 8 --repetitions 3
 ```
+
+The helper counts GETs and conditional PUT attempts against `online-pins-v1`
+during the seed import. These object-store calls exclude SDK retries. The
+import counters are separate from the reopen budgets. To reproduce the
+RustFS smoke case, run
+`benchmark run s3-pack-index --files 128 --targets-mib 1 --repetitions 3`.
 
 The helper times repository open and an open-plus-first-snapshot operation,
 including s3wal state recovery. It separately reports the state-first s3wal and

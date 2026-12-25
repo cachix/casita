@@ -115,9 +115,12 @@ def validate_staging(metrics):
         gets = metrics.get(f"{prefix}_gets")
         puts = metrics.get(f"{prefix}_puts")
         shards = metrics.get(f"{prefix}_shards", -1)
-        if gets not in (0, 1) or puts != 1:
+        # RustFS returns a version with each PUT. All sessions after the
+        # first share a client and ledger with a confirmed write.
+        expected_gets = int(prior == 0)
+        if gets != expected_gets or puts != 1:
             raise common.BenchmarkError(
-                f"expected at most one pin GET and one PUT for {prefix}, got {gets} and {puts}")
+                f"expected {expected_gets} pin GETs and one PUT for {prefix}, got {gets} and {puts}")
         if shards < 0 or (shards > 0) != (prior == 9):
             raise common.BenchmarkError(f"unexpected shard count for {prefix}: {shards}")
 

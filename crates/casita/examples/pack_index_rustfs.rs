@@ -4,6 +4,11 @@
 //! profile, deletes the advisory pointer, then proves cold and warm reopens
 //! recover the catalog directly from s3wal state.
 
+#[cfg(feature = "s3")]
+#[path = "../benches/bench_util/io_counter.rs"]
+#[allow(dead_code)]
+mod io_counter;
+
 #[cfg(not(feature = "s3"))]
 fn main() {
     eprintln!("pack_index_rustfs requires --features s3");
@@ -130,6 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         prefix: &str,
         writer: &str,
         target: u64,
+        counts: Option<Arc<io_counter::Counts>>,
     ) -> Result<(S3Repository, u64, u64), Box<dyn std::error::Error + Send + Sync>> {
         let objects = AmazonS3Builder::new()
             .with_bucket_name(bucket)
@@ -140,7 +146,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .with_allow_http(true)
             .with_checksum_algorithm(casita::experimental::object_store::aws::Checksum::SHA256)
             .build()?;
-        let objects = Arc::new(objects);
+        let objects: Arc<dyn ObjectStore> = match counts {
+            Some(counts) => Arc::new(io_counter::Counted {
+                inner: Arc::new(objects),
+                counts,
+            }),
+            None => Arc::new(objects),
+        };
         let started = Instant::now();
         let state = S3WalMetadataStore::open(objects.clone(), format!("{prefix}/state"), writer)
             .await
@@ -219,17 +231,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let prefix = format!("pack-index/{writer}");
     let name = RootName::try_from("bench/current")?;
 
+    let counts = Arc::new(io_counter::Counts::default());
     let (repository, _, _) = open_repository(
         &bucket,
         &endpoint,
         &prefix,
         &format!("{writer}-seed"),
         target,
+        Some(counts.clone()),
     )
     .await?;
+    // Bound the interval with drains so asynchronous releases are counted
+    // with the operation that created their pins.
+    casita::experimental::flush_repository_leases().await?;
+    counts.reset();
     let root = repository
         .import(casita::import::FilesystemImport::new(source, name))
         .await?;
+    casita::experimental::flush_repository_leases().await?;
+    println!(
+        "import-pin-gets {}",
+        counts.pin_gets.load(std::sync::atomic::Ordering::Relaxed)
+    );
+    println!(
+        "import-pin-puts {}",
+        counts.pin_puts.load(std::sync::atomic::Ordering::Relaxed)
+    );
     // Put the measured reopen at exactly one delta after a full checkpoint,
     // regardless of how many bounded import commits the corpus required.
     let mut revision = repository.metadata().snapshot().await?.revision();
@@ -275,6 +302,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         &prefix,
         &format!("{writer}-cold"),
         target,
+        None,
     )
     .await?;
     let cold_elapsed = started.elapsed();
@@ -309,6 +337,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         &prefix,
         &format!("{writer}-warm"),
         target,
+        None,
     )
     .await?;
     let warm_elapsed = started.elapsed();
