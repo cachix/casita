@@ -155,6 +155,26 @@ full; the smoke profile uses exactly that. The suite runs in
 supply an existing `casita-lib-test` executable, which must be built with the
 `s3` feature so the s3wal cases run.
 
+## s3wal recovery during publication
+
+With RustFS on PATH, run
+`benchmark run s3wal-recovered-append --output /tmp/recovery.json` or
+`benchmark all --suites s3wal-recovered-append`.
+
+The first writer pauses after uploading a fragment. A second client
+recovers it and reads the root. The control stops there. In the other
+cases the second client replaces the root before the first writer resumes.
+With 0, 7 and 8 prior deltas, the two imports respectively stay below the
+checkpoint threshold, checkpoint on the second import or checkpoint on
+the first. A fresh reader must see the latest root.
+
+Each case reports the generation change, successful state fragment and
+manifest PUTs, and rejected manifest PUTs. Each import must advance the
+generation once and publish one fragment and one manifest. The paused
+manifest PUT must receive HTTP 412 exactly once, with no other state
+publication attempts. Counts exclude repository setup and coordination
+objects. Wall time includes RustFS startup and verification.
+
 ## s3wal publication after checkpoints
 
 `benchmark run s3wal-publication-checkpoints --output /tmp/s3wal-publication.json`

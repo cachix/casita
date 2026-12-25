@@ -3486,6 +3486,7 @@ mod rustfs_server;
 mod tests {
     include!("s3wal/coordination_tests.rs");
     include!("s3wal/lookup_tests.rs");
+    include!("s3wal/recovery_tests.rs");
     use super::*;
     use futures::TryStreamExt;
     use rustfs_server::Rustfs;
@@ -3778,6 +3779,10 @@ mod tests {
     }
 
     async fn rustfs_storage(rustfs: &Rustfs) -> Arc<dyn object_store::ObjectStore> {
+        Arc::new(rustfs_bucket(rustfs).await.build().unwrap())
+    }
+
+    async fn rustfs_bucket(rustfs: &Rustfs) -> object_store::aws::AmazonS3Builder {
         let bucket = "casita-test";
         let credentials = aws_sdk_s3::config::Credentials::new(
             "minio",
@@ -3800,18 +3805,14 @@ mod tests {
             .await
             .unwrap();
 
-        Arc::new(
-            object_store::aws::AmazonS3Builder::new()
-                .with_bucket_name(bucket)
-                .with_access_key_id("minio")
-                .with_secret_access_key("minio123")
-                .with_region("us-east-1")
-                .with_endpoint(rustfs.endpoint())
-                .with_allow_http(true)
-                .with_checksum_algorithm(object_store::aws::Checksum::SHA256)
-                .build()
-                .unwrap(),
-        )
+        object_store::aws::AmazonS3Builder::new()
+            .with_bucket_name(bucket)
+            .with_access_key_id("minio")
+            .with_secret_access_key("minio123")
+            .with_region("us-east-1")
+            .with_endpoint(rustfs.endpoint())
+            .with_allow_http(true)
+            .with_checksum_algorithm(object_store::aws::Checksum::SHA256)
     }
 
     async fn rustfs_repository(

@@ -22,6 +22,22 @@ print("test result: ok. 1 passed; 0 failed;")
 
 
 class NativeProbeTests(unittest.TestCase):
+    def test_recovered_append_requires_one_publication_per_import(self):
+        metrics = {}
+        for case in ("0_0", "0_1", "7_1", "8_1"):
+            for key in ("generations", "fragments", "manifests"):
+                metrics[f"recovered_{case}_{key}"] = 1 if case == "0_0" else 2
+            metrics[f"recovered_{case}_conflicts"] = 1
+        suite.validate_recovered_append(metrics)
+        for key in metrics:
+            with self.subTest(key=key):
+                incomplete = metrics.copy()
+                del incomplete[key]
+                with self.assertRaises(suite.common.BenchmarkError):
+                    suite.validate_recovered_append(incomplete)
+                with self.assertRaises(suite.common.BenchmarkError):
+                    suite.validate_recovered_append({**metrics, key: metrics[key] + 1})
+
     def test_s3wal_publication_requires_every_checkpoint_case(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
