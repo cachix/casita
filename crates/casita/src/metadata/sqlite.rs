@@ -10,6 +10,7 @@ use futures::stream::BoxStream;
 use turso::transaction::Transaction;
 use turso::{Connection, params};
 
+use super::closure::{ClosureWitness, WitnessedClosureRecord};
 use super::{
     CommitResult, MetadataCheck, MetadataError, MetadataKey, MetadataMutation, MetadataRecord,
     MetadataSnapshot, MetadataStore, RETAINED_PAGE, RetainedObjects, RootChange, fresh_revision,
@@ -83,7 +84,7 @@ pub struct TursoMetadataStore {
     validated: ValidationCounter,
     pins: Arc<std::sync::OnceLock<Arc<super::FilePinStore>>>,
     /// Shared by clones so each deletion batch reaches the same database.
-    commits: Option<crate::blob::CommitDurability>,
+    commits: crate::blob::CommitDurability,
 }
 
 impl TursoMetadataStore {
@@ -94,6 +95,10 @@ impl TursoMetadataStore {
     }
 
     /// Open the shared database and initialize its generic repository state.
+    /// [`TursoDb::open`] requires a disk path. Empty paths and Turso's
+    /// in-memory names return [`MetadataError::InvalidMetadata`].
+    /// Use the same filename for every handle so it refers to the same
+    /// write-ahead log.
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, MetadataError> {
         Self::from_db(TursoDb::open(path).map_err(from_database_error)?).await
     }
@@ -133,7 +138,7 @@ impl TursoMetadataStore {
             .map_err(from_database_error)?;
         }
         Ok(Self {
-            commits: crate::blob::CommitDurability::for_database(db.path()),
+            commits: crate::blob::CommitDurability::for_turso(&db),
             db,
             validated: ValidationCounter::default(),
             pins: Default::default(),
@@ -147,6 +152,9 @@ struct TursoSnapshot {
     generation: u64,
     payload_catalog: Option<Vec<u8>>,
     connection: Arc<tokio::sync::Mutex<crate::sqlite::ReadConnection>>,
+    // Check invalidation without taking the connection mutex for each
+    // buffered row or for synchronous access to the cached generation.
+    files: Arc<crate::sqlite::DatabaseFiles>,
 }
 
 impl TursoSnapshot {
@@ -158,6 +166,7 @@ impl TursoSnapshot {
         T: Send + 'static,
     {
         let guard = self.connection.clone().lock_owned().await;
+        self.files.before_read()?;
         tokio::task::spawn_blocking(move || futures::executor::block_on(operation(&guard)))
             .await
             .map_err(|error| MetadataError::Backend(error.to_string()))?
@@ -219,6 +228,7 @@ impl MetadataSnapshot for TursoSnapshot {
     async fn get(&self, keys: &[MetadataKey]) -> Result<Vec<Option<bytes::Bytes>>, MetadataError> {
         super::records::validate_get(keys)?;
         if keys.is_empty() {
+            self.files.before_read()?;
             return Ok(Vec::new());
         }
         let keys = keys.to_vec();
@@ -272,6 +282,7 @@ impl MetadataSnapshot for TursoSnapshot {
     }
 
     fn generation(&self) -> Result<u64, MetadataError> {
+        self.files.before_read()?;
         Ok(self.generation)
     }
 
@@ -290,6 +301,7 @@ impl MetadataSnapshot for TursoSnapshot {
         keys: &[ObjectKey],
     ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
         if keys.is_empty() {
+            self.files.before_read()?;
             return Ok(Vec::new());
         }
         let keys = keys.to_vec();
@@ -366,7 +378,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 let mut statement = connection
                     .prepare_cached(
                         "SELECT payload, payload_size FROM objects \
-                         WHERE namespace = ?1 AND native_id = ?2 AND validated != 0",
+                         WHERE namespace = ?1 AND native_id = ?2 AND validated = 1",
                     )
                     .await?;
                 let mut payloads = Vec::with_capacity(keys.len());
@@ -401,7 +413,7 @@ impl MetadataSnapshot for TursoSnapshot {
                         .query(params![key.namespace().as_str(), key.native_id()])
                         .await?;
                     known.push(match rows.next().await? {
-                        Some(row) => row.get::<i64>(0)? != 0,
+                        Some(row) => ClosureWitness::try_from(row.get::<i64>(0)?)?.is_recorded(),
                         None => false,
                     });
                 }
@@ -495,6 +507,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 // one point query per row made large integrity scans and GC
                 // pay tens of thousands of redundant SQL executions.
                 for record in records {
+                    snapshot.files.before_read()?;
                     yield record;
                 }
             }
@@ -541,6 +554,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 }
                 after = next_after;
                 for record in records {
+                    snapshot.files.before_read()?;
                     yield record;
                 }
             }
@@ -590,6 +604,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 }
                 after = roots.last().map(|root| root.name().as_str().to_owned());
                 for root in roots {
+                    snapshot.files.before_read()?;
                     yield root;
                 }
             }
@@ -604,6 +619,7 @@ impl MetadataSnapshot for TursoSnapshot {
         let prefix = prefix.clone();
         Box::pin(async_stream::try_stream! {
             if let Some(target) = snapshot.root(&prefix).await? {
+                snapshot.files.before_read()?;
                 yield RootRecord::new(prefix.clone(), target);
             }
             // Every descendant begins with a slash. The ASCII '0' is the
@@ -641,6 +657,7 @@ impl MetadataSnapshot for TursoSnapshot {
                 }
                 after = roots.last().map(|root| root.name().as_str().to_owned());
                 for root in roots {
+                    snapshot.files.before_read()?;
                     yield root;
                 }
             }
@@ -834,7 +851,7 @@ impl MetadataStore for TursoMetadataStore {
         }))
     }
     fn commit_durability(&self) -> Option<crate::blob::CommitDurability> {
-        self.commits.clone()
+        Some(self.commits.clone())
     }
     async fn commit_checked(
         &self,
@@ -844,14 +861,15 @@ impl MetadataStore for TursoMetadataStore {
     }
 
     async fn pin_store(&self) -> Result<Arc<dyn super::PinStore>, MetadataError> {
+        self.db.files().before_read()?;
         if let Some(pins) = self.pins.get() {
             return Ok(pins.clone());
         }
-        let path = self
-            .db
-            .path()
-            .canonicalize()
-            .map_err(|error| MetadataError::Backend(error.to_string()))?;
+        let path = self.db.path().canonicalize();
+        // A sibling can record replacement during the lookup. Give that
+        // error precedence even if the filesystem lookup itself failed.
+        self.db.files().before_read()?;
+        let path = path.map_err(|error| MetadataError::Backend(error.to_string()))?;
         let mut name = path
             .file_name()
             .expect("database has a filename")
@@ -886,6 +904,7 @@ impl MetadataStore for TursoMetadataStore {
             generation: 0,
             payload_catalog: None,
             connection: Arc::new(tokio::sync::Mutex::new(connection)),
+            files: self.db.files().clone(),
         };
         let (revision, payload_catalog, generation) = snapshot
             .read(|connection| Box::pin(async move { read_snapshot_state(connection).await }))
@@ -1054,8 +1073,12 @@ impl TursoMetadataStore {
                                     ));
                                 }
                                 None => {
-                                    let witnessed = pending_witnesses.remove(record.key());
-                                    insert_record_tx(&transaction, &record, generation, witnessed)
+                                    let witness = if pending_witnesses.remove(record.key()) {
+                                        ClosureWitness::Recorded
+                                    } else {
+                                        ClosureWitness::Absent
+                                    };
+                                    insert_record_tx(&transaction, &record, generation, witness)
                                         .await
                                         .map_err(state_as_database)?;
                                     result.objects_inserted += 1;
@@ -1175,13 +1198,13 @@ async fn read_record_tx(
 ) -> Result<Option<ObjectRecord>, MetadataError> {
     Ok(read_record_with_validation_tx(transaction, key)
         .await?
-        .map(|(record, _)| record))
+        .map(|stored| stored.record))
 }
 
 async fn read_record_with_validation_tx(
     transaction: &Transaction<'_>,
     key: &ObjectKey,
-) -> Result<Option<(ObjectRecord, bool)>, MetadataError> {
+) -> Result<Option<WitnessedClosureRecord>, MetadataError> {
     let mut statement = transaction
         .prepare_cached(
             "SELECT record, validated FROM objects \
@@ -1195,8 +1218,10 @@ async fn read_record_with_validation_tx(
         return Ok(None);
     };
     let stored: Vec<u8> = row.get(0)?;
-    let validated = row.get::<i64>(1)? != 0;
-    decode_stored_record(key, &stored).map(|record| Some((record, validated)))
+    Ok(Some(WitnessedClosureRecord {
+        record: decode_stored_record(key, &stored)?,
+        witness: ClosureWitness::try_from(row.get::<i64>(1)?)?,
+    }))
 }
 
 fn encode_stored_record(record: &ObjectRecord) -> Result<Vec<u8>, MetadataError> {
@@ -1274,7 +1299,7 @@ async fn witness_existing_tx(
                 from: None,
             });
         };
-        if row.get::<i64>(0)? != 0 {
+        if ClosureWitness::try_from(row.get::<i64>(0)?)?.is_recorded() {
             continue;
         }
         drop(rows);
@@ -1289,7 +1314,7 @@ async fn insert_record_tx(
     transaction: &Transaction<'_>,
     record: &ObjectRecord,
     generation: i64,
-    validated: bool,
+    witness: ClosureWitness,
 ) -> Result<(), MetadataError> {
     let encoded = encode_stored_record(record)?;
     let mut insert_object = transaction
@@ -1306,7 +1331,7 @@ async fn insert_record_tx(
             record.payload_size().to_le_bytes().as_slice(),
             encoded,
             generation,
-            i64::from(validated),
+            i64::from(witness),
         ])
         .await?;
     Ok(())
@@ -1378,11 +1403,7 @@ async fn validate_root_closures_tx(
     while let Some(key) = walk.next_key() {
         validated.record();
         let found = read_record_with_validation_tx(transaction, &key).await?;
-        walk.visit(
-            found
-                .as_ref()
-                .map(|(record, witnessed)| (record.links(), *witnessed)),
-        )?;
+        walk.visit(found.as_ref().map(WitnessedClosureRecord::visit))?;
     }
     Ok(())
 }
@@ -1972,7 +1993,10 @@ async fn require_validated_roots_tx<'a>(
             let mut rows = lookup
                 .query(params![target.namespace().as_str(), target.native_id()])
                 .await?;
-            if !matches!(rows.next().await?, Some(row) if row.get::<i64>(0)? == 1) {
+            let Some(row) = rows.next().await? else {
+                return Err(MetadataError::RootVerificationRequired);
+            };
+            if ClosureWitness::try_from(row.get::<i64>(0)?)? == ClosureWitness::Absent {
                 return Err(MetadataError::RootVerificationRequired);
             }
         }
@@ -2102,7 +2126,7 @@ mod tests {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     for record in seed.iter().rev() {
-                        insert_record_tx(&transaction, record, 0, false)
+                        insert_record_tx(&transaction, record, 0, ClosureWitness::Absent)
                             .await
                             .map_err(state_as_database)?;
                     }
@@ -2673,6 +2697,50 @@ mod tests {
         assert_eq!(store.validated.take(), 1);
     }
 
+    #[tokio::test]
+    async fn invalid_witness_cannot_authorize_a_closure() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = TursoMetadataStore::open(directory.path().join("casita.sqlite"))
+            .await
+            .unwrap();
+        let object = blob(b"invalid witness").await;
+        let keys = [object.record().key().clone()];
+        let mut mutation = MetadataMutation::new();
+        mutation.add_object(object);
+        let revision = store.snapshot().await.unwrap().revision();
+        store.commit(&revision, mutation).await.unwrap();
+        store
+            .db
+            .write(|connection| {
+                Box::pin(async move {
+                    let sql =
+                        "PRAGMA ignore_check_constraints = ON; UPDATE objects SET validated = 2";
+                    connection.execute_batch(sql).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+
+        let snapshot = store.snapshot().await.unwrap();
+        assert!(matches!(
+            snapshot.validated_closures(&keys).await,
+            Err(MetadataError::Corruption(_))
+        ));
+        assert_eq!(
+            snapshot.validated_payload_batch(&keys).await.unwrap(),
+            [None]
+        );
+        let revision = snapshot.revision();
+        drop(snapshot);
+        let mut mutation = MetadataMutation::new();
+        mutation.mark_validated_closures(keys);
+        assert!(matches!(
+            store.commit(&revision, mutation).await,
+            Err(MetadataError::Corruption(_))
+        ));
+    }
+
     /// Witnesses arrive with a new row, or later on an existing one, and a
     /// republication keeps both without rewriting them.
     #[tokio::test]
@@ -2942,7 +3010,7 @@ mod tests {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     for record in seed.iter().rev() {
-                        insert_record_tx(&transaction, record, 0, false)
+                        insert_record_tx(&transaction, record, 0, ClosureWitness::Absent)
                             .await
                             .map_err(state_as_database)?;
                     }
@@ -2962,6 +3030,7 @@ mod tests {
             connection: Arc::new(tokio::sync::Mutex::new(
                 store.db.begin_read_snapshot().await.unwrap(),
             )),
+            files: store.db.files().clone(),
         };
         assert_eq!(
             snapshot.objects().try_collect::<Vec<_>>().await.unwrap(),
@@ -3224,7 +3293,7 @@ mod tests {
                 Box::pin(async move {
                     let transaction = connection.transaction().await?;
                     for record in seed.iter().rev() {
-                        insert_record_tx(&transaction, record, 0, false)
+                        insert_record_tx(&transaction, record, 0, ClosureWitness::Absent)
                             .await
                             .map_err(state_as_database)?;
                     }
@@ -3386,7 +3455,7 @@ mod tests {
                     Box::pin(async move {
                         let transaction = connection.transaction().await?;
                         for record in seed {
-                            insert_record_tx(&transaction, &record, 0, false)
+                            insert_record_tx(&transaction, &record, 0, ClosureWitness::Absent)
                                 .await
                                 .map_err(state_as_database)?;
                         }

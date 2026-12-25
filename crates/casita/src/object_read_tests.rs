@@ -7,6 +7,10 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use crate::metadata::{PinResource, PinScope};
 use crate::{MetadataStore, ObjectKey, Repository, RootName};
 
+#[cfg(target_os = "linux")]
+#[path = "../tests/support/wal.rs"]
+mod wal;
+
 trait ReadSeek: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin> ReadSeek for T {}
 
@@ -641,6 +645,8 @@ async fn reader_crashes_at_owner_and_inventory_boundaries_leave_write_recovery_i
         }
         child.0.kill().unwrap();
         child.0.wait().unwrap();
+        #[cfg(target_os = "linux")]
+        wal::wait_for_reader_exit(dir.path());
         assert!(repo.remove_root(&name("held"), &held).await.unwrap());
         repo.flush().await.unwrap();
         assert_eq!(

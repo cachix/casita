@@ -19,9 +19,6 @@ use super::*;
 #[derive(Clone)]
 pub struct RepositoryProfile {
     coordination: Option<Arc<FsCoordination>>,
-    /// Where traversal state spills once it outgrows memory. `None` selects
-    /// the platform temporary directory.
-    spill_directory: Option<PathBuf>,
     spill_limits: SpillLimits,
     /// The deployment colocates state and payloads on one filesystem, so
     /// deleting stale payloads can fund a state write that ran out of space.
@@ -49,7 +46,6 @@ impl RepositoryProfile {
     pub fn generic() -> Self {
         Self {
             coordination: None,
-            spill_directory: None,
             spill_limits: SpillLimits::default(),
             emergency_collection: false,
             ingest_cache: None,
@@ -66,39 +62,45 @@ impl RepositoryProfile {
     /// filesystem holding `root` is under pressure. Every process opening the
     /// backends must use the same `root`.
     ///
+    /// A relative `root` is resolved once when opening the profile. An empty
+    /// root selects the current directory. Later working-directory changes
+    /// leave the collector lock, spill directory and pressure checks in place.
+    ///
     /// Opening reserves the collector lock file while space is available and
     /// removes spill files left by traversals whose process has exited. Add
     /// the import cache with [`with_ingest_cache`](Self::with_ingest_cache)
     /// when the state backend is a [`TursoMetadataStore`](crate::TursoMetadataStore).
     pub async fn local(root: impl AsRef<Path>) -> Result<Self, RepositoryError> {
-        let root = root.as_ref();
-        let profile = Self {
-            emergency_collection: true,
-            pressure_collection_root: Some(root.to_path_buf()),
-            ..Self::generic()
-        }
-        .with_fs_coordination(root);
-        if let Some(coordination) = &profile.coordination {
-            coordination.initialize().await?;
-        }
+        Self::local_at(Arc::new(FsCoordination::new(root))).await
+    }
+
+    pub(super) async fn local_at(
+        coordination: Arc<FsCoordination>,
+    ) -> Result<Self, RepositoryError> {
+        let root = coordination.root.path()?.to_owned();
+        coordination.initialize().await?;
         // Traversal state that died with an earlier process is removed here,
         // while a spill still held by a live traversal in another process is
         // left alone.
-        if let Some(spill_directory) = profile.spill_directory.clone() {
-            tokio::task::spawn_blocking(move || SpillArea::sweep_stale(&spill_directory))
-                .await
-                .map_err(|error| RepositoryError::Payload(error.into()))?;
-        }
-        Ok(profile)
+        let spill_directory = root.join(crate::spill::SPILL_DIRECTORY);
+        tokio::task::spawn_blocking(move || SpillArea::sweep_stale(&spill_directory))
+            .await
+            .map_err(|error| RepositoryError::Payload(error.into()))?;
+        Ok(Self {
+            coordination: Some(coordination),
+            emergency_collection: true,
+            pressure_collection_root: Some(root),
+            ..Self::generic()
+        })
     }
 
     /// Coordinate retention and collection ownership with every process
     /// opening the same local `root`, and spill traversal state below it so
     /// its bytes are accounted against the repository's own filesystem.
+    /// Relative roots are resolved here. If resolution fails, operations
+    /// needing the lock or spill directory return that I/O error.
     pub fn with_fs_coordination(mut self, root: impl AsRef<Path>) -> Self {
-        let root = root.as_ref();
         self.coordination = Some(Arc::new(FsCoordination::new(root)));
-        self.spill_directory = Some(root.join(crate::spill::SPILL_DIRECTORY));
         self
     }
 
@@ -149,7 +151,11 @@ impl RepositoryProfile {
     }
 
     pub(super) fn spill_area(&self) -> SpillArea {
-        SpillArea::new(self.spill_directory.clone(), self.spill_limits)
+        let directory = self
+            .coordination
+            .as_ref()
+            .map(|coordination| coordination.root.child(crate::spill::SPILL_DIRECTORY));
+        SpillArea::new(directory, self.spill_limits)
     }
 
     /// Instantiate the profile's mutation start hook for `repository`, whose

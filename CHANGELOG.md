@@ -18,6 +18,13 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   Applications can publish it under a local root to retain several objects
   together.
 
+- `MetadataError::ForeignSqliteLock` reports a conflicting SQLite lock.
+  `MetadataError::DatabaseReplaced` reports a missing or replaced database
+  or write-ahead log and maps to the new `RestartRequired` error category
+  (`restart_required`). `MetadataError` now implements `Clone` and exposes
+  `retry_disposition()`. Repository operations preserve these errors as
+  `RepositoryError::Metadata` even through payload and I/O wrappers.
+
 - `GitClosureImport` imports selected native Git closures without named views or
   per-revision inventories. It reuses verified subtrees and returns a retained
   reader protecting the result until application roots are published. A
@@ -25,6 +32,19 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
   input before decoding. Closure witnesses are committed in batches of at most
   `max_batch_objects`, and only once the whole selection is proven complete.
   Repeating an interrupted import completes them.
+- `GitClosureImport::with_cancellation_check` stops an import cooperatively
+  between discovery, decoding and object publication batches, between decoded
+  objects, and before completeness marking. Once marking starts, the importer
+  stops polling for cancellation. The experimental API returns
+  `GitClosureImportError::Cancelled` on cancellation. The application API
+  reports the non-retryable `ErrorKind::Cancelled`.
+  Partially imported records stay unrooted without completeness marks, and
+  repeating the import reuses any that collection has not removed.
+- `MutationSession::rotate` replaces a session's staging pin and payload batch
+  within the same admitted operation, releasing what earlier publications
+  pinned without repeating mutation-start maintenance or discovery. Callers
+  retain published objects independently first. A failed or cancelled
+  rotation keeps the original session.
 
 - `MutationSession::stage_object_reader_with_size` verifies an exact-length
   source while writing it, avoiding a verification reread of the stored payload.
@@ -155,8 +175,41 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - After a snapshot pin's generation scan, pin marking skips metadata
   lookups for every scanned object, including those reached through other
   pins or newer descendants.
+- Collection planning checks logical objects, manifests, payloads and chunks
+  against live and pinned sets in batches of up to 256 keys. It also batches
+  inserts into the live-payload, live-chunk, manifest, pinned-payload and stale
+  inventories. This reduces disk jobs when inventories spill to temporary
+  storage. Collection results are unchanged.
+- Verified streaming through `RetainedReader` and SSH proof serving now use one
+  manifest request for every layout the chunked store writes. Single-chunk
+  blobs previously required two manifest requests and flat manifests of 2 to
+  64 chunks required four. Longer legacy flat manifests reuse the first 64
+  rows. Scoped reads through `Repository::open_verified` keep their existing
+  request pattern.
+- Bounded metadata probes now reject responses whose returned range or byte
+  count disagrees with the requested prefix and reported object length.
+- s3wal batches checkpoint lookups for publication, replay and snapshots
+  in groups of up to 512 keys. Closure walks queue each reachable key once.
+  Sparse collection reads pages of up to 1,024 keys. Internal full-record
+  lookups split each group at 16 MiB of distinct encoded shards, allowing
+  a single larger shard to make progress.
+- s3wal reuses encoded shard buffers on writes and single-buffer reads.
+  It checks response lengths against checkpoint references and rejects
+  oversized chunks before appending them.
+- s3wal decodes only requested checkpoint records. Read-only closure witness
+  queries read the validation bits directly. Recording or replaying a witness
+  checks the selected record without allocating its links.
+- s3wal now checks that checkpoint block directories cover the entire
+  shard body and that selected blocks match their declared key ranges.
+  If cached bytes fail verification, s3wal evicts the damaged entry and
+  retries once from storage.
 - Bounded metadata reads during verification size their scratch buffer from
   the payload's length hint instead of always allocating 64 KiB.
+- `Repository::import` limits how many Git closure publications accumulate
+  on one staging pin. After eight publications it finishes the current
+  decoded group and replaces the writer if another group arrives. A read
+  hold protects earlier publications. Imports into a caller's
+  `MutationSession` keep that session's writer.
 - Chunk hashing batches up to four chunks and 1 MiB per blocking job;
   larger individual chunks run alone. A lone chunk of at most 4 KiB
   is hashed inline.
@@ -290,6 +343,17 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Fixed
 
+- Grouped pin-ledger edits now release the worker’s store handles before
+  notifying any caller, so a cancelled peer cannot delay reader teardown.
+
+- Successful collection no longer schedules a redundant pin-ledger read that
+  could recreate a repository directory during teardown.
+
+- Retained verified reads now invalidate cached NAR associations when they
+  detect malformed flat manifests, including zero-byte objects, inconsistent
+  row counts and invalid stored chunk sizes. Backend failures that leave
+  manifest damage unconfirmed preserve cached associations.
+
 - Catalog synchronization preserves flushed and prepared payload changes across
   concurrent publication, retries, and cancellation. Readers capture a coherent
   catalog view and retry deferred-run loading when synchronization replaces it.
@@ -311,6 +375,40 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 - Memory and SQLite now reject validation marks for missing objects with
   `MissingObject`, matching s3wal even when the commit sets no roots.
 
+- On Unix, including Linux and macOS, Casita prevents SQLite tools from
+  rolling back published roots by checkpointing stale state and deleting
+  the live write-ahead log (WAL). An attached tool, even an idle reader,
+  now blocks opening the repository. Close it and retry. Up to 509
+  Casita processes can hold one database open concurrently. Handles in the
+  same process share one lock claim. A conflicting lock or an exhausted
+  claim range returns `MetadataError::ForeignSqliteLock` (`Busy`).
+- On Windows, Casita blocks deletion and renaming of the database and WAL
+  while they are open. Close SQLite tools before starting Casita. They can
+  still read, write or checkpoint live files.
+- On all platforms, Casita checks the database and WAL identities on open,
+  around commits and before deleting payloads. Once it detects a missing or
+  replaced file, existing handles to this database in the current process
+  permanently reject queries, writes and payload deletions. Pin lookups
+  report the same replacement error even when the pins are cached or the
+  database path has disappeared. Retained snapshots reject fallible reads,
+  including buffered rows. The cached revision and payload catalog remain
+  accessible.
+  If Casita reports `MetadataError::DatabaseReplaced`, restart every
+  process using the repository.
+- Opening a second filename for a database already open in the same process
+  now returns `MetadataError::InvalidMetadata` (`InvalidInput`, `Never`)
+  without disrupting existing handles. Directory symlinks, which keep the
+  database and WAL together, still work.
+- Casita resolves relative database paths and local repository roots once
+  at open. Changing the working directory no longer invalidates live handles
+  or redirects the collector lock or traversal spills. The absolute Turso
+  database path must be valid UTF-8, including the working directory used
+  to resolve a relative name. Otherwise opening returns
+  `MetadataError::InvalidMetadata` (`InvalidInput`, `Never`).
+- Opening a Turso database with an empty name or a name starting with
+  `:memory:` or `file::memory:` returns `MetadataError::InvalidMetadata`
+  before creating any files. An empty local repository root still selects
+  the working directory.
 - NAR intake no longer stalls when Tokio's blocking pool is exhausted. The
   archive decoder occupied a blocking worker while waiting on the consumer,
   which needs that pool to store the archive; with one worker, a 32 MiB file

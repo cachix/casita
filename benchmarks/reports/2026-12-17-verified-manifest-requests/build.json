@@ -1,0 +1,254 @@
+{
+  "date": "2026-12-17",
+  "platform": "Shared AMD EPYC 9454P, Linux 6.18.42 x86_64, ZFS",
+  "rustc": "1.96.0 (ac68faa20 2026-05-25)",
+  "base_commit": "39db612a0f4824a455e1e1e30c1fdefe62b48e61",
+  "baseline_overlay": [
+    "crates/casita/Cargo.toml",
+    "crates/casita/benches/verified_manifest_reads.rs"
+  ],
+  "lockfile_sha256": "f502c5beac0845e47084920e219c86823cf385e57df59ca531647a9244327bda",
+  "benchmark_source_sha256": "a8c9bb1ca0ff5e1a109e6276d9944c0a80ca7f8d2a0d39555785e311d444bf54",
+  "build_command": "cargo bench --locked -j 10 -p casita --features native,experimental --bench verified_manifest_reads --no-run --message-format=json",
+  "smoke_command": "cargo bench --locked -j 4 -p casita --features native,experimental --bench verified_manifest_reads -- --test",
+  "timing_args": [
+    "--bench",
+    "--noplot"
+  ],
+  "builds": {
+    "base": {
+      "crates_casita_tree": "0bd4465204ac6b8a440cf1c76319c73c9fd77da5",
+      "compiled_crates_casita_tree": "89244c5d4276744233c0d9794dd84d9c369641e2",
+      "executable_sha256": "dc6f8f9c13076477aa77db70df1b5f80292c7876565dfc8b0896a705edea9574",
+      "smoke_passed": 82,
+      "requests": {
+        "verified_manifest_reads/memory-loose/0": {
+          "manifest_gets": 2,
+          "manifest_heads": 1,
+          "total": 3
+        },
+        "verified_manifest_reads/memory-loose/1": {
+          "manifest_gets": 1,
+          "manifest_heads": 1,
+          "total": 3
+        },
+        "verified_manifest_reads/memory-loose/2": {
+          "manifest_gets": 3,
+          "manifest_heads": 1,
+          "total": 6
+        },
+        "verified_manifest_reads/memory-loose/63": {
+          "manifest_gets": 3,
+          "manifest_heads": 1,
+          "total": 71
+        },
+        "verified_manifest_reads/memory-loose/64": {
+          "manifest_gets": 3,
+          "manifest_heads": 1,
+          "total": 72
+        },
+        "verified_manifest_reads/memory-loose/65": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 74
+        },
+        "verified_manifest_reads/memory-loose/65-legacy-flat": {
+          "manifest_gets": 3,
+          "manifest_heads": 1,
+          "total": 74
+        },
+        "verified_manifest_reads/memory-loose/256-legacy-flat": {
+          "manifest_gets": 3,
+          "manifest_heads": 1,
+          "total": 276
+        },
+        "verified_manifest_reads/memory-loose/257-legacy-flat": {
+          "manifest_gets": 4,
+          "manifest_heads": 1,
+          "total": 279
+        },
+        "verified_manifest_reads/memory-loose/320-legacy-flat": {
+          "manifest_gets": 4,
+          "manifest_heads": 1,
+          "total": 345
+        },
+        "verified_manifest_reads/memory-loose/321-legacy-flat": {
+          "manifest_gets": 4,
+          "manifest_heads": 1,
+          "total": 347
+        },
+        "verified_bare_group_reads/memory-loose/1": {
+          "manifest_gets": 1,
+          "manifest_heads": 1,
+          "total": 3
+        },
+        "verified_bare_group_reads/memory-loose/16383": {
+          "manifest_gets": 1,
+          "manifest_heads": 1,
+          "total": 3
+        },
+        "verified_bare_group_reads/memory-loose/16384": {
+          "manifest_gets": 1,
+          "manifest_heads": 1,
+          "total": 3
+        },
+        "verified_bare_group_reads/memory-loose/16385": {
+          "manifest_gets": 1,
+          "manifest_heads": 1,
+          "total": 5
+        },
+        "verified_bare_group_reads/memory-loose/32768": {
+          "manifest_gets": 1,
+          "manifest_heads": 1,
+          "total": 5
+        }
+      }
+    },
+    "candidate": {
+      "crates_casita_tree": "7540184018788500e2119f0bb2030ab7f159f2f7",
+      "compiled_crates_casita_tree": "7540184018788500e2119f0bb2030ab7f159f2f7",
+      "executable_sha256": "96149ba986a01c9df24a280aa9acfc601bad873884a65710a7ac8a104a6579f1",
+      "smoke_passed": 82,
+      "requests": {
+        "verified_manifest_reads/memory-loose/0": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 1
+        },
+        "verified_manifest_reads/memory-loose/1": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 2
+        },
+        "verified_manifest_reads/memory-loose/2": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 3
+        },
+        "verified_manifest_reads/memory-loose/63": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 68
+        },
+        "verified_manifest_reads/memory-loose/64": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 69
+        },
+        "verified_manifest_reads/memory-loose/65": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 74
+        },
+        "verified_manifest_reads/memory-loose/65-legacy-flat": {
+          "manifest_gets": 2,
+          "manifest_heads": 0,
+          "total": 72
+        },
+        "verified_manifest_reads/memory-loose/256-legacy-flat": {
+          "manifest_gets": 2,
+          "manifest_heads": 0,
+          "total": 274
+        },
+        "verified_manifest_reads/memory-loose/257-legacy-flat": {
+          "manifest_gets": 2,
+          "manifest_heads": 0,
+          "total": 276
+        },
+        "verified_manifest_reads/memory-loose/320-legacy-flat": {
+          "manifest_gets": 2,
+          "manifest_heads": 0,
+          "total": 342
+        },
+        "verified_manifest_reads/memory-loose/321-legacy-flat": {
+          "manifest_gets": 3,
+          "manifest_heads": 0,
+          "total": 345
+        },
+        "verified_bare_group_reads/memory-loose/1": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 2
+        },
+        "verified_bare_group_reads/memory-loose/16383": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 2
+        },
+        "verified_bare_group_reads/memory-loose/16384": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 2
+        },
+        "verified_bare_group_reads/memory-loose/16385": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 4
+        },
+        "verified_bare_group_reads/memory-loose/32768": {
+          "manifest_gets": 1,
+          "manifest_heads": 0,
+          "total": 4
+        }
+      }
+    }
+  },
+  "runs": [
+    {
+      "build": "base",
+      "pair": 1,
+      "start": "2026-12-17T09:33:29Z",
+      "end": "2026-12-17T09:41:37Z",
+      "cores": "0-3"
+    },
+    {
+      "build": "candidate",
+      "pair": 1,
+      "start": "2026-12-17T09:41:37Z",
+      "end": "2026-12-17T09:49:28Z",
+      "cores": "0-3"
+    },
+    {
+      "build": "candidate",
+      "pair": 2,
+      "start": "2026-12-17T09:33:40Z",
+      "end": "2026-12-17T09:41:35Z",
+      "cores": "12-15"
+    },
+    {
+      "build": "base",
+      "pair": 2,
+      "start": "2026-12-17T09:41:35Z",
+      "end": "2026-12-17T09:49:40Z",
+      "cores": "12-15"
+    },
+    {
+      "build": "base",
+      "pair": 3,
+      "start": "2026-12-17T09:33:51Z",
+      "end": "2026-12-17T09:41:56Z",
+      "cores": "24-27"
+    },
+    {
+      "build": "candidate",
+      "pair": 3,
+      "start": "2026-12-17T09:41:56Z",
+      "end": "2026-12-17T09:49:49Z",
+      "cores": "24-27"
+    },
+    {
+      "build": "candidate",
+      "pair": 4,
+      "start": "2026-12-17T09:34:02Z",
+      "end": "2026-12-17T09:41:54Z",
+      "cores": "36-39"
+    },
+    {
+      "build": "base",
+      "pair": 4,
+      "start": "2026-12-17T09:41:54Z",
+      "end": "2026-12-17T09:49:59Z",
+      "cores": "36-39"
+    }
+  ]
+}

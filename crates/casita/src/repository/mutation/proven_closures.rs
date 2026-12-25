@@ -106,8 +106,8 @@ where
         roots: &[ObjectKey],
         pending: PendingGitWitnesses,
     ) -> Result<ProvenGitClosures<'s, 'r, PS, SS>, RepositoryError> {
-        // Retained for the session, not a snapshot: proofs taken against this
-        // one stay valid for every later witness commit.
+        // The proof borrows the current writer, so its pin protects the
+        // selected roots through the last witness commit.
         self.retain_objects(roots.iter().cloned()).await?;
         let pending = pending.keys.freeze().await?;
         if !self.repository.formats.is_builtin() {
@@ -126,7 +126,8 @@ where
         roots: &[ObjectKey],
         pending: &FrozenSpillSet<Discovered>,
     ) -> Result<(), RepositoryError> {
-        let (snapshot, _snapshot_pin) = self.pinned_snapshot().await?;
+        let admitted = self.pinned_snapshot().await?;
+        let snapshot = admitted.view();
         let overlay = BTreeMap::new();
         let mut proven = SpillSet::new(self.repository.spill_area(), "git-closure-proofs");
         // Root walks prove nearly every owed object, so the pass over them
@@ -136,7 +137,7 @@ where
         let mut after = None;
         loop {
             let Some(target) = targets.pop_front() else {
-                let page = pending.page(after.take(), CLOSURE_FRONTIER).await?;
+                let page = pending.page(after.take(), TRAVERSAL_PAGE).await?;
                 let Some(last) = page.last() else {
                     return Ok(());
                 };
@@ -152,7 +153,7 @@ where
             };
             let status = verify_closure_with(
                 self.repository.closure_verifier().with_proofs(&mut proven),
-                snapshot.as_ref(),
+                snapshot,
                 &overlay,
                 &target,
                 None,

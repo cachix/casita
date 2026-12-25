@@ -144,6 +144,8 @@ mod binary;
 mod blob;
 #[cfg(feature = "native")]
 mod byte_budget;
+#[cfg(feature = "git")]
+mod cancellation;
 mod casitar;
 #[cfg(feature = "native")]
 mod collection;

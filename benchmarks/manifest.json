@@ -246,6 +246,54 @@
       "gate": true
     },
     {
+      "id": "peak_writer_objects",
+      "measure": "peak-writer-objects",
+      "unit": "objects",
+      "direction": "lower",
+      "comparison": "exact",
+      "gate": true
+    },
+    {
+      "id": "mutation_admissions",
+      "measure": "mutation-admissions",
+      "unit": "admissions",
+      "direction": "lower",
+      "comparison": "exact",
+      "gate": true
+    },
+    {
+      "id": "mutation_collections",
+      "measure": "mutation-collections",
+      "unit": "collections",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
+      "id": "writer_rotations",
+      "measure": "git-closure-writer-rotations",
+      "unit": "rotations",
+      "direction": "neutral",
+      "comparison": "informational",
+      "gate": false
+    },
+    {
+      "id": "written_bytes",
+      "measure": "git-closure-written-bytes",
+      "unit": "bytes",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
+      "id": "peak_rss_bytes",
+      "measure": "git-closure-import-peak-rss-bytes",
+      "unit": "bytes",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
       "id": "throughput_bytes_per_second",
       "measure": "throughput-bytes-per-second",
       "unit": "bytes/second",
@@ -645,6 +693,16 @@
       ]
     },
     {
+      "id": "mutation-rotation",
+      "suite_id": "state-and-publication",
+      "title": "Writer rotation, pin bounds and maintenance admission at eight-publication boundaries",
+      "kind": "module",
+      "target": "benchmarks.suites.mutation_rotation",
+      "profiles": ["smoke", "standard"],
+      "publication_counts": [7, 8, 9, 16, 17],
+      "correctness": ["exact bytes after collection", "per-writer pin bounds", "admission counts", "final pin release"]
+    },
+    {
       "id": "filesystem-outputs",
       "suite_id": "state-and-publication",
       "title": "Separate filesystem roots through shared traversal and publication",
@@ -702,6 +760,25 @@
       "default_arguments": ["--counts", "16384", "--file-bytes", "64", "--max-buffered-bytes", "67108864", "--concurrency", "16", "--layout", "packed", "--backend", "local"],
       "profiles": ["smoke", "standard"],
       "correctness": ["exact imported and reused object counts", "blob witnesses exactly as each probe's declared witness policy requires", "exhaustive closure verification", "zero source bytes for warm imports"]
+    },
+    {
+      "id": "git-closure-import-rotation",
+      "suite_id": "native-git",
+      "title": "Local Git closure imports across the first and subsequent writer rotations",
+      "kind": "module",
+      "target": "benchmarks.suites.git_closure_import",
+      "default_arguments": ["--rotation-profile", "--file-bytes", "1024", "--max-buffered-bytes", "67108864", "--concurrency", "16", "--layout", "loose", "--backend", "local"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact imported and reused object counts", "blob witnesses exactly as each probe's declared witness policy requires", "exhaustive closure verification", "zero source bytes for warm imports", "exact cold rotations per backend, concurrency and byte budget", "no warm or delta rotations for each candidate"]
+    },
+    {
+      "id": "git-closure-import-links",
+      "suite_id": "native-git",
+      "title": "Git closure writer rotation across link publication limits",
+      "kind": "module",
+      "target": "benchmarks.suites.git_closure_links",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact tree imports and shared blob reuse", "exact writer rotations", "complete witnessed closures after collection"]
     },
     {
       "id": "git-closure-audit",
@@ -1433,6 +1510,17 @@
       ]
     },
     {
+      "id": "collection-inventory",
+      "suite_id": "collection-and-fsck",
+      "title": "Collection planning across chunk distributions, manifest sizes and spill boundaries",
+      "kind": "module",
+      "target": "benchmarks.suites.collection_inventory",
+      "profiles": [
+        "smoke",
+        "standard"
+      ]
+    },
+    {
       "id": "repository",
       "suite_id": "repository-e2e",
       "title": "Repository workflow comparison",
@@ -1505,6 +1593,8 @@
         "overwrite_pages",
         "--bench",
         "manifest_reads",
+        "--bench",
+        "verified_manifest_reads",
         "--bench",
         "nar_associations",
         "--bench",
@@ -1781,7 +1871,7 @@
     {
       "id": "graph-traversal",
       "suite_id": "graph-traversal",
-      "title": "Forced-spill verification and collection",
+      "title": "Forced-spill fsck and collection",
       "kind": "module",
       "target": "benchmarks.suites.graph",
       "profiles": [
@@ -1789,6 +1879,44 @@
         "standard",
         "frontier"
       ]
+    },
+    {
+      "id": "graph-fanout",
+      "suite_id": "graph-traversal",
+      "title": "Direct closure verification and collection across the 256-link page boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.graph_fanout",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact complete closure", "verified spill and memory controls", "zero GC removals", "unchanged revision and checkout", "no leftover spill files"]
+    },
+    {
+      "id": "collection-phases",
+      "suite_id": "graph-traversal",
+      "title": "Collection phases and untraced controls across the 256-link page boundary",
+      "kind": "module",
+      "target": "benchmarks.suites.graph_fanout",
+      "default_arguments": ["--collection-phases"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["complete ordered collection timings", "exact root listing control", "zero GC removals", "unchanged revision and checkout", "verified spill and cleanup"]
+    },
+    {
+      "id": "collection-reuse",
+      "suite_id": "graph-traversal",
+      "title": "First and repeated collections on one open repository",
+      "kind": "module",
+      "target": "benchmarks.suites.collection_reuse",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["clean fsck with exact counts", "zero removals on every pass", "unchanged root, revision and checkout", "verified spill and cleanup"]
+    },
+    {
+      "id": "spill-phases",
+      "suite_id": "graph-traversal",
+      "title": "Spill database open, read and write time during collection",
+      "kind": "module",
+      "target": "benchmarks.suites.collection_reuse",
+      "default_arguments": ["--profile-spill"],
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact spill open count", "bounded phase durations", "exact fit and overflow", "zero removals", "clean fsck and unchanged checkout", "spill cleanup"]
     },
     {
       "id": "git-scale",
@@ -1904,6 +2032,96 @@
       "default_arguments": [
         "--probe",
         "s3wal-commit-preparation"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-checkpoint-memory",
+      "suite_id": "state-and-publication",
+      "title": "s3wal decoded checkpoint records during traversal, sparse collection, witness recording and replay",
+      "boundaries": {"budget_mib": [8, 16, 32, 64], "four_shard_parents": [48, 511, 512, 513, 1024, 1025], "parent_shards": [3, 4], "order": ["ordered", "interleaved"], "witness_keys": [511, 512, 513], "links_per_parent": [1, 64]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-checkpoint-memory"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-checkpoint-replay",
+      "suite_id": "state-and-publication",
+      "title": "Apply decoded s3wal tails with new checkpoint-gap objects",
+      "boundaries": {"objects": [511, 512, 513], "links": [0, 8], "deltas": [1, 8], "encoded_bytes": [1048575, 1048576, 1048577]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-checkpoint-replay"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-checkpoint-traversal",
+      "suite_id": "state-and-publication",
+      "title": "s3wal checkpoint closure traversal, witness lookups and collection at batch and retention boundaries",
+      "boundaries": {"buffer_capacity_bytes_from_exact": [-1, 0], "walk_widths": [511, 512, 513, 8192], "witness_keys": [511, 512, 513], "links_per_parent": [1, 64], "retained_objects": [1023, 1024, 1025, 2047, 2048, 2049]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-checkpoint-traversal"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-staging",
+      "suite_id": "state-and-publication",
+      "title": "RustFS pin ledger traffic when starting a mutation before and after checkpoint rollover",
+      "boundaries": {"prior_commits": [0, 1, 8, 9]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-staging"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-recovered-append",
+      "suite_id": "state-and-publication",
+      "title": "RustFS recovery of an interrupted s3wal publication before a root replacement",
+      "boundaries": {"prior_deltas": [0, 7, 8], "peer_replacements": [0, 1]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-recovered-append"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
+      "id": "s3wal-publication-checkpoints",
+      "suite_id": "state-and-publication",
+      "title": "s3wal publication of new, republished and rooted objects after checkpoints of 511/512/513 blobs and of 512-, 8,080-, 8,081-, 8,192- and 131,072-blob corpora",
+      "boundaries": {"batch_sizes": [511, 512, 513], "checkpoint_corpora": [512, 8080, 8081, 8192, 131072], "handles": ["warm", "reopened"]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-publication-checkpoints"
       ],
       "profiles": [
         "custom"
@@ -2522,6 +2740,34 @@
           ],
           "included_in": "benchmark all --suites core-primitives"
         },
+        "verified-manifest-reads": {
+          "runner": "cargo bench --features native,experimental --bench verified_manifest_reads",
+          "backends": [
+            "memory-loose",
+            "local-packed: flushed local packed store",
+            "memory-get-1ms: simulated request latency, 1 ms per GET or HEAD"
+          ],
+          "blobs_per_iteration": 64,
+          "readers": [
+            1,
+            64
+          ],
+          "groups": {
+            "verified_manifest_reads": "0, 1, 2, 63, 64 and 65 chunks of 1 KiB, and 65, 256, 257, 320 and 321 rewritten as legacy flat manifests; memory-get-1ms runs 0, 1 and 2 with both reader counts and the rest with 64 readers",
+            "verified_bare_group_reads": "one self-addressed chunk of 1, 16383, 16384, 16385 or 32768 bytes; memory-get-1ms runs 16384 and 16385"
+          },
+          "metrics": [
+            "verified open and read latency through authenticated EOF, via the unscoped ChunkedBlobStore::open_verified stream",
+            "memory-loose only: manifest GETs, manifest HEADs and total requests for one warmed verified read, printed before timing; the first and second reads must match"
+          ],
+          "correctness": [
+            "intended manifest form: empty flat, absent, flat, paged or legacy flat",
+            "authenticated EOF for every read",
+            "no manifest for single-chunk blobs",
+            "exact output bytes"
+          ],
+          "included_in": "benchmark all --suites core-primitives"
+        },
         "sliced-transfer": {
           "runner": "cargo bench --features ssh,experimental --bench sliced_transfer",
           "blob_bytes": 8388608,
@@ -2928,7 +3174,7 @@
       "layer": "scale",
       "status": "implemented",
       "runner": "benchmark run graph-traversal",
-      "summary": "Forced-spill closure verification and collection across wide-tree object-count and spill-budget sweeps; depth and restart sweeps remain future work.",
+      "summary": "Closure verification, fsck and collection across directory widths, page boundaries and spill limits.",
       "dimensions": [
         "correctness",
         "latency",
@@ -2940,7 +3186,14 @@
       ],
       "operations": [
         "verify-closure",
-        "collect"
+        "object-show",
+        "collect",
+        "collect-traced",
+        "collect-first",
+        "collect-reused",
+        "collect-first-profiled",
+        "collect-reused-profiled",
+        "root-ls"
       ],
       "comparators": []
     },

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
@@ -38,12 +39,14 @@ class SuiteBuildSpec:
     supports_no_build: bool = True
     supports_report: bool = True
     records_revision: bool = False
+    revision_role_option: str | None = None
 
 
 SUITE_BUILD_SPECS = {
     "git-closure-import": SuiteBuildSpec(
         ("test", "--release", "--no-default-features", "--features", "native,git,experimental", "--test", "git_closure_import", "--no-run", "--message-format=json"),
         "--probe-binary", "git_closure_import", cargo_json_test="git_closure_import", supports_report=False,
+        revision_role_option="--revision-role",
     ),
     "git-closure-audit": SuiteBuildSpec(
         ("test", "--release", "--no-default-features", "--features", "native,git,experimental", "--test", "git_closure_custom_formats", "--no-run", "--message-format=json"),
@@ -183,7 +186,19 @@ SUITE_BUILD_SPECS["git-ingest-scheduling"] = SuiteBuildSpec(
     "--probe-binary", "casita-lib-test", cargo_json_test="casita",
 )
 SUITE_BUILD_SPECS["git-import-profile"] = SUITE_BUILD_SPECS["git-ingest-scheduling"]
+SUITE_BUILD_SPECS["collection-phases"] = SUITE_BUILD_SPECS["graph-traversal"]
+SUITE_BUILD_SPECS["collection-reuse"] = SuiteBuildSpec(
+    ("build", "--release", "--example", "collection_reuse", "--features", "native,experimental"),
+    "--probe-binary", "collection_reuse", relative_artifact="release/examples/collection_reuse",
+    supports_no_build=False, supports_report=False,
+)
+SUITE_BUILD_SPECS["graph-fanout"] = SUITE_BUILD_SPECS["graph-traversal"]
+SUITE_BUILD_SPECS["spill-phases"] = SUITE_BUILD_SPECS["collection-reuse"]
 SUITE_BUILD_SPECS["git-closure-import-small-files"] = SUITE_BUILD_SPECS["git-closure-import"]
+SUITE_BUILD_SPECS["git-closure-import-rotation"] = SUITE_BUILD_SPECS["git-closure-import"]
+SUITE_BUILD_SPECS["git-closure-import-links"] = dataclasses.replace(
+    SUITE_BUILD_SPECS["git-ingest-scheduling"], supports_report=False,
+)
 SUITE_BUILD_SPECS["git-ingest-concurrency"] = SuiteBuildSpec(
     ("build", "--release", "--features", "cli,git", "--bin", "casita"),
     "--casita-bin", "casita", relative_artifact="release/casita",
@@ -198,6 +213,10 @@ SUITE_BUILD_SPECS["git-view-source-window-oversized-32"] = SUITE_BUILD_SPECS["gi
 SUITE_BUILD_SPECS["git-view-source-window-oversized-128"] = SUITE_BUILD_SPECS["git-ingest-concurrency"]
 SUITE_BUILD_SPECS["metadata-scan"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["collection-mark"] = SUITE_BUILD_SPECS["metadata-collection"]
+SUITE_BUILD_SPECS["collection-inventory"] = dataclasses.replace(
+    SUITE_BUILD_SPECS["metadata-collection"],
+    cargo_arguments=(*SUITE_BUILD_SPECS["metadata-collection"].cargo_arguments, "--locked"),
+)
 SUITE_BUILD_SPECS["memory-snapshots"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["memory-publication"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["memory-index-lifecycle"] = SUITE_BUILD_SPECS["metadata-collection"]
@@ -216,6 +235,7 @@ SUITE_BUILD_SPECS["held-catalog-gc"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["catalog-marking"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["cleanup-batches"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["mutation-catalog"] = SUITE_BUILD_SPECS["metadata-collection"]
+SUITE_BUILD_SPECS["mutation-rotation"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["filesystem-outputs"] = SUITE_BUILD_SPECS["metadata-collection"]
 SUITE_BUILD_SPECS["filesystem-reuse"] = dataclasses.replace(SUITE_BUILD_SPECS["repository"], records_revision=False)
 SUITE_BUILD_SPECS["output-import"] = SUITE_BUILD_SPECS["metadata-collection"]
@@ -281,6 +301,7 @@ CONTROLLED_SUITE_OPTIONS = {
     "--helper",
     "--html",
     "--baseline-helper",
+    "--baseline-binary",
     "--keep-work",
     "--no-build",
     "--output",
@@ -289,6 +310,7 @@ CONTROLLED_SUITE_OPTIONS = {
     "--report",
     "--require-clean",
     "--probe-binary",
+    "--revision-role",
 }
 
 
@@ -542,15 +564,60 @@ def file_sha256(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def crate_fingerprint(crate: pathlib.Path) -> str:
+    """Hash relative paths and file contents after installing the test fixture."""
+    digest = hashlib.sha256()
+    for path in sorted(crate.rglob("*")):
+        if path.is_file():
+            digest.update(path.relative_to(crate).as_posix().encode() + b"\0")
+            digest.update(bytes.fromhex(file_sha256(path)))
+    return digest.hexdigest()
+
+
+@contextlib.contextmanager
+def inventory_probe(worktree: pathlib.Path, revision: RevisionSpec):
+    """Build the same test-only fixture even on the parent that predates it."""
+    repository = pathlib.Path("crates/casita/src/repository")
+    probe = repository / "collection_inventory_tests.rs"
+    target = worktree / probe
+    module = target.with_name("mod.rs")
+    original = target.read_bytes() if target.exists() else None
+    source = module.read_bytes()
+    try:
+        shutil.copyfile(ROOT / probe, target)
+        if b"mod collection_inventory_tests;" not in source:
+            module.write_bytes(source + b"\n#[cfg(test)]\nmod collection_inventory_tests;\n")
+        yield {
+            "original_crate_tree": git_output(["rev-parse", f"{revision.commit}:crates/casita"]),
+            "effective_crate_sha256": crate_fingerprint(worktree / "crates/casita"),
+            "probe_sha256": file_sha256(target),
+            "repository_module_sha256": file_sha256(module),
+            "fixture_changed": original != target.read_bytes() or source != module.read_bytes(),
+            "rustc": subprocess.check_output(["rustc", "-Vv"], cwd=worktree, text=True).strip(),
+        }
+    finally:
+        module.write_bytes(source)
+        if original is None:
+            target.unlink(missing_ok=True)
+        else:
+            target.write_bytes(original)
+
+
 def stamp_result_revision(
     path: pathlib.Path,
     revision: RevisionSpec,
     harness_revision: str,
     harness_dirty: bool,
+    *,
+    build: dict[str, Any] | None = None,
 ) -> None:
     result = json.loads(path.read_text())
     if not isinstance(result, dict):
         raise RevisionBenchmarkError(f"benchmark result is not a JSON object: {path}")
+    if build is not None and result.get("complete") is True:
+        hashes = [artifact.get("sha256") for artifact in result.get("artifacts", [])]
+        if hashes != [build["sha256"]]:
+            raise RevisionBenchmarkError(f"unexpected inventory executable for {revision.label}")
     environment = result.setdefault("environment", {})
     if not isinstance(environment, dict):
         raise RevisionBenchmarkError(f"benchmark result has invalid environment metadata: {path}")
@@ -563,7 +630,7 @@ def stamp_result_revision(
     environment.setdefault("harness_revision", harness_revision)
     environment.setdefault("harness_worktree_dirty", harness_dirty)
     environment["casita_revision"] = revision.commit
-    environment["casita_worktree_dirty"] = False
+    environment["casita_worktree_dirty"] = (build or {}).get("fixture_changed", False)
     write_document(path, result)
 
 
@@ -669,6 +736,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         revisions = resolve_revisions(args.revisions)
         baseline = select_baseline(revisions, args.baseline)
         build_spec = SUITE_BUILD_SPECS[args.suite]
+        inventory = args.suite == "collection-inventory"
         provided_binaries = supplied_artifacts(args.artifact, revisions)
         timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         output_dir = (
@@ -723,6 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_document(execution_path, execution)
 
         binaries: dict[str, pathlib.Path] = {}
+        provenance = {}
         if provided_binaries:
             binaries.update(provided_binaries)
         else:
@@ -730,23 +799,44 @@ def main(argv: Sequence[str] | None = None) -> int:
             binary_root = worktree_root / "revision-binaries"
             worktree = create_worktree(worktree_root, revisions[0])
             worktrees.append(worktree)
+            if inventory:
+                execution["build_cache"] = "isolated-cargo-target-per-revision"
+                if (ROOT / "Cargo.lock").is_file():
+                    shutil.copyfile(ROOT / "Cargo.lock", worktree / "Cargo.lock")
+                elif not (worktree / "Cargo.lock").exists():
+                    run_checked(["cargo", "generate-lockfile"], worktree)
+                shutil.copyfile(worktree / "Cargo.lock", output_dir / "Cargo.lock")
             for revision_index, revision in enumerate(revisions):
                 print(f"building {revision.label} ({revision.short})", flush=True)
                 if revision_index:
                     checkout_worktree(worktree, revision)
-                binaries[revision.label] = build_artifact(
-                    worktree,
-                    shared_target,
-                    binary_root / revision.label / build_spec.artifact_name,
-                    build_spec,
-                )
+                overlay = inventory_probe(worktree, revision) if inventory else contextlib.nullcontext()
+                with overlay as inputs:
+                    binaries[revision.label] = build_artifact(
+                        worktree,
+                        shared_target / revision.label if inputs else shared_target,
+                        binary_root / revision.label / build_spec.artifact_name,
+                        build_spec,
+                    )
+                    if inputs:
+                        inputs["lockfile_sha256"] = file_sha256(worktree / "Cargo.lock")
+                        provenance[revision.label] = inputs
         for revision in revisions:
             execution["builds"][revision.label] = {
                 "bytes": binaries[revision.label].stat().st_size,
                 "sha256": file_sha256(binaries[revision.label]),
                 "source": "provided" if provided_binaries else "built",
+                **provenance.get(revision.label, {}),
             }
             write_document(execution_path, execution)
+
+        if inventory:
+            builds = execution["builds"]
+            for field in ("probe_sha256", "lockfile_sha256", "rustc"):
+                if len({build[field] for build in provenance.values()}) > 1:
+                    raise RevisionBenchmarkError(f"collection inventory builds disagree on {field}")
+            if len({build["sha256"] for build in builds.values()}) != len(builds):
+                raise RevisionBenchmarkError("identical inventory executables across revisions")
 
         execution["status"] = "running"
         write_document(execution_path, execution)
@@ -759,10 +849,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
                 output = artifact_dir / f"{revision.label}-round-{round_index + 1:03d}.json"
+                forwarded = suite_arguments
+                if build_spec.revision_role_option:
+                    role = "baseline" if revision.label == baseline else "candidate"
+                    forwarded = [*suite_arguments, build_spec.revision_role_option, role]
                 exit_code = invoke_suite(
                     args.suite,
                     build_spec,
-                    suite_arguments,
+                    forwarded,
                     revision,
                     binaries[revision.label],
                     output,
@@ -776,17 +870,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                     revision,
                     harness_revision,
                     bool(execution["harness_dirty"]),
+                    build=execution["builds"][revision.label] if inventory else None,
                 )
                 execution["artifacts"][revision.label].append(str(output.relative_to(output_dir)))
                 write_document(execution_path, execution)
                 had_failures = had_failures or exit_code != 0
 
+        if inventory:
+            for label, binary in binaries.items():
+                if file_sha256(binary) != execution["builds"][label]["sha256"]:
+                    raise RevisionBenchmarkError(f"inventory executable changed during measurement: {label}")
         manifest = dashboard.load_manifest(ROOT / "benchmarks" / "manifest.json")
         registry = metrics.load_metric_registry(manifest)
         normalized_sets = []
         for revision in revisions:
             paths = [output_dir / path for path in execution["artifacts"][revision.label]]
             normalized_sets.append((revision.label, comparison.normalize_many(paths)))
+        if inventory:
+            from benchmarks.suites.collection_inventory import paired_report
+
+            report = paired_report(normalized_sets, baseline, args.repetitions)
         execution["status"] = "completed-with-failures" if had_failures else "completed"
         execution["series"] = "series.json"
         execution["report"] = "series.md"
@@ -805,7 +908,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         series_path = output_dir / "series.json"
         report_path = output_dir / "series.md"
         write_document(series_path, series)
-        common.write_atomic(report_path, comparison.render_series_report(series))
+        if not inventory:
+            report = comparison.render_series_report(series)
+        common.write_atomic(report_path, report)
         write_document(execution_path, execution)
         print(f"revision series: {series_path}")
         print(f"report: {report_path}")
@@ -818,7 +923,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         metrics.MetricRegistryError,
         subprocess.CalledProcessError,
         OSError,
-        json.JSONDecodeError,
+        ValueError,
     ) as error:
         if execution is not None and execution_path is not None:
             execution["status"] = "failed"

@@ -29,9 +29,9 @@ pub struct FilesystemImport {
 
 /// Capture a directory without creating a named root, within an existing session.
 ///
-/// The session protects the imported graph for its lifetime. Publish a root or
-/// acquire another hold before dropping it to keep the graph live. Files are
-/// always read again.
+/// The session protects the imported graph until its next successful rotation
+/// or until it is dropped. Publish a root or acquire a hold before either event
+/// to keep the graph live. Files are always read again.
 ///
 /// This request cannot be imported by a repository: a temporary session would
 /// release the graph's protection before returning it to the caller.

@@ -1257,7 +1257,9 @@ def environment_metadata(work_root: pathlib.Path) -> dict[str, object]:
     governor = governor_path.read_text().strip() if governor_path.exists() else None
     filesystem = command_version(["findmnt", "--noheadings", "--output", "FSTYPE,SOURCE,OPTIONS", "--target", str(work_root)])
     revision = command_version(["git", "rev-parse", "HEAD"])
-    dirty = bool(run_checked(["git", "status", "--porcelain"]).strip()) if executable("git") else None
+    # A source archive can have Git available for fixtures but no checkout.
+    # Leave both provenance fields unknown in that case.
+    dirty = bool(run_checked(["git", "status", "--porcelain"]).strip()) if revision else None
     return {
         "captured_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "hostname": platform.node(),
@@ -1718,8 +1720,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             temporary = tempfile.TemporaryDirectory(prefix="casita-benchmark-")
             work_root = pathlib.Path(temporary.name)
         metadata = environment_metadata(work_root)
-        if args.require_clean and metadata["casita_worktree_dirty"]:
-            raise BenchmarkError("the Casita worktree is dirty; commit or stash changes, or omit --require-clean")
+        if args.require_clean and metadata["casita_worktree_dirty"] is not False:
+            raise BenchmarkError("--require-clean requires a verified clean Casita checkout")
         if args.casita_revision:
             metadata["harness_revision"] = metadata["casita_revision"]
             metadata["harness_worktree_dirty"] = metadata["casita_worktree_dirty"]

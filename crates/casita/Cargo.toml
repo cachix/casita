@@ -42,7 +42,7 @@ tokio = { version = "1.53.3", features = [
 ], optional = true }
 object_store = { version = "0.14", optional = true }
 # Pin the manifest and fragment format used by the experimental S3 profile.
-s3wal = { version = "=0.1.0", git = "https://github.com/cachix/s3wal", rev = "a861537d7366bd1a275d072ec11d8c1b761bf4cd", optional = true }
+s3wal = { version = "=0.1.0", git = "https://github.com/cachix/s3wal", rev = "96e0a3d4fd5a6e41fe899b52b0dec414ca8dbba7", optional = true }
 # Creates disposable RustFS buckets for S3 tests and examples.
 aws-sdk-s3 = { version = "=1.165.0", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"], optional = true }
 # Security floors for independently resolved S3 and OCI consumers. The lockfile
@@ -105,6 +105,14 @@ fs4 = { version = "1.1", default-features = false, optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 rustix = { version = "1.1.6", features = ["fs"], optional = true }
+# byte-range and open-file-description locks, which rustix does not offer:
+# the SQLite locks a Turso database holds against ordinary SQLite clients.
+nix = { version = "0.31", default-features = false, features = ["fs"], optional = true }
+
+# windows-only: a file's volume serial number and index, which std does not
+# expose on stable, so a Turso database can tell its WAL was replaced.
+[target.'cfg(windows)'.dependencies]
+winapi-util = { version = "0.1", optional = true }
 
 [features]
 default = ["cli"]
@@ -133,6 +141,8 @@ native = [
   "dep:tar-codec",
   "dep:libc",
   "dep:rustix",
+  "dep:nix",
+  "dep:winapi-util",
   "dep:getrandom",
   "dep:imbl",
   "dep:fs4",
@@ -212,6 +222,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 proptest = "1"
 tempfile = "3"
 bytes = "1"
+# Git library tests serialize import profiles even when the CLI is disabled.
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 # a multi-threaded runtime for the coordination concurrency test; the library
 # itself needs only the current-thread runtime, so this feature is test-only.
@@ -220,6 +232,11 @@ tokio = { version = "1.53.3", features = ["rt-multi-thread", "macros", "test-uti
 # default features (plotters/rayon HTML report) are dropped so benches build
 # without pulling the whole plotting stack; async_tokio drives the async paths.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support", "async_tokio"] }
+
+# a stock SQLite client for `tests/foreign_sqlite_client.rs`, which keeps it
+# from damaging a live repository through SQLite's unix locks.
+[target.'cfg(unix)'.dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Both benches measure the local payload store, so they only exist in the
 # native profile; without this the portable profile fails to build its targets.
@@ -289,6 +306,10 @@ harness = false
 required-features = ["ssh", "experimental"]
 
 [[example]]
+name = "collection_reuse"
+required-features = ["native", "experimental"]
+
+[[example]]
 name = "s3_path_transfer"
 required-features = ["s3", "experimental"]
 
@@ -338,6 +359,11 @@ required-features = ["native", "experimental"]
 
 [[bench]]
 name = "manifest_reads"
+harness = false
+required-features = ["native", "experimental"]
+
+[[bench]]
+name = "verified_manifest_reads"
 harness = false
 required-features = ["native", "experimental"]
 

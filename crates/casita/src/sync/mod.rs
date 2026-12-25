@@ -1439,8 +1439,9 @@ where
 
 impl<PS: BlobStore, SS: MetadataStore> MutationSession<'_, PS, SS> {
     /// Transfer verified content within this mutation lifetime. Reused selections
-    /// and published checkpoints remain retained until the session is dropped,
-    /// including requests without destination roots.
+    /// and published checkpoints remain retained until the next successful
+    /// rotation or until the session is dropped. For transfers without
+    /// destination roots, acquire a hold before either event to keep them live.
     #[cfg(feature = "experimental")]
     pub async fn transfer_from(
         &self,

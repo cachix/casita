@@ -11,6 +11,35 @@ from benchmarks import all as runner
 from benchmarks import cli
 
 class AllSuiteTests(unittest.TestCase):
+    def test_s3wal_checkpoint_probe_builds_and_receives_the_library_probe(self):
+        commands = runner.build_commands(["s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal",
+                                         "s3wal-publication-checkpoints"],
+                                         pathlib.Path("/build"))
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--lib", commands[0])
+        for suite in ("s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal"):
+            args = runner.suite_arguments(suite, pathlib.Path("/binaries"), "smoke", 1)
+            self.assertIn("/binaries/casita-lib-test", args)
+        arguments = runner.suite_arguments("s3wal-publication-checkpoints", pathlib.Path("/binaries"), "smoke", 1)
+        self.assertIn("/binaries/casita-lib-test", arguments)
+        # Smoke covers both explicit and automatic checkpointing.
+        self.assertEqual(arguments[arguments.index("--checkpoint-corpora") + 1], "512,8192")
+        arguments = runner.suite_arguments("s3wal-publication-checkpoints", pathlib.Path("/binaries"), "standard", 1)
+        self.assertNotIn("--checkpoint-corpora", arguments)
+        entry, = [entry for entry in cli.entrypoints() if entry["id"] == "s3wal-publication-checkpoints"]
+        self.assertEqual(entry["default_arguments"], ["--probe", "s3wal-publication-checkpoints"])
+
+    def test_s3wal_checkpoint_boundaries(self):
+        entries = {entry["id"]: entry for entry in cli.entrypoints()}
+        publication = entries["s3wal-publication-checkpoints"]["boundaries"]
+        self.assertEqual(publication["batch_sizes"], [511, 512, 513])
+        self.assertEqual(publication["checkpoint_corpora"], [512, 8080, 8081, 8192, 131072])
+        self.assertEqual(publication["handles"], ["warm", "reopened"])
+        traversal = entries["s3wal-checkpoint-traversal"]["boundaries"]
+        self.assertEqual(traversal["buffer_capacity_bytes_from_exact"], [-1, 0])
+        self.assertEqual(traversal["walk_widths"], [511, 512, 513, 8192])
+        self.assertEqual(traversal["retained_objects"], [1023, 1024, 1025, 2047, 2048, 2049])
+
     def test_git_closure_import_builds_and_receives_its_integration_probe(self):
         commands = runner.build_commands(["git-closure-import"], pathlib.Path("/build"))
         self.assertEqual(len(commands), 1)
@@ -34,6 +63,30 @@ class AllSuiteTests(unittest.TestCase):
         workload = entry["default_arguments"]
         self.assertEqual(workload[workload.index("--counts") + 1], "16384")
         self.assertEqual(workload[workload.index("--file-bytes") + 1], "64")
+
+    def test_rotation_closure_imports_straddle_the_first_local_writer_rotation(self):
+        from benchmarks.suites.git_closure_import import parse_args
+
+        commands = runner.build_commands(["git-closure-import", "git-closure-import-rotation"],
+                                         pathlib.Path("/build"))
+        self.assertEqual(len(commands), 1)
+        entry, = [entry for entry in cli.entrypoints() if entry["id"] == "git-closure-import-rotation"]
+        for profile, expected in [("smoke", {32768: 0, 32769: 1}),
+                                  ("standard", {32768: 0, 32769: 1, 65536: 1, 131072: 3})]:
+            args = runner.suite_arguments(entry["id"], pathlib.Path("/binaries"), profile, 1)
+            self.assertIn("/binaries/git_closure_import", args)
+            for options in (args, ["--profile", profile]):
+                parsed = parse_args([*entry["default_arguments"], *options, "--output", "result.json"])
+                self.assertEqual(parsed.backend, "local")
+                self.assertEqual(parsed.counts, list(expected))
+                self.assertEqual(parsed.expected_rotations, expected)
+
+    def test_link_rotation_uses_the_git_library_probe(self):
+        commands = runner.build_commands(["git-closure-import-links"], pathlib.Path("/build"))
+        self.assertTrue(any("--lib" in command and "--all-features" in command for command in commands))
+        args = runner.suite_arguments("git-closure-import-links", pathlib.Path("/binaries"), "smoke", 1)
+        self.assertIn("/binaries/casita-lib-test", args)
+        self.assertIn("--no-build", args)
 
     def test_git_closure_audit_builds_and_receives_its_custom_format_probe(self):
         commands = runner.build_commands(["git-closure-audit"], pathlib.Path("/build"))

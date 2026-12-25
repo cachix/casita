@@ -33,7 +33,7 @@ jobs:
         with:
           name: devenv
       - name: Install devenv
-        run: nix profile add nixpkgs#devenv
+        run: bash .github/scripts/install-devenv.sh
       - name: Build docs
         shell: devenv shell bash -- -euo pipefail {0}
         run: |
@@ -73,7 +73,7 @@ jobs:
         with:
           name: devenv
       - name: Install devenv
-        run: nix profile add nixpkgs#devenv
+        run: bash .github/scripts/install-devenv.sh
       # put the devenv toolchain on PATH for later steps (this also builds the
       # shell once, which the cachix cache keeps cheap), so rust-cache keys the
       # crate cache on the pinned rustc rather than whatever the image ships.
@@ -156,7 +156,7 @@ jobs:
         with:
           name: devenv
       - name: Install devenv
-        run: nix profile add nixpkgs#devenv
+        run: bash .github/scripts/install-devenv.sh
       - name: Smoke-test end-to-end benchmark adapters
         shell: devenv shell bash -- -euo pipefail {0}
         run: |
@@ -246,7 +246,7 @@ jobs:
         with:
           name: devenv
       - name: Install devenv
-        run: nix profile add nixpkgs#devenv
+        run: bash .github/scripts/install-devenv.sh
       - if: github.event.pull_request.head.repo.fork
         run: devenv shell -- cargo fmt --all --check
       - if: ${{ !github.event.pull_request.head.repo.fork }}

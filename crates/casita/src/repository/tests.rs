@@ -355,6 +355,75 @@ fn storage_full_detection_preserves_typed_nested_errors() {
     )));
 }
 
+#[test]
+fn state_failures_stay_typed_whichever_layer_carried_them() {
+    let replaced = || MetadataError::DatabaseReplaced {
+        path: "casita.sqlite-wal".into(),
+    };
+    for carried in [
+        RepositoryError::from(crate::error::Error::Backend(Box::new(replaced()))),
+        RepositoryError::from(crate::error::Error::Io(std::io::Error::other(replaced()))),
+        RepositoryError::from(std::io::Error::other(replaced())),
+        RepositoryError::from(std::io::Error::other(crate::error::Error::Backend(
+            Box::new(replaced()),
+        ))),
+        RepositoryError::from(crate::error::Error::Backend(Box::new(
+            RepositoryError::Metadata(replaced()),
+        ))),
+        RepositoryError::from(std::io::Error::other(RepositoryError::Payload(
+            crate::error::Error::Io(std::io::Error::other(replaced())),
+        ))),
+    ] {
+        assert!(
+            matches!(
+                carried,
+                RepositoryError::Metadata(MetadataError::DatabaseReplaced { .. })
+            ),
+            "{carried:?}"
+        );
+        assert_eq!(carried.category(), RepositoryErrorCategory::RestartRequired);
+        assert_eq!(carried.retry_disposition(), crate::RetryDisposition::Never);
+        assert_eq!(carried.to_string(), replaced().to_string());
+    }
+
+    // Anything else keeps its envelope, kind and message.
+    let io = RepositoryError::from(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "slow disk",
+    ));
+    assert!(
+        matches!(&io, RepositoryError::Io(error) if error.kind() == std::io::ErrorKind::TimedOut),
+        "{io:?}"
+    );
+    assert_eq!(io.to_string(), "slow disk");
+    let payload = RepositoryError::from(crate::error::Error::Backend("backend".into()));
+    assert!(
+        matches!(
+            payload,
+            RepositoryError::Payload(crate::error::Error::Backend(_))
+        ),
+        "{payload:?}"
+    );
+
+    let nested = object_store::Error::Generic {
+        store: "online-pins",
+        source: Box::new(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            MetadataError::ForeignSqliteLock {
+                path: "casita.sqlite".into(),
+            },
+        )),
+    };
+    let busy = RepositoryError::from(crate::error::Error::Backend(Box::new(nested)));
+    assert!(matches!(
+        &busy,
+        RepositoryError::Metadata(MetadataError::ForeignSqliteLock { path })
+            if path == Path::new("casita.sqlite")
+    ));
+    assert_eq!(busy.category(), RepositoryErrorCategory::Busy);
+    assert_eq!(busy.retry_disposition(), crate::RetryDisposition::Retry);
+}
+
 #[tokio::test]
 async fn object_reader_handoff_preserves_requested_roots_without_blocking_unrelated_gc() {
     for local in [false, true] {
@@ -2976,6 +3045,47 @@ async fn later_leaf_completes_graph_without_rewriting_parent() {
 }
 
 #[tokio::test]
+async fn closure_stops_at_the_first_missing_link_and_fsck_reports_each_once() {
+    let repository = graph_repository();
+    let mutation = repository.mutation_session().await.unwrap();
+    let first = stage_graph(&mutation, 1, &[3, 4]).await;
+    let second = stage_graph(&mutation, 2, &[3, 4]).await;
+    mutation
+        .publish_unrooted(vec![first, second])
+        .await
+        .unwrap();
+    drop(mutation);
+
+    // One run uses the complete record cache, the other falls back to
+    // snapshot batches and spills the set of already reported keys.
+    for max_memory_objects in [2, 1] {
+        let bounded = repository.clone().with_spill_limits(SpillLimits {
+            max_memory_objects,
+            ..SpillLimits::default()
+        });
+        assert_eq!(
+            bounded.verify_closure(&gc_model_key(1)).await.unwrap(),
+            ClosureStatus::Missing {
+                from: Some(gc_model_key(1)),
+                missing: gc_model_key(3),
+            }
+        );
+        let report = bounded.fsck().await.unwrap();
+        assert!(report.is_healthy());
+        let missing = report
+            .issues
+            .into_iter()
+            .filter(|issue| issue.kind == FsckIssueKind::MissingRecord)
+            .map(|issue| {
+                assert_eq!(issue.disposition, FsckDisposition::Collectible);
+                issue.object.unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(missing, [gc_model_key(3), gc_model_key(4)]);
+    }
+}
+
+#[tokio::test]
 async fn generic_closure_handles_cycles_and_high_fanout() {
     let repository = graph_repository();
     let mutation = repository.mutation_session().await.unwrap();
@@ -4209,7 +4319,24 @@ async fn missing_rooted_descendant_aborts_before_logical_prune() {
     drop(mutation);
 
     let before = repository.metadata().snapshot().await.unwrap().revision();
-    *hidden.write().unwrap() = Some(child_key);
+    *hidden.write().unwrap() = Some(child_key.clone());
+    assert_eq!(
+        repository.verify_closure(&root_key).await.unwrap(),
+        ClosureStatus::Missing {
+            from: Some(root_key.clone()),
+            missing: child_key.clone(),
+        }
+    );
+    let report = repository.fsck().await.unwrap();
+    let missing = report
+        .issues
+        .iter()
+        .filter(|issue| issue.kind == FsckIssueKind::MissingRecord)
+        .collect::<Vec<_>>();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].disposition, FsckDisposition::Corrupt);
+    assert_eq!(missing[0].object.as_ref(), Some(&child_key));
+    assert!(missing[0].message.contains(&root_key.to_string()));
     assert!(matches!(
         repository.collect().await,
         Err(RepositoryError::Metadata(MetadataError::Corruption(message)))

@@ -6,6 +6,7 @@
 //! of its durable deletion claims. Readers and writers never take this lock.
 
 use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,26 +14,65 @@ use crate::error::Error;
 
 const GC_LOCK: &str = "gc.lock";
 
+/// An absolute directory, or the reason it could not be resolved at setup.
+/// The infallible with_fs_coordination builder must remember that failure.
+/// Retrying after a chdir could lock or spill into a different repository.
+#[derive(Clone, Debug)]
+pub(crate) struct LocalDirectory(Result<PathBuf, Arc<io::Error>>);
+
+impl LocalDirectory {
+    pub(crate) fn resolve(store_root: impl AsRef<Path>) -> Self {
+        let root = store_root.as_ref();
+        // Joining a name onto an empty root has always meant the current
+        // directory. std::path::absolute rejects an empty path.
+        let root = if root.as_os_str().is_empty() {
+            std::env::current_dir()
+        } else {
+            std::path::absolute(root)
+        };
+        Self(root.map_err(Arc::new))
+    }
+
+    pub(crate) fn child(&self, name: &str) -> Self {
+        Self(
+            self.0
+                .as_ref()
+                .map(|path| path.join(name))
+                .map_err(Arc::clone),
+        )
+    }
+
+    pub(crate) fn path(&self) -> io::Result<&Path> {
+        self.0
+            .as_deref()
+            .map_err(|error| match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::new(error.kind(), error.clone()),
+            })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct FsCoordination {
-    dir: PathBuf,
+    pub(crate) root: LocalDirectory,
 }
 
 impl FsCoordination {
     pub(crate) fn new(store_root: impl AsRef<Path>) -> Self {
         Self {
-            dir: store_root.as_ref().to_path_buf(),
+            root: LocalDirectory::resolve(store_root),
         }
     }
 
     fn open_lock_file(&self) -> Result<File, Error> {
-        std::fs::create_dir_all(&self.dir)?;
+        let root = self.root.path()?;
+        std::fs::create_dir_all(root)?;
         Ok(File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(self.dir.join(GC_LOCK))?)
+            .open(root.join(GC_LOCK))?)
     }
 
     /// Reserve the lock inode while ordinary write headroom is available, so

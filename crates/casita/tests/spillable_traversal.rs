@@ -214,6 +214,66 @@ async fn fsck_reports_actual_spill_telemetry() {
 }
 
 #[tokio::test]
+async fn exact_fit_preserves_the_graph_without_any_spill_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let directory = source.join("child");
+    std::fs::create_dir_all(&directory).unwrap();
+    for i in 0..4 {
+        std::fs::write(directory.join(i.to_string()), [i]).unwrap();
+    }
+    let root = temp.path().join("repository");
+    let repository = repository(&root, None).await;
+    let target = repository
+        .import(casita::import::FilesystemImport::new(
+            &source,
+            name("trees/full"),
+        ))
+        .await
+        .unwrap();
+    // Two directories and four unique files. The queue stays below five.
+    let expected = repository.fsck().await.unwrap();
+    assert!(expected.is_clean());
+    assert_eq!(expected.objects_checked, 6);
+    for limit in [7, 6, 5] {
+        let bounded = repository.clone().with_spill_limits(SpillLimits {
+            max_memory_objects: limit,
+            max_spill_bytes: 0,
+        });
+        if limit < 6 {
+            assert!(
+                bounded
+                    .fsck()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("limit is 0")
+            );
+            assert!(
+                bounded
+                    .collect()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("limit is 0")
+            );
+        } else {
+            assert_eq!(bounded.fsck().await.unwrap(), expected);
+            assert_eq!(
+                bounded.verify_closure(&target).await.unwrap(),
+                ClosureStatus::Complete { objects: 6 }
+            );
+            let outcome = bounded.collect().await.unwrap();
+            assert_eq!(outcome.spill, Default::default());
+            assert_eq!(outcome.removed, Default::default());
+            assert!(outcome.revision.is_none());
+        }
+        assert!(leftover_spill(&root).is_empty());
+    }
+    assert_eq!(repository.fsck().await.unwrap(), expected);
+}
+
+#[tokio::test]
 async fn a_traversal_that_outgrows_its_temporary_budget_fails() {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");

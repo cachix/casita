@@ -39,17 +39,18 @@ impl ChunkedBlobStore {
             return Ok((*old, Bytes::new()));
         }
         let pages = Pages::from(self);
-        let root = match pages::descriptor(self, &self.blob_path(old), pages::CHUNKS).await? {
-            Some(root) => root,
-            None => {
-                // Compact flat manifests and elided single chunks become
-                // indexed trees for the edit.
-                let chunks = self.chunks(old).await?.ok_or(Error::NotFound {
-                    digest: (*old).into(),
-                })?;
-                pages.build_chunks(&chunks).await?
-            }
-        };
+        let root =
+            match pages::descriptor(self, &self.blob_path(old), pages::PageKind::Chunks).await? {
+                Some(root) => root,
+                None => {
+                    // Compact flat manifests and elided single chunks become
+                    // indexed trees for the edit.
+                    let chunks = self.chunks(old).await?.ok_or(Error::NotFound {
+                        digest: (*old).into(),
+                    })?;
+                    pages.build_chunks(&chunks).await?
+                }
+            };
         if root.span != size {
             return Err(io::Error::other("overwrite size mismatch").into());
         }
@@ -59,7 +60,9 @@ impl ChunkedBlobStore {
             None
         } else {
             Some(
-                match pages::descriptor(self, &self.outboard_path(old), pages::OUTBOARD).await? {
+                match pages::descriptor(self, &self.outboard_path(old), pages::PageKind::Outboard)
+                    .await?
+                {
                     Some(root) => root,
                     None => {
                         let bytes = self.get_outboard(old).await?.ok_or_else(|| {

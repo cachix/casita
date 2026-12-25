@@ -100,7 +100,7 @@ pub(super) async fn legacy_mark_named_roots(
     drop(roots);
     loop {
         let mut frontier = Vec::new();
-        while frontier.len() < CLOSURE_FRONTIER {
+        while frontier.len() < TRAVERSAL_PAGE {
             let Some(step) = queue.pop().await? else {
                 break;
             };
@@ -204,7 +204,7 @@ async fn baseline_mark_pin_scopes(
     }
     loop {
         let mut keys = Vec::new();
-        while keys.len() < CLOSURE_FRONTIER {
+        while keys.len() < TRAVERSAL_PAGE {
             let Some((_, key)) = queue.pop().await? else {
                 break;
             };
@@ -452,7 +452,9 @@ async fn benchmark_collection_mark() {
     let mut samples = Vec::new();
     for iteration in 0..=iterations {
         let area = SpillArea::new(
-            Some(temporary.path().join("spill")),
+            Some(crate::coordination::LocalDirectory::resolve(
+                temporary.path().join("spill"),
+            )),
             SpillLimits {
                 max_memory_objects: memory_limit,
                 ..SpillLimits::default()
@@ -510,7 +512,7 @@ async fn benchmark_collection_mark() {
             // Only the recheck strategy requests a whole batch of identical leaves.
             let expected_reads =
                 if baseline.is_some() && mode == "snapshot-forward" && shape == "shared" {
-                    parents.min(CLOSURE_FRONTIER)
+                    parents.min(TRAVERSAL_PAGE)
                 } else {
                     count - snapshot_objects
                 };
@@ -518,7 +520,7 @@ async fn benchmark_collection_mark() {
         }
         let metrics = area.metrics();
         assert_eq!(marked.len(), count);
-        assert_eq!(marked.spilled(), count >= memory_limit);
+        assert_eq!(marked.spilled(), count > memory_limit);
         // Every expected key plus exact cardinality proves the full set.
         let keys: Vec<_> = expected.iter().collect();
         assert!(

@@ -47,12 +47,13 @@ mod profile;
 mod read;
 mod retention;
 pub(crate) mod root_policy;
+mod traversal;
 
 pub(crate) use closure::ClosureAudit;
 pub use closure::ClosureStatus;
 use closure::{
-    BlobPayloadReader, CLOSURE_FRONTIER, ClosureVerifier, RepositoryDirectLinkView,
-    overlay_records, verify_closure_against, verify_closure_with,
+    BlobPayloadReader, ClosureVerifier, RepositoryDirectLinkView, verify_closure_against,
+    verify_closure_with,
 };
 use collection::METADATA_RECLAIM_INTERVAL;
 pub use collection::{
@@ -79,12 +80,19 @@ pub(crate) use read::ObjectReadProfile;
 use retention::{DataProtection, HeldReader, pin_metadata_snapshot_kind};
 pub use retention::{OwnedRetentionHold, RetentionHold};
 pub use root_policy::RootRetention;
+use traversal::{Frontier, RecordSource, TRAVERSAL_PAGE};
 
+#[cfg(test)]
+mod collection_inventory_fault_tests;
+#[cfg(test)]
+mod collection_inventory_tests;
 #[cfg(test)]
 mod collection_mark_tests;
 mod collection_timing;
 #[cfg(test)]
 mod mutation_catalog_tests;
+#[cfg(test)]
+mod mutation_rotation_tests;
 mod publication;
 #[cfg(test)]
 mod publication_retry_tests;
@@ -339,6 +347,8 @@ mod closure_benchmarks;
 mod collection_benchmark;
 #[cfg(test)]
 mod fsck_benchmark;
+#[cfg(all(test, feature = "s3"))]
+mod s3wal_publication_benchmark;
 
 #[cfg(test)]
 mod catalog_sync_tests;

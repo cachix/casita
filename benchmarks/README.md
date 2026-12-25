@@ -155,6 +155,145 @@ full; the smoke profile uses exactly that. The suite runs in
 supply an existing `casita-lib-test` executable, which must be built with the
 `s3` feature so the s3wal cases run.
 
+## s3wal staging admission
+
+With RustFS on PATH, run
+`benchmark run s3wal-staging --output /tmp/staging.json` or
+`benchmark all --suites s3wal-staging`.
+
+The probe opens a mutation session on an empty log, after publishing one
+blob, at eight deltas and after the ninth commit checkpoints the blob.
+It counts HTTP attempts on the state pin ledger during admission only.
+Each stable head needs one conditional PUT and at most one GET. The
+probe inspects the live staging pin for the catalog and every referenced
+shard, then closes the session and checks that no pin remains. The
+counts exclude setup, validation and release. Total elapsed time includes
+those steps and RustFS startup.
+
+## s3wal recovery during publication
+
+With RustFS on PATH, run
+`benchmark run s3wal-recovered-append --output /tmp/recovery.json` or
+`benchmark all --suites s3wal-recovered-append`.
+
+The first writer pauses after uploading a fragment. A second client
+recovers it and reads the root. The control stops there. In the other
+cases the second client replaces the root before the first writer resumes.
+With 0, 7 and 8 prior deltas, the two imports respectively stay below the
+checkpoint threshold, checkpoint on the second import or checkpoint on
+the first. A fresh reader must see the latest root.
+
+Each case reports the generation change, successful state fragment and
+manifest PUTs, and rejected manifest PUTs. Each import must advance the
+generation once and publish one fragment and one manifest. The paused
+manifest PUT must receive HTTP 412 exactly once, with no other state
+publication attempts. Counts exclude repository setup and coordination
+objects. Wall time includes RustFS startup and verification.
+
+## s3wal publication after checkpoints
+
+`benchmark run s3wal-publication-checkpoints --output /tmp/s3wal-publication.json`
+times publications to an in-memory s3wal object store with warm and reopened handles.
+Staging is untimed. The batch cases publish 511, 512 or 513 blobs on each
+side of a checkpoint to cover the 512-record shard block boundary.
+
+The corpus cases load `--checkpoint-corpora` blob counts (512, 8,080, 8,081,
+8,192 and 131,072 by default) and 512 unrooted directories over evenly spaced
+blobs. The smoke profile keeps 512 and 8,192. If loading leaves a WAL tail,
+the probe commits empty edits until the checkpoint contains every object.
+Zero `checkpoint_commits` means loading already checkpointed the corpus.
+With these directories, the 8,080-blob case needs one empty edit and the
+8,081-blob case crosses the 1 MiB delta limit during loading. When both
+are selected the runner checks that they still straddle the limit.
+
+Each corpus case times publishing 512 new blobs, republishing 512 checkpointed
+blobs and naming all 512 directories. The first publication misses the
+checkpoint, the second finds existing records and the third proves directory
+closures and records their witnesses. Each case reports the checkpoint's
+shards and blocks and each publication's shard, fragment and manifest work.
+The probe rejects checkpoints during timed publications, verifies records and
+closure witnesses and requires fsck to report only the unrooted objects.
+For the batch cases and default corpora the runner checks exact logical
+reads and physical GETs for publication and republication. Rooting must
+read cached shards without issuing further GETs.
+The in-memory object store isolates checkpoint work from network latency.
+Run `benchmark all --suites s3wal-publication-checkpoints` to include the suite.
+Use `--bin-dir` with `benchmark all` or `--probe-binary` with `benchmark run`
+to supply a `casita-lib-test` executable built with the `s3` feature.
+
+## s3wal checkpoint replay
+
+`benchmark run s3wal-checkpoint-replay --output /tmp/s3wal-replay.json`
+times application of a decoded, writer-produced tail of one or eight deltas.
+Each tail inserts 511, 512 or 513 blobs or eight-link directories into gaps
+inside a checkpoint shard. The probe verifies the resulting state against
+the writer, including birth generations and revisions. Separate catalog
+fixtures exercise 1 MiB minus one byte, exactly 1 MiB and one byte over.
+The last must select a checkpoint and has no replay timing.
+
+Encoding, decoding and setup are outside the timer. The witness cases
+in `s3wal-checkpoint-memory` use the same round trip.
+
+## s3wal checkpoint traversal
+
+`benchmark run s3wal-checkpoint-traversal --output /tmp/s3wal-traversal.json`
+first reads the first and last records of one 8,192-record shard. A cache
+one byte short requires two GETs, while an exact fit requires one. It then
+walks a checkpointed graph of 511, 512, 513 or 8,192 parents sharing a leaf.
+A second 513-parent case shares 64 leaves. Each case checks the first parent
+of a missing leaf, adds that leaf to the overlay, then times a complete walk.
+The same command times snapshot witness lookups for 511, 512 and 513 parents
+sharing one or 64 leaves. Every third parent has a stored witness. The probe
+checks every result in order and separately checks duplicate keys, a missing
+key, an overlay record and a witness added in the overlay.
+
+Collection retains evenly spaced records from 4,096 around the 1,024-key
+page size and the half-live threshold. A full read checks the retained
+records, witnesses and birth generations. The runner checks the exact
+number of logical reads and requires zero GETs for every warm walk,
+witness query and retention case. The probe reports elapsed nanoseconds
+per case and peak RSS for the whole process.
+
+## s3wal checkpoint memory
+
+`benchmark run s3wal-checkpoint-memory --output /tmp/s3wal-memory.json`
+compares lookup budgets of 8, 16, 32 and 64 MiB on the same checkpoint.
+Its 15 parent shards together exceed 64 MiB. The first exceeds 8 MiB so
+the smallest budget must still make progress on an oversized shard.
+Among 8,192 parents, one in eight links to one leaf and the rest share 64
+leaves with 128-byte identifiers. Each selection walks 512 parents and
+separately retains 960 parents plus their leaves. The probe reads back all
+retained records and checks their links and birth generations.
+
+At 16 MiB the probe also walks and compares 48 existing parents with 64 links
+each in key order and in round-robin shard order. Three parent shards fit
+16 MiB and four exceed it. Four-shard cases also cover 511, 512, 513,
+1,024 and 1,025 parents to cross one and two 512-key windows. Each
+operation starts with a fresh 8 MiB cache that can hold one parent shard.
+The runner checks exact reads, GETs and peak decoded records. An ordered
+batch split inside a shard can read it again from cache. Interleaved
+windows revisit the first shard after eviction, requiring another GET.
+A walk also reads the shared leaf shard.
+
+The synthetic `compare_*` cases exercise insertion lookups for existing
+records in caller order. Republishing those records would add no objects
+to a persisted delta, whose objects must be new and sorted by key.
+
+On a separate single-shard checkpoint the probe records and replays
+witnesses for 511, 512 and 513 parents with one or 64 links each. It checks
+the exact witness keys in the mutation, delta and replayed state.
+
+Each operation reports elapsed nanoseconds, peak simultaneously live
+decoded records with nonempty links (`peak_records`) and their total links
+(`peak_links`). These counts include records awaiting collection output.
+Witness-only operations must decode zero link arrays. Peak RSS covers
+the entire process, including fixture creation and verification.
+
+Across checkpoint suites, `shard_reads` counts logical accesses including
+cache hits and `shard_gets` counts physical storage GET requests.
+Run all four with
+`benchmark all --suites s3wal-publication-checkpoints,s3wal-checkpoint-traversal,s3wal-checkpoint-memory,s3wal-checkpoint-replay`.
+
 ## Concurrent publication
 
 `benchmark run concurrent-publication --depth 64 --files 16 --output /tmp/concurrent-publication.json`
@@ -372,6 +511,21 @@ for results and limits.
 1 MiB catalog witnesses through one mutation and the real bounded file ledger.
 It gates active catalog bytes and complete release, covering both sides of the
 former cumulative 64 MiB history limit. It is included in `benchmark all`.
+
+`benchmark run mutation-rotation --output results.json` publishes 7, 8, 9, 16
+and 17 batches of 64 blobs, four times, through one long session, a new session
+every eight publications, or `MutationSession::rotate` every eight
+publications. `--profile smoke`, which `benchmark all` uses, publishes 7, 8 and
+9 batches once; `--counts` and `--repetitions` override either profile. A
+mutation-start hook counts admissions and, in its eligible state, runs real
+collection. Each process checks the peak objects pinned by one
+writer, the admission count, exact bytes after collection and an empty pin
+inventory once released; timing excludes these audits. Pass
+`--probe-binary LIB_TEST --no-build` to reuse a release library test executable.
+The `casita.mutation-rotation.v1` results keep publication count, writer mode
+and collection eligibility separate in revision comparisons. Each revision
+must include the library probe. Compare two such revisions with
+`benchmark revisions BASE HEAD --suite mutation-rotation -- --profile smoke`.
 
 `benchmark run output-import --profile smoke --output results.json` measures the
 same raw output staging path used by Obrador. It compares a mutation session and
@@ -785,6 +939,70 @@ The output retains record reads, scanned records, spill files and bytes, and
 process RSS. The suite is
 registered in `benchmark all`, revision comparisons and the dashboard.
 
+### Full collection inventory
+
+```console
+$ benchmark run collection-inventory --profile smoke --repetitions 1 --output benchmarks/results/collection-inventory.json
+$ benchmark run collection-inventory --shape large --manifest-chunks 255,256,257,4096 --output benchmarks/results/large-inventory.json
+```
+
+The probe times lock acquisition, logical marking and physical collection
+planning with memory metadata and an in-memory chunked payload store. Spill
+files use the process temporary directory. Setup, plan disposal, a separate
+collection and the retained-data checks run outside the timer. Process peak
+RSS includes those phases.
+
+One live directory has shared edges and one eight-byte file with an elided
+manifest. The other live files use 2,048-byte chunks. Only the prefix before
+FastCDC starts scanning varies. The probe checks the resulting manifests and
+digest distribution before timing.
+
+| Shape | Contents of each manifest-backed live file |
+|---|---|
+| `repeated` | Two copies of a chunk unique to that file |
+| `distinct` | Two chunks unique to that file and position |
+| `shared` | A private chunk followed by a chunk common to every such file |
+| `large` | One file with a configurable number of distinct chunks, alongside the eight-byte file |
+
+Smoke covers 254–257 files for `repeated`, 257 for `distinct` and `shared`,
+and one 257-chunk manifest for `large`. Standard covers 249–252, 254–257 and
+8,192 files for all three two-chunk shapes. With five orphan files and one
+directory, the logical scan has N+6 records, the manifest scan N+5 entries
+and the live set N+1 objects. Each crosses 255, 256 and 257 entries. Standard
+also covers individual manifests of 255, 256, 257 and 4,096 chunks.
+
+The default memory limits include 17 keys, one below, at and one above the
+live-object spill threshold, and a fully in-memory control. The large case
+uses the live-chunk threshold instead, including the small file and directory.
+Other inventories may spill independently. Repeat `--shape` to select workloads.
+`--counts` sets file counts for the two-chunk shapes, `--manifest-chunks` sets
+the large manifest sizes and `--memory-limits` overrides the memory limits.
+
+Every sample checks the exact preview and sweep of five orphan records, five
+manifests and five chunks, the unchanged preview revision, all live records and
+bytes, the exact remaining chunk set and spill cleanup. Named-root and pin-scope
+graph traversal are included in the timing. Their per-key mark inserts are
+outside the inventory batching optimization.
+
+For a stack with membership checks followed by inventory inserts, run from
+the tip with a clean harness and a fixed toolchain.
+
+```console
+$ benchmark revisions upstream=HEAD~2 membership=HEAD~1 candidate=HEAD \
+    --suite collection-inventory --repetitions 6 --require-clean \
+    --output-dir benchmarks/results/collection-inventory-series -- --profile standard
+```
+
+The runner installs the harness's test module temporarily in each checkout,
+builds with `--locked` in separate Cargo targets and checks that the compiler,
+lockfile and probe source match. `execution.json` records the original crate tree,
+the effective crate and probe hashes, the Cargo arguments, executable hashes
+and rotating execution order. The runner checks executable identity and requires
+one audited sample per scheduled case. `series.md` reports the median and range of paired
+planning time ratios and the number of faster rounds for each configuration.
+It includes every round. Compare spill counts, peak spill bytes and process
+RSS alongside timings. Keep raw samples with the local execution ledger.
+
 ### Ordered metadata inventory
 
 The [2026-09-08 ordered-scan investigation](reports/2026-09-08-ordered-scan.md)
@@ -857,8 +1075,10 @@ Frontier uses 249,755 files and 244 branches, giving exactly 250,000 records, th
 in-memory object limit. `--files` accepts an explicit comma-separated sweep.
 
 Each fixture runs with the memory limit set to N−1, N, and N+1, where N is its
-exact record count. N−1 exercises streamed metadata and spilled traversal sets;
-N keeps the metadata cache but spills traversal sets; N+1 keeps both in memory.
+exact record count. N−1 exercises streamed metadata and spilled traversal sets.
+At N and N+1 both the metadata cache and the sets fit in memory. When comparing
+with an older build that spills at N, pass `--baseline-spills-at-limit` as
+well as `--baseline-casita` to check the earlier behavior on that build.
 Standard and frontier also use limits of 1,024 and 4,096 objects, exercising
 sustained spilling after the first buffer fills. Smoke includes 32 and 128.
 `--memory-objects` replaces the default limits for explicit sweeps, for example:
@@ -1011,7 +1231,7 @@ $ benchmark revisions \
 Options after `--` belong to the selected suite. The runner supports
 `repository`, `nixpkgs`, `pack-limits`, `pack-index`, `catalog-index`,
 `pack-gc`, `s3-pack`, `s3-pack-index`, `s3-pack-gc`, `s3-path-transfer`,
-`graph-traversal`, `git-scale`, and `gix-odb`. It builds the exact Casita CLI,
+`graph-traversal`, `collection-inventory`, `git-scale`, and `gix-odb`. It builds the exact Casita CLI,
 Rust example, library test probe, or hashed Cargo bench executable required by
 the selected suite. The native Criterion `core-primitives` entrypoint keeps
 Criterion's own result format and is run once per checked-out revision instead
@@ -1039,9 +1259,9 @@ SHA-256 digests, `series.json`
 and `series.md` with values against both the chosen baseline and the preceding
 revision, and one Bencher Metric Format document per revision. A failed sample
 remains visible and prevents that observation from being exported as a valid
-performance point. Builds use one worktree and Cargo target cache so Cargo can
-reuse unchanged dependencies across revisions; a target directory shared
-between distinct worktree paths does not reliably provide that reuse. Each
+performance point. Builds use one worktree and normally share a Cargo target
+cache to reuse dependencies across revisions. The collection inventory suite
+isolates each target to compare builds with the same injected probe. Each
 completed revision artifact is copied aside before the next commit is checked
 out, so timed runs still use exact immutable per-revision executables.
 
@@ -1707,19 +1927,94 @@ without publishing sensitive names.
 
 ## Graph traversal and spill
 
-`graph-traversal` measures closure verification and collection with a small
-explicit spill frontier. It records peak RSS through the shared `wait4` timer,
-the object count, actual spill databases opened, peak temporary bytes,
-temporary-byte budget, and cleanup result. Start with:
+`graph-traversal` times `fsck --audit-only` and collection on a tree with
+up to 64 branches. Its historical `verify-closure` label refers to the full
+integrity check. Both commands report actual spill files and peak temporary
+bytes. The timer also records wall time and peak process RSS.
+
+`graph-fanout` measures exhaustive closure verification through `object show`
+and collection. The root has one child directory so inspection output stays
+small while the child grows. Smoke covers 255, 256 and 257 distinct links.
+Standard adds 2,048 links. Both profiles run with limits of 32 and 250,000
+objects per traversal structure. Use `--links` and `--memory-objects` to
+choose other comma-separated counts.
 
 ```console
-$ benchmark run graph-traversal --profile smoke \
+$ benchmark run graph-traversal --profile smoke --spill-thresholds 4,1024,250000 \
     --repetitions 1 --output benchmarks/results/graph-traversal-smoke.json
+$ benchmark run graph-fanout --profile standard --casita target/release/casita \
+    --baseline-casita /path/to/previous/casita --repetitions 8 \
+    --output benchmarks/results/graph-fanout.json
 ```
 
-Use `standard` for a scaling point and `frontier` for a manual cliff run.
-The default 512 MiB spill budget is shared by every traversal structure in one
-operation; lower it deliberately to record a limit cliff as a failed result.
+Omit `--baseline-casita` for a single build. Paired runs use the same local
+repository and alternate binary order each round. Each inspection must
+report exactly the files plus two directories. An untimed one-byte spill
+budget verifies the expected failure or success because `object show` has
+no spill counters. Collection must remove nothing and report the expected
+spill behavior. Checks before and after timing verify revision, root,
+inventory and checkout contents. Both suites reject leftover spill files.
+The [December traversal comparison](reports/2026-12-16-graph-traversal/README.md)
+includes paired timings and peak spill usage for both builds.
+
+`collection-phases` uses the same fixtures for ordinary GC, traced GC and
+a `root ls` control that never walks the graph. The traced samples separate
+repository open, collector admission, logical and physical marking, payload
+sweep, CLI teardown and process exit. Use the untraced pairs to compare
+end-to-end latency. The [phase report](reports/2026-12-16-collection-phases/README.md)
+explains the timing boundaries and summarizes the controls.
+
+```sh
+benchmark run collection-phases --profile smoke --memory-objects 250000 \
+  --casita target/release/casita --baseline-casita /path/to/previous/casita \
+  --repetitions 40 --output benchmarks/results/collection-phases.json
+```
+
+`collection-reuse` times only `Repository::collect()` on a local repository.
+Each repetition opens one handle per build and memory limit, reads the
+retained root, then measures one first call and `--iterations` more calls
+without reopening. `collect-first` records the first duration and
+`collect-reused` records the median of the subsequent calls on that handle.
+Both keep the raw timings and spill counters in order. The probe checks for
+zero removals and no new revision on every pass. The runner checks spill
+behavior, file cleanup, a clean fsck with exact counts and both checkouts.
+
+```sh
+cargo build --release -p casita --example collection_reuse
+benchmark run collection-reuse --profile standard \
+  --probe-binary target/release/examples/collection_reuse \
+  --iterations 10 --repetitions 3 --output benchmarks/results/collection-reuse.json
+benchmark all --suites collection-reuse --profile smoke
+```
+
+Add `--baseline-binary /path/to/previous/collection_reuse` to pair builds
+on the same fixture, alternating which runs first. Both profiles cover 255,
+256 and 257 links. Standard adds 2,048 links. Each fixture uses limits of
+32 and 250,000 objects plus N minus one, N and N plus one for N records
+(links plus two directories). Use `--memory-objects` to replace the limits.
+The [open repository comparison](reports/2026-12-16-collection-reuse/README.md)
+includes the build commands and individual timings.
+
+`spill-phases` runs the same matrix with database timing enabled. Each
+call records elapsed nanoseconds for opening spill databases, reading
+entries and writing entries. The timers include waiting for the blocking
+pool and connection lock. Queue deletions count as writes. The probe checks
+the number of open events against the collector's file count. The runner
+checks the three intervals against each call's elapsed time and requires
+zeroes for in-memory controls. Use `collection-reuse` for unprofiled latency.
+
+```sh
+benchmark run spill-phases --probe-binary target/release/examples/collection_reuse \
+  --links 257 --memory-objects 32,258,259,260,250000 --iterations 3 --repetitions 6 \
+  --output benchmarks/results/spill-phases.json
+benchmark all --suites collection-reuse,spill-phases --profile smoke
+```
+
+By default both builds must keep a set of exactly N objects in memory
+at limit N. For an older baseline that spills at N, add
+`--baseline-spills-at-limit` to the paired command. This option also works
+with `graph-fanout` and `collection-phases`. The [spill comparison](reports/2026-12-16-spill-phases/README.md)
+includes the boundary tests and phase measurements.
 
 ## History, cache, and network scale matrix
 
@@ -2679,6 +2974,47 @@ cargo bench --no-default-features --features experimental --bench metadata_verif
 The [metadata buffer report](reports/2026-10-06-metadata-buffers/README.md)
 retains both orders and build and host provenance.
 
+## Verified manifest reads
+
+`verified_manifest_reads` opens and reads 64 prepared blobs through
+authenticated EOF per iteration, one at a time and 64 at a time, through
+`ChunkedBlobStore::open_verified`: the unscoped verified stream, built on
+`open_proof`. Scoped proof streams such as `Repository::open_verified` are not
+measured. Three backends: `memory-loose`, `local-packed` (a flushed local
+packed store) and `memory-get-1ms`, an in-memory store that simulates request
+latency by charging 1 ms per GET or HEAD. Fixture construction and output
+comparisons are outside timing; authentication is inside. Two groups run in
+`benchmark all`:
+
+- `verified_manifest_reads` builds blobs of 0, 1, 2, 63, 64 and 65 1 KiB
+  chunks: a real empty flat manifest, a single self-addressed chunk with no
+  manifest, and both sides of the 64-entry flat/page boundary. The
+  `-legacy-flat` cases rewrite manifests of 65, 256, 257, 320 and 321 chunks
+  flat, as older writers did: the one form whose rows do not all arrive with
+  the verified reader's single manifest request. They cover both sides of the
+  64-row probe window, of one 256-row batch counted from the first row, and of
+  one batch after the window. Each case checks that its manifest has the
+  intended physical form. `memory-get-1ms` runs 0, 1 and 2 chunks with both
+  reader counts, and the larger cases with 64 readers only.
+- `verified_bare_group_reads` stores single chunks of 1, 16,383, 16,384, 16,385
+  and 32,768 bytes, crossing the 16 KiB Bao group boundary, and checks each
+  has no manifest. `memory-get-1ms` runs only 16,384 and 16,385 bytes.
+
+Before timing, every `memory-loose` case counts the requests of one warmed
+verified read of its first blob: it reads the blob twice through a
+request-counting store, asserts both reads made the same requests, and prints
+the second read's manifest GETs, manifest HEADs and total request count.
+Only `memory-loose` is counted. The chunked-store tests assert the manifest
+request counts.
+
+```sh
+cargo bench -p casita --features native,experimental --bench verified_manifest_reads
+cargo bench -p casita --features native,experimental --bench verified_manifest_reads -- --test
+```
+
+The [paired results](reports/2026-12-17-verified-manifest-requests/README.md)
+include per-layout request counts, timings and the build inputs for both versions.
+
 ## Native Git import phase profiling
 
 `git-import-profile` runs the permanent `git-scale` many-object, delta-heavy,
@@ -3099,9 +3435,27 @@ resulting closure outside the timed region. The suite is included in
 `benchmark all`; both memory and local persistent backends run by default.
 Memory cases use a 64-object publication limit; local cases use the production
 limit, recorded in each sample. Both use a 64-object in-memory spill threshold.
+The standard profile includes 509/510/511 and 1022/1023 files, plus two tree
+objects, to exercise the memory backend around eight-publication writer
+boundaries. Finishing a decoded group can extend a writer past the boundary;
+these counts use the suite's small default byte budgets. A wide tree can pin
+all its child keys at once, so these cases measure boundary overhead rather
+than asserting a fixed memory cap.
 Each sample also reports `blob_witnesses`, the stored witnesses among every
 blob imported so far, which must match the probe's declared
-[witness policy](#git-witness-policies) exactly.
+[witness policy](#git-witness-policies) exactly. On Linux, `written_bytes` is
+what the probe process passed to write calls during the import, including
+payload, metadata and pin ledger writes. `peak_rss_bytes` is its resident
+high-water mark during the import: the probe resets the mark through
+`/proc/self/clear_refs` just before each import and reports none if it cannot,
+so the peak starts from what the fixture and earlier operations left resident.
+Before each reset the probe saves `prior_peak_rss_bytes`. The harness takes the
+maximum of these readings, the import peaks and GNU time's final reading for
+the whole-process `max_rss_bytes`, including setup and verification. Paired
+summaries give the median and range of each resource's paired reductions
+when every pair has readings and every baseline is positive. `writer_rotations`
+counts the writer rotations each import performed, from the importer's
+`tracing` events.
 
 ```sh
 benchmark run git-closure-import --profile smoke --output /tmp/git-closure-smoke.json
@@ -3113,9 +3467,16 @@ benchmark run git-closure-import --counts 256 --max-buffered-bytes 67108864 --fi
 `--layout loose|packed|both` selects Git source layout. Repeated contents are
 highly compressible and differ by file index, encouraging Git pack deltas.
 Random contents use a deterministic xorshift sequence; mixed workloads use a
-large file every 16 entries and 1 KiB files otherwise. Source generation and
-Git packing are outside import timing. Cold means a fresh Casita destination,
-not a cold operating-system page cache.
+large file every 16 entries and 1 KiB files otherwise. Cold imports start
+with a fresh Casita destination. The probe does not clear the operating
+system's page cache.
+
+The shared fixture for `git-closure-import`, `git-closure-import-small-files`
+and `git-closure-import-rotation` now writes loose blobs in-process with
+gix. Earlier versions spawned Git for each blob. Git still builds the
+trees and packs. Setup runs outside the import timer, but can affect
+allocator and cache state. Use the same fixture on both sides of a
+comparison, including when revisiting older results.
 
 For comparisons, preserve the baseline integration-test executable and supply
 `--baseline-binary /path/to/baseline --probe-binary /path/to/candidate --no-build`.
@@ -3171,6 +3532,84 @@ paired reduction of 31% (23% to 44%), as the stored blob witnesses fell from
 16384 to none. Wide deltas probe every present blob either way and stayed
 within noise: a median 3% reduction, with pairs from 26% slower to 9% faster.
 The host was shared.
+
+### Git closure writer rotation
+
+`git-closure-import-rotation` imports 1 KiB files from a loose source into a
+local repository. Two trees and 32,766 files fill eight publications of
+4,096 objects. The writer finishes that 16-object decode group before
+rotating. The next group starts at file 32,769. The suite manifest passes
+`--rotation-profile` automatically, both standalone and in `benchmark all`.
+Smoke requires zero rotations at 32,768 files and one at 32,769. Standard
+adds 65,536 and 131,072 files and requires one and three rotations. Warm
+and delta imports must never rotate in this fixture.
+
+Use `--counts` to select a subset. The rotation check accounts for the
+backend's publication batch size, concurrency and byte budget. At 32,768
+files, `--concurrency 1,16` requires one rotation with a single worker and
+zero with 16. Each candidate sample records its `expected_writer_rotations`.
+
+For other counts or mixed file sizes where the byte budget changes the
+decode group size, supply `--expected-rotations FILES=ROTATIONS,...`.
+An explicit count applies to every candidate workload with that file count.
+In `benchmark revisions`, the selected baseline (the first revision by
+default) may predate rotation.
+Other revisions must emit the expected rotation events. All revisions
+must pass the import, reuse, witness and closure checks.
+
+`git-closure-import-links` isolates publications triggered by the link
+limit. Seven, eight or nine trees share already stored blobs. Each tree
+has one fewer link than the limit, exactly that many, or one more. With
+one tree per decode group, only the ninth tree at or above the limit
+requires a new writer. Smoke uses a limit of 64 and standard uses 4,096
+in the same importer that normally publishes at 1,000,000 links. The
+probe checks reuse, rotations and complete witnessed closures after
+collection. Rotation limits the publication history on one writer.
+Individual wide trees, a group's remaining objects and the final proof
+of selected roots can still require substantial space.
+
+```sh
+benchmark run git-closure-import-links --profile smoke --output /tmp/git-closure-links.json
+benchmark run git-closure-import-rotation --profile smoke --output /tmp/git-closure-rotation.json
+benchmark run git-closure-import-rotation --counts 32768 --concurrency 1,16 --output /tmp/git-closure-groups.json
+benchmark revisions BASE HEAD --suite git-closure-import-rotation -- --profile smoke
+```
+
+For paired measurements, compare the rotation change with its parent to
+isolate rotation, then with the upstream base to measure the whole change
+set. Use the same source reopening window and the same measurement code
+in all three builds. In isolated baseline checkouts, replace the permanent
+workload in `crates/casita/tests/git_closure_import.rs` with the candidate's
+version. Copy from the doc comment on `process_written_bytes` through the
+closing brace and newline of `run_git_closure_benchmark`. This block is the
+input to `probe_sha256`. Leave each revision's witness policy and library
+unchanged. Record the probe patch, source revisions, common lockfile,
+toolchain, flags and executable digests in the build manifests.
+
+```sh
+# In each checkout, use a separate target directory and save the reported executable.
+CARGO_TARGET_DIR="$PWD/target" cargo test --locked --release -p casita \
+  --no-default-features --features native,git,experimental \
+  --test git_closure_import --no-run --message-format=json
+# In the candidate checkout, use the same tmpfs and allowed CPUs for both runs.
+for base in parent upstream; do
+  TMPDIR=/dev/shm benchmark run git-closure-import-rotation --profile standard \
+    --repetitions 5 --cpu-affinity 0,1,2,3 --no-build \
+    --baseline-binary "/path/to/$base" --probe-binary /path/to/candidate \
+    --output "/tmp/git-closure-rotation-$base.json"
+  gzip -k "/tmp/git-closure-rotation-$base.json"
+done
+```
+
+Keep compressed raw samples and build manifests together in the local
+results archive under `benchmarks/results/`. Commit the report and its
+build and result fingerprints. Report the median and range across
+alternating pairs for each count, including any regressions at the first
+rotation.
+
+The [writer rotation report](reports/2026-12-17-git-closure-rotation/README.md)
+compares both baselines with the 32 MiB source window. It separates the
+cold import's peak RSS from the peak over all four operations and audits.
 
 ## Git closure audit
 

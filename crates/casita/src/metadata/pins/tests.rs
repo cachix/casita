@@ -1,5 +1,43 @@
 use super::*;
 
+#[cfg(feature = "s3")]
+#[tokio::test]
+async fn snapshot_pin_requires_the_same_ledger_revision_and_exact_resources() {
+    let store: Arc<dyn PinStore> = Arc::new(MemoryPinStore::default());
+    let other: Arc<dyn PinStore> = Arc::new(MemoryPinStore::default());
+    let revision = crate::RepositoryRevision::from_bytes([1; 32]);
+    let changed = crate::RepositoryRevision::from_bytes([2; 32]);
+    let shard = |path: &str| PinResource::MetadataObject(path.into());
+    let resources = BTreeSet::from([shard("objects"), shard("roots")]);
+    let lease = DataPinLease::acquire(
+        store.clone(),
+        DataPin {
+            scope: PinScope::Snapshot { generation: 1 },
+            catalog: None,
+            resources: resources.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let hint = lease.snapshot_pin(revision);
+    assert!(hint.acquire(&other, revision, &resources).is_none());
+    assert!(hint.acquire(&store, changed, &resources).is_none());
+    for different in [
+        BTreeSet::from([shard("objects")]),
+        BTreeSet::from([shard("objects"), shard("other")]),
+        BTreeSet::from([shard("objects"), shard("roots"), shard("extra")]),
+    ] {
+        assert!(hint.acquire(&store, revision, &different).is_none());
+    }
+    let held = hint.acquire(&store, revision, &resources).unwrap();
+    assert_eq!(held.token(), lease.token());
+    drop(lease);
+    drop(held);
+    assert!(hint.acquire(&store, revision, &resources).is_none());
+    flush_pin_releases().await;
+    assert!(store.inventory().await.unwrap().pins.is_empty());
+}
+
 fn resources(name: &str) -> BTreeSet<PinResource> {
     BTreeSet::from([PinResource::StorageObject(name.into())])
 }

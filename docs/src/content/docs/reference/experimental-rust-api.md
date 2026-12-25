@@ -155,14 +155,23 @@ retention-policy change in the same commit. `expected: None` requires absence;
 `retention: None` preserves the policy. An explicit policy requires a backend
 that supports root retention.
 
+A session protects published objects and reused selections until its next
+successful rotation or until the session is dropped. `rotate`
+replaces the session's staging pin and payload batch within the same admitted
+operation, without repeating start-of-mutation maintenance or discovery, so a
+long writer can release what earlier publications pinned. Publish roots or
+acquire a retention hold before rotating or dropping the session to keep
+unrooted data live. Publish or drop staged objects before rotating. A
+failed or cancelled rotation leaves the original session usable.
+
 `publish_closures` verifies staged or existing targets with normal format and
 link checks before atomically publishing records and requested witnesses.
 Staged-object and target counts are each limited by `max_batch_objects`.
 Existing witnesses may be reused; this is a completeness check, not a fresh
 corruption audit. Only the targets gain witnesses, and a built-in raw or Git
-blob needs none because its record proves its own closure. The mutation retains
-the checked graphs for its lifetime, but their witnesses do not become
-permanent roots.
+blob needs none because its record proves its own closure. The session retains
+the checked graphs until its next successful rotation or drop. Witnesses do
+not act as permanent roots.
 
 ## Stable reads and retention
 
@@ -197,7 +206,7 @@ take the required hold internally.
 | Git view publish/read/checkout | `publish_git_view`, `read_git_view`, `checkout_git_tree` | `native` |
 | Native local Git view import | `Repository::import(GitImport::new(...))` | `git` |
 | Native Git closure import | `Repository::import(GitClosureImport::new(objects_dir, roots))` | `git`; retained result without a view |
-| Session-scoped Git closure import | `GitClosureImport::new(objects_dir, roots).import(&session)` | `git`; receiving session retains the result |
+| Session-scoped Git closure import | `GitClosureImport::new(objects_dir, roots).import(&session)` | `git`. The session retains the result until successful rotation or drop. |
 | Git fetch service | `GitFetchService` | `git-fetch`; HTTP adapter requires `git-http` |
 | SSH source | `SshTransferSource` | `ssh` |
 | Casitar stream I/O, export, and import | `CasitarReader`, `CasitarWriter`, `Repository::export_casitar`, `Repository::import(CasitarImport::new(...))` | `native` |

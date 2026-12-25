@@ -12,8 +12,11 @@ import time
 from benchmarks import cli
 from benchmarks import storage
 from benchmarks.suites import repository as common
+from benchmarks.suites.native_probes import PROBES as NATIVE_PROBES
 
-CORE_BENCHES = ("write_path", "hash_inputs", "tar_import", "tar_scaling", "filesystem_import", "dedup", "repairing", "optimization", "metadata_verification", "retention_set", "compression_handoff", "git_fetch_fairness", "verified_io", "overwrite_pages", "manifest_reads", "nar_associations", "nar_import", "bao_packing", "cdcs", "sliced_transfer")
+LIBRARY_PROBES = {*NATIVE_PROBES, "s3-catalog-index"}
+
+CORE_BENCHES = ("write_path", "hash_inputs", "tar_import", "tar_scaling", "filesystem_import", "dedup", "repairing", "optimization", "metadata_verification", "retention_set", "compression_handoff", "git_fetch_fairness", "verified_io", "overwrite_pages", "manifest_reads", "verified_manifest_reads", "nar_associations", "nar_import", "bao_packing", "cdcs", "sliced_transfer")
 
 # Bounded defaults. Frontier sizes remain explicit opt-in suite arguments.
 SMOKE = {
@@ -34,10 +37,13 @@ SMOKE = {
     "memory-publication": ["--profile", "smoke"],
     "memory-index-lifecycle": ["--profile", "smoke"],
     "mutation-catalog": ["--profile", "smoke"],
+    "mutation-rotation": ["--profile", "smoke"],
     "filesystem-outputs": ["--profile", "smoke"],
     "output-import": ["--profile", "smoke"],
     "git-closure-import": ["--profile", "smoke"],
     "git-closure-import-small-files": ["--profile", "smoke"],
+    "git-closure-import-rotation": ["--profile", "smoke"],
+    "git-closure-import-links": ["--profile", "smoke"],
     "git-closure-audit": ["--profile", "smoke"],
     "git-import-profile": ["--profile", "smoke"],
     "git-blob-file": ["--profile", "smoke"],
@@ -105,6 +111,7 @@ SMOKE = {
     "metadata-scan": ["--profile", "smoke"],
     "metadata-collection": ["--profile", "smoke"],
     "collection-mark": ["--profile", "smoke"],
+    "collection-inventory": ["--profile", "smoke"],
     "held-catalog-gc": ["--profile", "smoke"],
     "catalog-marking": ["--profile", "smoke"],
     "cleanup-batches": ["--profile", "smoke"],
@@ -120,6 +127,10 @@ SMOKE = {
     "s3-pack-index": ["--files", "128", "--targets-mib", "1"],
     "s3-pack-gc": ["--targets-mib", "1", "--dead-percent", "10,100"],
     "s3-path-transfer": ["--depths", "0,4", "--subtree-files", "1,64", "--cache-mib", "0,64", "--rtt-ms", "0,20", "--transports", "direct-s3,atomic-rpc", "--max-rpc-requests", "5"],
+    "collection-phases": ["--profile", "smoke"],
+    "collection-reuse": ["--profile", "smoke"],
+    "spill-phases": ["--profile", "smoke"],
+    "graph-fanout": ["--profile", "smoke"],
     "graph-traversal": ["--profile", "smoke", "--spill-thresholds", "4,1024,250000"],
     "git-scale": ["--profile", "smoke"],
     "gix-odb": ["--profile", "smoke"],
@@ -133,6 +144,12 @@ SMOKE = {
     "logical-state": ["--entries", "4096"],
     "s3wal-commit-preparation": ["--iterations", "10"],
     "raw-blob-closures": ["--blobs", "4096"],
+    "s3wal-checkpoint-memory": [],
+    "s3wal-checkpoint-replay": [],
+    "s3wal-checkpoint-traversal": [],
+    "s3wal-staging": [],
+    "s3wal-recovered-append": [],
+    "s3wal-publication-checkpoints": ["--checkpoint-corpora", "512,8192"],
     "concurrent-publication": ["--depth", "8", "--files", "4"],
     "casitar": ["--profile", "smoke"],
     "file-publication": [],
@@ -176,7 +193,7 @@ def build_commands(selected, build_dir):
             names.add(suite.replace("-", "_"))
         elif suite in SUITE_BUILD_SPECS:
             names.add(SUITE_BUILD_SPECS[suite].artifact_name)
-        elif suite in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "catalog-synchronization", "logical-state", "s3wal-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
+        elif suite in LIBRARY_PROBES:
             names.add("casita-lib-test")
         elif suite in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
             names.add("casita")
@@ -224,7 +241,7 @@ def build_binaries(output, build_dir, selected=None):
                     continue
                 target = artifact["target"]
                 name = "casita-lib-test" if target["kind"] == ["lib"] else target["name"]
-                if name not in {"casita", "casita-lib-test", *CORE_BENCHES, *integration_probe_names(), "online_holds", "retained_readers", "transfer_holds", "root_prefix", "gix_odb", "pack_index_rustfs", "pack_gc_rustfs", "s3_path_transfer", "git_fetch_s3", "git_pack_cached", "pack_cache_network"}:
+                if name not in {"casita", "casita-lib-test", *CORE_BENCHES, *integration_probe_names(), "online_holds", "retained_readers", "transfer_holds", "root_prefix", "gix_odb", "collection_reuse", "pack_index_rustfs", "pack_gc_rustfs", "s3_path_transfer", "git_fetch_s3", "git_pack_cached", "pack_cache_network"}:
                     continue
                 path = destination / name
                 if name in artifacts:
@@ -245,7 +262,7 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
         arguments += ["--include-small-buffer-control"]
     if identifier == "fsck":
         arguments += ["--seed-probe", str(binary_dir / "casita-lib-test")]
-    if identifier in {"state-publication", "metadata-durability", "deletion-ordering", "catalog-maintenance", "catalog-durability", "catalog-synchronization", "logical-state", "s3wal-commit-preparation", "raw-blob-closures", "concurrent-publication", "s3-catalog-index"}:
+    if identifier in LIBRARY_PROBES:
         arguments += ["--probe-binary", str(binary_dir / "casita-lib-test")]
     elif identifier in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
         arguments += ["--casita-bin", str(binary_dir / "casita")]

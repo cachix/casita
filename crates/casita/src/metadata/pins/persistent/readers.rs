@@ -893,7 +893,31 @@ mod tests {
         assert!(second.inventory().await.unwrap().pins.is_empty());
     }
 
+    // Other tests spawn processes in parallel. Between fork and exec a child
+    // can keep an unrelated owner's file description alive after its last drop.
+    #[test]
+    fn reader_recovery_after_last_owner_exit() {
+        let worker = "metadata::pins::persistent::readers::tests::reader_recovery_worker";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([worker, "--exact", "--ignored"])
+            .output()
+            .unwrap();
+        // The harness also exits successfully if a stale filter runs no tests.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(worker),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[tokio::test]
+    #[ignore = "runs in an isolated process"]
+    async fn reader_recovery_worker() {
+        missing_reader_inventory_fails_closed_until_owner_stops_then_fences_old_revisions().await;
+        last_owner_exit_fences_an_intact_but_stale_reader_clock().await;
+    }
+
     async fn missing_reader_inventory_fails_closed_until_owner_stops_then_fences_old_revisions() {
         let dir = tempfile::tempdir().unwrap();
         let store = FilePinStore::new(dir.path().join("pins"));
@@ -931,8 +955,17 @@ mod tests {
         // Make replacement impossible, as when a full filesystem cannot
         // allocate a new reader inventory. Durable GC recovery still proceeds.
         std::fs::create_dir(store.reader_path()).unwrap();
+        // Model a descriptor inherited across fork, independently of the
+        // store and its process-local owner registry.
+        #[cfg(unix)]
+        let inherited = store.owner().unwrap()._lock.try_clone().unwrap();
         drop(store);
         let recovered = FilePinStore::new(dir.path().join("pins"));
+        #[cfg(unix)]
+        {
+            assert!(recovered.inventory().await.is_err());
+            drop(inherited);
+        }
         let state = recovered.inventory().await.unwrap();
         assert!(state.revision > ceiling);
         assert_eq!(state.pins.len(), 1);
@@ -949,7 +982,6 @@ mod tests {
         recovered.release(&writer).await.unwrap();
     }
 
-    #[tokio::test]
     async fn last_owner_exit_fences_an_intact_but_stale_reader_clock() {
         let dir = tempfile::tempdir().unwrap();
         let store = FilePinStore::new(dir.path().join("pins"));

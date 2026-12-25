@@ -396,7 +396,8 @@ where
                     .collect(),
             )
             .await?;
-        let (snapshot, _snapshot_pin) = self.pinned_snapshot().await?;
+        let admitted = self.pinned_snapshot().await?;
+        let snapshot = admitted.view();
         let formats = &self.repository.formats;
         let payloads = if formats.is_builtin() {
             // A present built-in raw blob proves its own closure.

@@ -11,7 +11,6 @@ import json
 import os
 import pathlib
 import random
-import socket
 import statistics
 import subprocess
 import tempfile
@@ -58,12 +57,6 @@ FASTANT_TSC_PANIC = (
     "attempt to subtract with overflow",
 )
 TRANSPORTS = ("direct-s3", "atomic-rpc")
-
-
-def available_tcp_port() -> int:
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return int(listener.getsockname()[1])
 
 
 def _sigv4_key(secret: str, date: str, region: str, service: str) -> bytes:
@@ -626,15 +619,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_id = args.run_id or f"{timestamp}-{uuid.uuid4().hex[:8]}"
     output = args.output or pathlib.Path("benchmarks/results") / f"s3-path-transfer-{timestamp}.json"
     report = args.report or output.with_suffix(".md")
-    rustfs_backend_port = available_tcp_port() if controlled_latency else 9000
-    rustfs_console_port = available_tcp_port() if controlled_latency else 9001
-    while rustfs_console_port == rustfs_backend_port:
-        rustfs_console_port = available_tcp_port()
-    rustfs = (
-        None
-        if args.s3_url
-        else Rustfs(work / "rustfs", rustfs_backend_port, rustfs_console_port)
-    )
     endpoint = (
         f"s3://{args.s3_url[0]}/{args.s3_url[1]}"
         if args.s3_url
@@ -665,18 +649,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     remote_prefixes: list[str] = []
     latency_proxy = None
     rustfs_bucket = None
+    rustfs = None
     try:
         if controlled_latency:
+            rustfs = Rustfs(work / "rustfs")
             latency_proxy = TcpLatencyProxy(
                 "127.0.0.1",
-                rustfs_backend_port,
+                rustfs.port,
                 0,
             )
             rustfs_bucket = f"casita-path-{uuid.uuid4().hex[:16]}"
-            create_rustfs_bucket(
-                f"http://127.0.0.1:{rustfs_backend_port}",
-                rustfs_bucket,
-            )
+            create_rustfs_bucket(rustfs.endpoint, rustfs_bucket)
+        elif not args.s3_url:
+            # The direct transfer helper uses a fixed loopback endpoint.
+            rustfs = Rustfs(work / "rustfs", 9000, 9001)
         for sample_index, (
             transport,
             rtt_ms,
@@ -717,11 +703,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 remote_prefixes.append(source_url)
                 helper_arguments = ["--s3", bucket, sample_prefix, *helper_arguments]
             elif controlled_latency:
+                assert rustfs is not None
                 assert latency_proxy is not None
                 assert rustfs_bucket is not None
                 latency_proxy.set_rtt_ms(rtt_ms if transport == "direct-s3" else 0)
                 latency_proxy.set_bandwidth(args.bandwidth_kib * 1024 if transport == "direct-s3" else 0)
-                backend_endpoint = f"http://127.0.0.1:{rustfs_backend_port}"
+                backend_endpoint = rustfs.endpoint
                 source_endpoint = (
                     latency_proxy.endpoint if transport == "direct-s3" else backend_endpoint
                 )

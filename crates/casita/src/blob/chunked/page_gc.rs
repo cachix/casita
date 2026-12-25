@@ -73,9 +73,9 @@ impl ChunkedBlobStore {
                     continue;
                 }
                 let expected = if kind == "blobs" {
-                    pages::CHUNKS
+                    pages::PageKind::Chunks
                 } else {
-                    pages::OUTBOARD
+                    pages::PageKind::Outboard
                 };
                 if let Some(root) = pages::loose_descriptor(self, &meta.location, expected).await? {
                     if kind == "bao" {
@@ -234,7 +234,7 @@ async fn mark_pinned(pages: &Pages, hash: Digest, live: &mut BTreeSet<Digest>) -
         return Err(io::Error::other("short pinned metadata page"));
     }
     let root = Root {
-        kind: bytes[8],
+        kind: pages::PageKind::decode(bytes[8])?,
         height: bytes[9],
         span: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
         hash,

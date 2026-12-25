@@ -197,7 +197,7 @@ async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
     let session = repo.mutation_session().await.unwrap();
     let a = session.stage_blob(b"A").await.unwrap();
     session.publish_unrooted(vec![a]).await.unwrap();
-    let (old, _old_pin) = session.pinned_snapshot().await.unwrap();
+    let (old, _old_pin) = session.pinned_snapshot().await.unwrap().into_parts();
     let old_catalog = old.payload_catalog().unwrap().to_vec();
     drop(old);
     let b = session.stage_blob(b"B").await.unwrap();
@@ -207,7 +207,7 @@ async fn catalog_sync_stale_snapshot_before_catalog_only_publication() {
     repo.payloads().publication().flush().await.unwrap();
     // Publisher pins current revision, then a different caller completes the
     // synchronization of its previously pinned catalog just before preparation.
-    let (latest, _new_pin) = session.pinned_snapshot().await.unwrap();
+    let (latest, _new_pin) = session.pinned_snapshot().await.unwrap().into_parts();
     let expected = publication::PublicationBase::from_snapshot(latest.as_ref());
     drop(latest);
     repo.payloads()

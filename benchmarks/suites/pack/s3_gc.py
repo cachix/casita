@@ -8,7 +8,9 @@ Every sample receives a fresh bucket, and RustFS data lives only for this run.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
+import errno
 import json
 import os
 import pathlib
@@ -20,7 +22,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from benchmarks.lib.budgets import entrypoint_budgets
@@ -311,6 +313,33 @@ def render_report(result: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+@contextlib.contextmanager
+def _reserve_port(port: int | None) -> Iterator[int]:
+    # Match the Rust test launcher. Keep UDP bound until RustFS exits, but
+    # release the TCP probe immediately so the server can bind the same port.
+    attempts = 1 if port else 64
+    for attempt in range(1, attempts + 1):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reservation:
+            try:
+                reservation.bind(("127.0.0.1", port or 0))
+            except OSError as error:
+                raise bench.BenchmarkError(f"cannot reserve RustFS port {port or 0}: {error}") from error
+            address = reservation.getsockname()
+            with socket.socket() as probe:
+                try:
+                    probe.bind(address)
+                except OSError as error:
+                    if error.errno not in (errno.EADDRINUSE, errno.EACCES):
+                        raise
+                    if attempt == attempts:
+                        raise bench.BenchmarkError(
+                            f"cannot bind RustFS TCP port {address[1]} (attempt {attempt}): {error}"
+                        ) from error
+                    continue
+            yield address[1]
+            return
+
+
 class Rustfs:
     def __init__(
         self,
@@ -323,32 +352,40 @@ class Rustfs:
         if executable is None:
             raise bench.BenchmarkError("rustfs is not available; enter the pinned devenv")
         root.mkdir(parents=True, exist_ok=reuse)
-        if address_port is None:
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                address_port = listener.getsockname()[1]
-        if console_port is None:
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                console_port = listener.getsockname()[1]
-        self.port = address_port
-        self.endpoint = f"http://127.0.0.1:{self.port}"
-        self.log_path = root.parent / (root.name + ".log")
-        with self.log_path.open("wb") as log:
-            self.process = subprocess.Popen(
-                [
-                    executable,
-                    "server",
-                    str(root),
-                    "--address",
-                    f"127.0.0.1:{self.port}",
-                    "--console-address",
-                    f"127.0.0.1:{console_port}",
-                ],
-                env={**os.environ, "RUSTFS_ACCESS_KEY": "minio", "RUSTFS_SECRET_KEY": "minio123"},
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
+        with contextlib.ExitStack() as cleanup:
+            self.port = cleanup.enter_context(_reserve_port(address_port))
+            console_port = cleanup.enter_context(_reserve_port(console_port))
+            self.endpoint = f"http://127.0.0.1:{self.port}"
+            self.log_path = root.parent / (root.name + ".log")
+            with self.log_path.open("wb") as log:
+                self.process = subprocess.Popen(
+                    [
+                        executable,
+                        "server",
+                        str(root),
+                        "--address",
+                        f"127.0.0.1:{self.port}",
+                        "--console-address",
+                        f"127.0.0.1:{console_port}",
+                    ],
+                    env={**os.environ, "RUSTFS_ACCESS_KEY": "minio", "RUSTFS_SECRET_KEY": "minio123"},
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                )
+            cleanup.callback(self._stop)
+            self._wait_until_ready()
+            self._cleanup = cleanup.pop_all()
+
+    def _stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+    def _wait_until_ready(self) -> None:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
@@ -361,23 +398,16 @@ class Rustfs:
                         return
             except (OSError, urllib.error.URLError):
                 time.sleep(0.025)
-        self.close()
         raise bench.BenchmarkError(self.startup_error("rustfs did not become ready within 60 seconds"))
+
+    def close(self) -> None:
+        self._cleanup.close()
 
     def startup_error(self, message: str) -> str:
         with self.log_path.open("rb") as log:
             log.seek(max(0, self.log_path.stat().st_size - 4096))
             tail = log.read().decode(errors="replace").strip()
         return f"{message}\n{tail}" if tail else message
-
-    def close(self) -> None:
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
 
 
 def build_parser() -> argparse.ArgumentParser:

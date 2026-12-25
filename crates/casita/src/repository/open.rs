@@ -14,6 +14,7 @@ impl Repository<crate::MemoryBlobStore, crate::MemoryMetadataStore> {
 
 impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
     /// Open the standard persistent local profile under `root`.
+    /// Relative roots are resolved once when opening the repository.
     ///
     /// Payloads live below `<root>/blobs`, revisioned logical state lives in
     /// `<root>/casita.sqlite`, and lock files under `root` coordinate
@@ -41,14 +42,12 @@ impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
         root: impl AsRef<Path>,
         options: crate::PackOptions,
     ) -> Result<Self, RepositoryError> {
-        let root = root.as_ref().to_path_buf();
+        // Capture one root before profile setup can yield to another task.
+        let fs_coordination = Arc::new(FsCoordination::new(root));
+        let root = fs_coordination.root.path()?;
         let payload_root = root.join("blobs");
         std::fs::create_dir_all(&payload_root)?;
-        let profile = RepositoryProfile::local(&root).await?;
-        let fs_coordination = profile
-            .fs_coordination()
-            .expect("the local profile coordinates across processes")
-            .clone();
+        let profile = RepositoryProfile::local_at(fs_coordination.clone()).await?;
         // Initialization and supported format migrations may write. Keep them
         // in the same cross-process domain as every other state mutation.
         // Already-migrated repositories open without a migration write, so
@@ -260,7 +259,9 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::S3WalMetadataStore> {
             // and retain the very records that recovery needs to prune.
             (state.snapshot().await?, None, Some(remote))
         } else {
-            let (snapshot, pin) = retention::pin_metadata_snapshot(&state, true, None).await?;
+            let (snapshot, pin) = pin_metadata_snapshot_kind(&state, true, false, None)
+                .await?
+                .into_parts();
             (snapshot, Some(pin), None)
         };
         let catalog = snapshot.payload_catalog().ok_or_else(|| {
