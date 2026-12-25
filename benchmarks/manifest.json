@@ -342,6 +342,38 @@
       "gate": true
     },
     {
+      "id": "import_wall_seconds",
+      "measure": "import-wall-seconds",
+      "unit": "seconds",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
+      "id": "import_pin_put_bytes",
+      "measure": "import-pin-put-bytes",
+      "unit": "bytes",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
+      "id": "import_pin_puts",
+      "measure": "import-pin-puts",
+      "unit": "requests",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
+      "id": "import_pin_gets",
+      "measure": "import-pin-gets",
+      "unit": "requests",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
       "id": "cold_wall_seconds",
       "measure": "cold-wall-seconds",
       "unit": "seconds",
@@ -1818,9 +1850,10 @@
     {
       "id": "s3-pack-index",
       "suite_id": "blob-backends",
-      "title": "RustFS/s3wal persistent catalog reopen",
+      "title": "RustFS/s3wal import pin batching and persistent catalog reopen",
       "kind": "module",
       "target": "benchmarks.suites.pack.s3_index",
+      "boundaries": {"file_concurrency": [1, 8, 15, 16, 17, 32, 63, 64, 65, 128], "files": [128, 512]},
       "profiles": [
         "custom"
       ],

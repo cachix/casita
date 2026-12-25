@@ -200,6 +200,50 @@ orphan protection needs explicit recovery, not expiry. A batch containing a
 claimed resource must refuse atomically or return precise per-request results;
 it must not falsely acknowledge its unrelated waiters.
 
+### File concurrency and staging PUTs
+
+More concurrent files give the existing staging lease more pending identities
+to protect in one conditional PUT. The first file in a group can still reach
+the ledger before other files finish reading. A limit of 64 files therefore
+does not guarantee one PUT per 64 files.
+
+On RustFS 1.0.1, the 512-file import used a median of 71 pin PUTs at the
+default limit of 16 files, 37 at 32 and 27 at 64. Each import used one pin
+GET. The table shows medians across three fresh buckets per case. PUT bytes
+count encoded ledger payloads. RSS covers the full helper process, including
+cold and warm reopens.
+
+| Concurrent files | PUTs for 128 files | PUTs for 512 files | Pin bytes for 512 files | Peak RSS for 512 files |
+|---:|---:|---:|---:|---:|
+| 1 | 136 | 525 | 9,434,520 | 48.3 MiB |
+| 8 | 39 | 132 | 2,674,230 | 51.1 MiB |
+| 15 | 23 | 77 | 1,692,912 | 53.1 MiB |
+| 16 | 23 | 71 | 1,575,132 | 53.8 MiB |
+| 17 | 22 | 68 | 1,517,232 | 53.5 MiB |
+| 32 | 14 | 37 | 969,681 | 55.9 MiB |
+| 63 | 12 | 27 | 813,231 | 63.5 MiB |
+| 64 | 12 | 27 | 826,233 | 63.7 MiB |
+| 65 | 12 | 27 | 808,608 | 62.3 MiB |
+| 128 | 11 | 24 | 806,814 | 79.6 MiB |
+
+For similar small files, try `--filesystem-concurrency 32` when memory is
+tight or `--filesystem-concurrency 64` to reduce requests further. Going from
+64 to 128 saved three more PUTs at a cost of about 16 MiB of additional peak
+RSS. Larger files and other backends need their own measurements.
+
+These runs used a debug helper on a busy host with the production code from
+`5bb91fb0`. Scheduling affects batch sizes. At 16 concurrent files the three
+512-file imports took 67, 71 and 76 PUTs. At 64 they took 27, 27 and 26.
+Each size yielded one identical root across all limits and repetitions.
+All closure checks and 360 reopen request checks passed.
+
+```sh
+cargo build -p casita --example pack_index_rustfs --no-default-features --features s3,experimental
+benchmark run s3-pack-index --files 128,512 --targets-mib 1 --file-kib 8 \
+  --file-concurrency 1,8,15,16,17,32,63,64,65,128 --repetitions 3 \
+  --no-build --helper "${CARGO_TARGET_DIR:-target}/debug/examples/pack_index_rustfs"
+```
+
 ## Writer-owned records with a collection barrier
 
 Use a separate versioned protocol namespace. Required storage properties are

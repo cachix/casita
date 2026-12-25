@@ -1677,11 +1677,25 @@ $ benchmark run s3-pack-index \
     --targets-mib 16 --files 512,2048,8192 --file-kib 8 --repetitions 3
 ```
 
-The helper counts GETs and conditional PUT attempts against `online-pins-v1`
-during the seed import. These object-store calls exclude SDK retries. The
-import counters are separate from the reopen budgets. To reproduce the
-RustFS smoke case, run
-`benchmark run s3-pack-index --files 128 --targets-mib 1 --repetitions 3`.
+The helper measures GETs, conditional PUT attempts and encoded PUT bytes for
+`online-pins-v1` during import. It drains pending releases before starting the
+timer and again before stopping it. Counts exclude SDK retries and other
+objects. Peak RSS covers the entire helper process, including both reopens.
+
+Use `--file-concurrency` to vary how many files can reach the same staging
+pin together. Omitting it keeps the repository default (currently 16).
+Each size must produce the same root across all limits, repetitions and pack
+targets. Every run also verifies the closure after both reopens. Run
+`benchmark all --suites s3-pack-index --profile smoke` for the serial, 16-file
+and 64-file cases. To reproduce the full concurrency sweep, run
+
+```sh
+benchmark run s3-pack-index --files 128,512 --file-kib 8 --targets-mib 1 \
+  --file-concurrency 1,8,15,16,17,32,63,64,65,128 --repetitions 3
+```
+
+See [file concurrency and staging PUTs](pin-ledger-protocol.md#file-concurrency-and-staging-puts)
+for the request counts and memory tradeoff.
 
 The helper times repository open and an open-plus-first-snapshot operation,
 including s3wal state recovery. It separately reports the state-first s3wal and
