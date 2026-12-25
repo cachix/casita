@@ -147,6 +147,7 @@ SMOKE = {
     "s3wal-checkpoint-memory": [],
     "s3wal-checkpoint-replay": [],
     "s3wal-checkpoint-traversal": [],
+    "s3wal-staging": [],
     "s3wal-recovered-append": [],
     "s3wal-publication-checkpoints": ["--checkpoint-corpora", "512,8192"],
     "concurrent-publication": ["--depth", "8", "--files", "4"],

@@ -22,6 +22,7 @@ PROBES = {
     "s3wal-checkpoint-memory": "metadata::s3wal::experiments::benchmark_checkpoint_memory",
     "s3wal-checkpoint-replay": "metadata::s3wal::experiments::benchmark_checkpoint_replay",
     "s3wal-checkpoint-traversal": "metadata::s3wal::experiments::benchmark_checkpoint_traversal",
+    "s3wal-staging": "metadata::s3wal::tests::benchmark_staging_admission",
     "s3wal-recovered-append": "metadata::s3wal::tests::recovery::benchmark_recovered_append",
     "s3wal-publication-checkpoints": "repository::s3wal_publication_benchmark::benchmark_s3wal_publication_checkpoints",
     "concurrent-publication": "repository::closure_benchmarks::benchmark_concurrent_publication",
@@ -106,6 +107,20 @@ def check_publication_case(metrics, prefix, phases):
             any(not checkpoint_metrics_complete(metrics, f"{prefix}_{phase}") or
                 metrics.get(f"{prefix}_{phase}_shard_puts") != 0 for phase in phases)):
         raise common.BenchmarkError(f"missing or invalid checkpoint case: {prefix}")
+
+
+def validate_staging(metrics):
+    for prior in (0, 1, 8, 9):
+        prefix = f"staging_{prior}"
+        gets = metrics.get(f"{prefix}_gets")
+        puts = metrics.get(f"{prefix}_puts")
+        shards = metrics.get(f"{prefix}_shards", -1)
+        if gets not in (0, 1) or puts != 1:
+            raise common.BenchmarkError(
+                f"expected at most one pin GET and one PUT for {prefix}, got {gets} and {puts}")
+        if shards < 0 or (shards > 0) != (prior == 9):
+            raise common.BenchmarkError(f"unexpected shard count for {prefix}: {shards}")
+
 
 def validate_recovered_append(metrics):
     for prior, replace in ((0, 0), (0, 1), (7, 1), (8, 1)):
@@ -248,6 +263,8 @@ def main(argv=None):
                 validate_checkpoint_replay(metrics)
             if args.probe == "s3wal-checkpoint-traversal":
                 validate_checkpoint_traversal(metrics)
+            if args.probe == "s3wal-staging":
+                validate_staging(metrics)
             if args.probe == "s3wal-recovered-append":
                 validate_recovered_append(metrics)
             if args.probe == "s3wal-publication-checkpoints":

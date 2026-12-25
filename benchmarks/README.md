@@ -155,6 +155,21 @@ full; the smoke profile uses exactly that. The suite runs in
 supply an existing `casita-lib-test` executable, which must be built with the
 `s3` feature so the s3wal cases run.
 
+## s3wal staging admission
+
+With RustFS on PATH, run
+`benchmark run s3wal-staging --output /tmp/staging.json` or
+`benchmark all --suites s3wal-staging`.
+
+The probe opens a mutation session on an empty log, after publishing one
+blob, at eight deltas and after the ninth commit checkpoints the blob.
+It counts HTTP attempts on the state pin ledger during admission only.
+Each stable head needs one conditional PUT and at most one GET. The
+probe inspects the live staging pin for the catalog and every referenced
+shard, then closes the session and checks that no pin remains. The
+counts exclude setup, validation and release. Total elapsed time includes
+those steps and RustFS startup.
+
 ## s3wal recovery during publication
 
 With RustFS on PATH, run

@@ -3486,7 +3486,9 @@ mod rustfs_server;
 mod tests {
     include!("s3wal/coordination_tests.rs");
     include!("s3wal/lookup_tests.rs");
+    include!("s3wal/rustfs_http.rs");
     include!("s3wal/recovery_tests.rs");
+    include!("s3wal/staging_tests.rs");
     use super::*;
     use futures::TryStreamExt;
     use rustfs_server::Rustfs;

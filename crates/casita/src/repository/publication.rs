@@ -2,8 +2,11 @@
 
 use super::RepositoryError;
 use crate::RepositoryRevision;
-use crate::blob::BlobStore;
-use crate::metadata::{CommitResult, MetadataMutation, MetadataSnapshot, MetadataStore};
+use crate::blob::{BlobBatchGuard, BlobStore};
+use crate::metadata::{
+    CommitResult, DataPin, DataPinLease, MetadataMutation, MetadataSnapshot, MetadataStore,
+    PinResource, PinScope,
+};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
@@ -133,7 +136,7 @@ impl Publication {
     #[tracing::instrument(name = "repository.catalog.synchronize", level = "debug", skip_all)]
     pub(super) async fn synchronize(
         &self,
-        payloads: &impl BlobStore,
+        payloads: &(impl BlobStore + ?Sized),
         snapshot: &dyn MetadataSnapshot,
     ) -> Result<(), RepositoryError> {
         if self.lock.is_some() {
@@ -148,34 +151,65 @@ impl Publication {
     #[tracing::instrument(name = "repository.mutation.admit", level = "debug", skip_all)]
     pub(super) async fn admit_mutation(
         &self,
-        payloads: &impl BlobStore,
-        metadata: &impl MetadataStore,
         discovery: Discovery,
-        pin: &crate::metadata::DataPinLease,
-    ) -> Result<(), RepositoryError> {
-        if self.lock.is_some() {
+    ) -> Result<(DataPinLease, BlobBatchGuard), RepositoryError> {
+        let pins = self.metadata.pin_store().await?;
+        let staging = |resources| DataPin {
+            scope: PinScope::Staging,
+            catalog: None,
+            resources,
+        };
+        let (pin, snapshot) = if self.lock.is_some() {
+            // Register the selected catalog and shards in the first ledger
+            // edit. Do not start payload I/O until the head is confirmed.
+            let mut candidate = self.metadata.snapshot().await?;
+            let mut lease: Option<DataPinLease> = None;
             loop {
-                let snapshot = metadata.snapshot().await?;
-                let mut resources = snapshot.retention_resources();
-                if let Some(catalog) = snapshot.payload_catalog() {
-                    resources.insert(crate::metadata::PinResource::Catalog(catalog.to_vec()));
+                let revision = candidate.revision();
+                let shards = candidate.retention_resources();
+                let mut resources = shards.clone();
+                if let Some(catalog) = candidate.payload_catalog() {
+                    resources.insert(PinResource::Catalog(catalog.to_vec()));
                 }
-                pin.protect(resources).await?;
-                let current = metadata.snapshot().await?;
-                if current.revision() != snapshot.revision()
-                    || current.retention_resources() != snapshot.retention_resources()
+                drop(candidate);
+                let admitted = match &lease {
+                    Some(pin) => pin.try_protect(resources).await?,
+                    None => {
+                        lease = DataPinLease::try_acquire(pins.clone(), staging(resources)).await?;
+                        lease.is_some()
+                    }
+                };
+                if !admitted {
+                    // A deletion claim can outlive the selected head.
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                candidate = self.metadata.snapshot().await?;
+                // Compaction can change shard paths without advancing the
+                // revision. On a race, protect this new view and check again.
+                if admitted
+                    && candidate.revision() == revision
+                    && candidate.retention_resources() == shards
                 {
-                    continue;
+                    break (lease.expect("admitted staging pin"), Some(candidate));
                 }
-                drop(current);
-                self.synchronize(payloads, snapshot.as_ref()).await?;
-                break;
             }
+        } else {
+            (
+                DataPinLease::acquire(pins, staging(Default::default())).await?,
+                None,
+            )
+        };
+        let batch = self.payloads.begin_pinned_batch(pin.clone())?;
+        if let Some(snapshot) = snapshot {
+            self.synchronize(self.payloads.as_ref(), snapshot.as_ref())
+                .await?;
         }
+        // One discovery refresh covers the complete mutation. Racing writers
+        // can cause redundant immutable uploads but cannot change identity.
         if matches!(discovery, Discovery::Refresh) {
-            payloads.publication().refresh_discovery().await?;
+            self.payloads.publication().refresh_discovery().await?;
         }
-        Ok(())
+        Ok((pin, batch))
     }
 
     pub(super) async fn refresh_retained(

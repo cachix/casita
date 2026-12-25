@@ -2083,6 +2083,21 @@
       ]
     },
     {
+      "id": "s3wal-staging",
+      "suite_id": "state-and-publication",
+      "title": "RustFS pin ledger traffic when starting a mutation before and after checkpoint rollover",
+      "boundaries": {"prior_commits": [0, 1, 8, 9]},
+      "kind": "module",
+      "target": "benchmarks.suites.native_probes",
+      "default_arguments": [
+        "--probe",
+        "s3wal-staging"
+      ],
+      "profiles": [
+        "custom"
+      ]
+    },
+    {
       "id": "s3wal-recovered-append",
       "suite_id": "state-and-publication",
       "title": "RustFS recovery of an interrupted s3wal publication before a root replacement",

@@ -250,23 +250,7 @@ where
         &self,
         discovery: Discovery,
     ) -> Result<MutationSession<'_, PS, SS>, RepositoryError> {
-        let pin = crate::metadata::DataPinLease::acquire(
-            self.state.pin_store().await?,
-            crate::metadata::DataPin {
-                scope: crate::metadata::PinScope::Staging,
-                catalog: None,
-                resources: BTreeSet::new(),
-            },
-        )
-        .await?;
-        let payload_batch = self.payloads.begin_pinned_batch(pin.clone())?;
-        // One discovery refresh is sufficient for the complete mutation. A
-        // racing writer may cause a redundant immutable upload, but cannot
-        // change identity; refreshing every negative probe would amplify one
-        // logical transfer into thousands of object-store requests.
-        self.publication
-            .admit_mutation(&self.payloads, &self.state, discovery, &pin)
-            .await?;
+        let (pin, payload_batch) = self.publication.admit_mutation(discovery).await?;
         Ok(MutationSession {
             repository: self,
             pin,
