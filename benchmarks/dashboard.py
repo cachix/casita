@@ -695,9 +695,12 @@ def normalize_s3_pack_result(path: pathlib.Path, result: dict[str, Any]) -> dict
 
 def normalize_s3_pack_index_result(path: pathlib.Path, result: dict[str, Any]) -> dict[str, Any]:
     observations = []
-    for (files, target_mib), samples in grouped(
-        result.get("samples", []), ("files", "target_mib")
+    for (files, size, target_mib, concurrency), samples in grouped(
+        result.get("samples", []), ("files", "file_kib", "target_mib", "file_concurrency")
     ):
+        # Earlier helpers recorded one file size per run.
+        if size is None:
+            size = result.get("configuration", {}).get("file_kib")
         failures = sample_failures(samples)
         collected_metrics = aggregate_flat_metrics(samples, (("metrics", ""),))
         max_rss_bytes, _ = aggregate_metric(samples, "max_rss_bytes")
@@ -708,15 +711,23 @@ def normalize_s3_pack_index_result(path: pathlib.Path, result: dict[str, Any]) -
             total, _ = aggregate_metric(ledgers, "total")
             if total is not None:
                 collected_metrics[f"{phase}_total_requests"] = total
-        for phase in ("cold", "warm"):
+        for phase in ("import", "cold", "warm"):
             wall_nanos, _ = aggregate_metric(
                 [sample.get("metrics", {}) for sample in samples], f"{phase}_wall_nanos"
             )
             if wall_nanos is not None:
                 collected_metrics[f"{phase}_wall_seconds"] = wall_nanos / 1_000_000_000
+        workload = f"files-{files}-target-{target_mib}mib"
+        scale = {"files": files, "pack_target_bytes": int(target_mib) * 1024 * 1024}
+        if size is not None:
+            workload += f"-{size}kib"
+            scale["file_bytes"] = size * 1024
+        if concurrency is not None:
+            scale["file_concurrency"] = concurrency
+            workload += f"-concurrency-{concurrency}"
         observations.append(
             {
-                "workload": f"files-{files}-target-{target_mib}mib",
+                "workload": workload,
                 "profile": "rustfs",
                 "cache_policy": "cold-and-warm",
                 "operation": "catalog-open",
@@ -725,10 +736,7 @@ def normalize_s3_pack_index_result(path: pathlib.Path, result: dict[str, Any]) -
                 "samples": len(samples),
                 "failures": failures,
                 "metrics": collected_metrics,
-                "scale": {
-                    "files": files,
-                    "pack_target_bytes": int(target_mib) * 1024 * 1024,
-                },
+                "scale": scale,
             }
         )
     return normalized_run(path, result, "blob-backends", observations)

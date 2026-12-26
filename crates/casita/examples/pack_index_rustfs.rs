@@ -204,6 +204,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .to_str()
         .ok_or("RustFS endpoint is not UTF-8")?
         .to_owned();
+    let mut import =
+        casita::import::FilesystemImport::new(source, RootName::try_from("bench/current")?);
+    if let Some(limit) = args.next() {
+        import = import.with_file_concurrency(
+            limit
+                .to_str()
+                .ok_or("file concurrency is not UTF-8")?
+                .parse()?,
+        );
+    }
     if args.next().is_some() {
         return Err("unexpected trailing argument".into());
     }
@@ -229,7 +239,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .send()
         .await?;
     let prefix = format!("pack-index/{writer}");
-    let name = RootName::try_from("bench/current")?;
 
     let counts = Arc::new(io_counter::Counts::default());
     let (repository, _, _) = open_repository(
@@ -245,10 +254,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // with the operation that created their pins.
     casita::experimental::flush_repository_leases().await?;
     counts.reset();
-    let root = repository
-        .import(casita::import::FilesystemImport::new(source, name))
-        .await?;
+    let started = Instant::now();
+    let root = repository.import(import).await?;
     casita::experimental::flush_repository_leases().await?;
+    println!("import-wall-nanos {}", started.elapsed().as_nanos());
+    println!("import-root {root}");
+    println!(
+        "import-pin-put-bytes {}",
+        counts
+            .pin_put_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
     println!(
         "import-pin-gets {}",
         counts.pin_gets.load(std::sync::atomic::Ordering::Relaxed)

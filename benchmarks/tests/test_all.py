@@ -11,6 +11,24 @@ from benchmarks import all as runner
 from benchmarks import cli
 
 class AllSuiteTests(unittest.TestCase):
+    def test_s3_import_pin_smoke_covers_serial_and_parallel_ingestion(self):
+        from benchmarks.suites.pack import s3_index
+
+        entry, = [entry for entry in cli.entrypoints() if entry["id"] == "s3-pack-index"]
+        sweep = entry["boundaries"]["file_concurrency"]
+        self.assertTrue({15, 16, 17, 63, 64, 65}.issubset(sweep))
+        args = runner.suite_arguments("s3-pack-index", pathlib.Path("/bin"), "smoke", 1)
+        options = s3_index.build_parser().parse_args(args)
+        self.assertEqual(options.file_concurrency, [1, 16, 32, 64])
+        self.assertEqual(options.file_kib, [8, 127, 128, 129, 1024])
+        self.assertEqual(options.file_kib, entry["boundaries"]["file_kib"])
+        self.assertEqual(options.targets_mib, "1,16")
+        self.assertEqual(s3_index.pack_gc.unique_positive_csv(options.targets_mib),
+                         entry["boundaries"]["targets_mib"])
+        self.assertEqual(s3_index.build_parser().parse_args([]).file_kib, [8])
+        self.assertTrue(set(options.file_concurrency).issubset(sweep))
+        self.assertIsNone(s3_index.build_parser().parse_args([]).file_concurrency)
+
     def test_pressure_suites_share_the_library_probe_in_all(self):
         probes = ["root-eviction", "build-cache-batches", "build-cache-retention", "build-cache-vacuum"]
         commands = runner.build_commands(probes, pathlib.Path("/build"))

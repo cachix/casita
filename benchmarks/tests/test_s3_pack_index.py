@@ -4,9 +4,20 @@ from benchmarks.suites.pack import s3_index as s3_pack_index
 
 
 class S3PackIndexTests(unittest.TestCase):
+    def test_import_root_must_match_across_concurrency_and_pack_targets(self):
+        check = s3_pack_index.check_import_root
+        root = check("import-root directory:abc\npack-count 1", None)
+        self.assertEqual(root, "directory:abc")
+        self.assertEqual(check("import-root directory:abc", root), root)
+        for text in ("", "import-root ", "import-root directory:def",
+                     "import-root a\nimport-root b"):
+            with self.subTest(text=text), self.assertRaises(s3_pack_index.bench.BenchmarkError):
+                check(text, root)
+
     def test_metrics_require_state_seeded_cold_and_warm_hits(self):
         text = (
             "pack-count 3\nimport-pin-gets 1\nimport-pin-puts 12\n"
+            "import-wall-nanos 4000000\nimport-pin-put-bytes 1234\n"
             "cold-wall-nanos 20\ncold-command-nanos 24\n"
             "cold-first-snapshot-nanos 4\ncold-repeat-snapshot-nanos 2\n"
             "cold-payload-open-nanos 12\n"
@@ -63,6 +74,12 @@ class S3PackIndexTests(unittest.TestCase):
             "warm-repeat-snapshot-wal-manifest-put-requests 0\n"
         )
         metrics = s3_pack_index.parse_metrics(text)
+        legacy = text.replace("import-wall-nanos 4000000\nimport-pin-put-bytes 1234\n", "")
+        self.assertEqual(s3_pack_index.parse_metrics(legacy, allow_legacy=True)["import_pin_puts"], 12)
+        with self.assertRaises(s3_pack_index.bench.BenchmarkError):
+            s3_pack_index.parse_metrics(legacy)
+        with self.assertRaises(s3_pack_index.bench.BenchmarkError):
+            s3_pack_index.parse_metrics(legacy + "import-wall-nanos 1234\n", allow_legacy=True)
         self.assertEqual(metrics["pack_count"], 3)
         self.assertEqual(metrics["warm_index_hits"], 1)
         checks = s3_pack_index.request_budget_checks(metrics)
@@ -81,6 +98,8 @@ class S3PackIndexTests(unittest.TestCase):
         invalid = (
             ("import-pin-puts 12", "import-pin-puts 0"),
             ("import-pin-gets 1", ""),
+            ("import-pin-put-bytes 1234", "import-pin-put-bytes 0"),
+            ("import-wall-nanos 4000000", ""),
             ("warm-footer-range-requests 0", "warm-footer-range-requests 1"),
             ("warm-list-requests 0", "warm-list-requests 1"),
             ("warm-index-pointer-requests 0", "warm-index-pointer-requests 1"),
@@ -96,6 +115,8 @@ class S3PackIndexTests(unittest.TestCase):
             "pack_count": 4,
             "import_pin_gets": 2,
             "import_pin_puts": 14,
+            "import_pin_put_bytes": 2048,
+            "import_wall_nanos": 40_000_000,
             "cold_wall_nanos": 20_000_000,
             "warm_wall_nanos": 10_000_000,
             "warm_command_nanos": 13_000_000,
@@ -159,11 +180,18 @@ class S3PackIndexTests(unittest.TestCase):
         samples = [
             {
                 "files": 32,
+                "file_kib": 8,
                 "target_mib": 16,
                 "metrics": metrics,
                 "budget_checks": checks,
             }
         ]
+        old = dict(samples[0])
+        del old["file_kib"]
+        legacy_report = s3_pack_index.render_report({"configuration": {"file_kib": 8}, "samples": [old]})
+        self.assertIn("| 32 | 8 KiB | 16 MiB | default | 2 | 14 |", legacy_report)
+        samples.append(dict(samples[0], file_concurrency=64, metrics=dict(metrics, import_pin_puts=5)))
+        samples.append(dict(samples[0], file_kib=128, metrics=dict(metrics, import_pin_puts=30)))
         report = s3_pack_index.render_report(
             {
                 "budgets": budgets,
@@ -172,16 +200,18 @@ class S3PackIndexTests(unittest.TestCase):
             }
         )
         self.assertIn(
-            "| 32 | 16 MiB | 1 | 4 | inline | 0.0200 s | 0.0100 s | 2.00x | 0.0130 s | 0.0030 s | 0.0020 s | 0.0080 s | 0.0070 s | 0 | 0 |",
+            "| 32 | 8 KiB | 16 MiB | default | 1 | 4 | inline | 0.0200 s | 0.0100 s | 2.00x | 0.0130 s | 0.0030 s | 0.0020 s | 0.0080 s | 0.0070 s | 0 | 0 |",
             report,
         )
         self.assertIn(
-            "| 32 | 16 MiB | 32 | 4.0 KiB | 1 | 4 | 4.2 KiB | 7.000 ms | 2.000 ms | 1.000 ms | 4.5 KiB | 0.500 ms | 0.250 ms | 0.300 ms | 0.200 ms |",
+            "| 32 | 8 KiB | 16 MiB | default | 32 | 4.0 KiB | 1 | 4 | 4.2 KiB | 7.000 ms | 2.000 ms | 1.000 ms | 4.5 KiB | 0.500 ms | 0.250 ms | 0.300 ms | 0.200 ms |",
             report,
         )
-        self.assertIn("| 32 | 16 MiB | 2 | 14 |", report)
+        self.assertIn("| 32 | 8 KiB | 16 MiB | default | 2 | 14 | 2.0 KiB | 0.0400 s |", report)
+        self.assertIn("| 32 | 8 KiB | 16 MiB | 64 | 2 | 5 | 2.0 KiB | 0.0400 s |", report)
+        self.assertIn("| 32 | 128 KiB | 16 MiB | default | 2 | 30 |", report)
         self.assertIn("Overall status: **passed**", report)
-        self.assertIn("| 32 | 16 MiB | 3 | 0 | 1 | 2 | 1 | 1 |", report)
+        self.assertIn("| 32 | 8 KiB | 16 MiB | default | 3 | 0 | 1 | 2 | 1 | 1 |", report)
 
     def test_sharded_open_has_one_map_get_and_one_more_total_request(self):
         metrics = {

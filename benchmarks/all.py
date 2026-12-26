@@ -124,7 +124,10 @@ SMOKE = {
     "catalog-index": ["--entries", "65536", "--lookups", "10000", "--manifest-percents", "0,100"],
     "pack-gc": ["--targets-mib", "1", "--dead-percent", "10,100"],
     "s3-pack": ["--profile", "smoke", "--targets-mib", "1", "--cache-mib", "0,1"],
-    "s3-pack-index": ["--files", "128", "--targets-mib", "1"],
+    "s3-pack-index": [
+        "--files", "64", "--targets-mib", "1,16", "--file-kib", "8,127,128,129,1024",
+        "--file-concurrency", "1,16,32,64",
+    ],
     "s3-pack-gc": ["--targets-mib", "1", "--dead-percent", "10,100"],
     "s3-path-transfer": ["--depths", "0,4", "--subtree-files", "1,64", "--cache-mib", "0,64", "--rtt-ms", "0,20", "--transports", "direct-s3,atomic-rpc", "--max-rpc-requests", "5"],
     "collection-phases": ["--profile", "smoke"],
