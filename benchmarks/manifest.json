@@ -1853,7 +1853,12 @@
       "title": "RustFS/s3wal import pin batching and persistent catalog reopen",
       "kind": "module",
       "target": "benchmarks.suites.pack.s3_index",
-      "boundaries": {"file_concurrency": [1, 8, 15, 16, 17, 32, 63, 64, 65, 128], "files": [128, 512]},
+      "boundaries": {
+        "file_concurrency": [1, 8, 15, 16, 17, 32, 63, 64, 65, 128],
+        "files": [64, 128, 512],
+        "file_kib": [8, 127, 128, 129, 1024],
+        "targets_mib": [1, 16]
+      },
       "profiles": [
         "custom"
       ],

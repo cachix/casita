@@ -291,10 +291,14 @@ def catalog_layout(samples: Sequence[dict[str, int]]) -> str:
 
 
 def render_report(result: dict[str, object]) -> str:
-    grouped: dict[tuple[int, int, int], list[dict[str, int]]] = {}
-    process_grouped: dict[tuple[int, int, int], list[dict[str, object]]] = {}
+    grouped: dict[tuple[int, int, int, int], list[dict[str, int]]] = {}
+    process_grouped: dict[tuple[int, int, int, int], list[dict[str, object]]] = {}
+    legacy_size = result.get("configuration", {}).get("file_kib")
     for sample in result["samples"]:
-        key = (int(sample["files"]), int(sample["target_mib"]), sample.get("file_concurrency") or 0)
+        key = (
+            sample["files"], sample.get("file_kib", legacy_size), sample["target_mib"],
+            sample.get("file_concurrency") or 0,
+        )
         grouped.setdefault(key, []).append(sample["metrics"])
         process_grouped.setdefault(key, []).append(sample)
     lines = [
@@ -302,10 +306,10 @@ def render_report(result: dict[str, object]) -> str:
         "",
         "Each sample imports into a fresh RustFS bucket through s3wal, deletes the advisory payload pointer, then measures cold and warm state-seeded repository opens. It also times the first complete state snapshot and one unchanged cached snapshot.",
         "",
-        "| Files | Target | File concurrency | n | Packs | Base | Cold open | Warm open | Open speedup | Warm open+snapshot | First snapshot | Cached snapshot | Warm payload | Warm s3wal | Cold footer GETs | Warm footer GETs | Footer bytes | Catalog bytes | Hash | Decode |",
-        "|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Files | File size | Target | File concurrency | n | Packs | Base | Cold open | Warm open | Open speedup | Warm open+snapshot | First snapshot | Cached snapshot | Warm payload | Warm s3wal | Cold footer GETs | Warm footer GETs | Footer bytes | Catalog bytes | Hash | Decode |",
+        "|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
-    for (files, target, concurrency), samples in sorted(grouped.items()):
+    for (files, file_kib, target, concurrency), samples in sorted(grouped.items()):
         cold = [sample["cold_wall_nanos"] / 1_000_000_000 for sample in samples]
         warm = [sample["warm_wall_nanos"] / 1_000_000_000 for sample in samples]
         cold_median = statistics.median(cold)
@@ -321,7 +325,7 @@ def render_report(result: dict[str, object]) -> str:
         warm_first_snapshot = median("warm_first_snapshot_nanos") / 1_000_000_000
         warm_repeat_snapshot = median("warm_repeat_snapshot_nanos") / 1_000_000_000
         lines.append(
-            f"| {files} | {target} MiB | {concurrency or 'default'} | {len(samples)} | {median('pack_count'):g} | "
+            f"| {files} | {file_kib} KiB | {target} MiB | {concurrency or 'default'} | {len(samples)} | {median('pack_count'):g} | "
             f"{catalog_layout(samples)} | "
             f"{cold_median:.4f} s | {warm_median:.4f} s | {speedup:.2f}x | "
             f"{warm_command:.4f} s | {warm_first_snapshot:.4f} s | "
@@ -341,11 +345,11 @@ def render_report(result: dict[str, object]) -> str:
             "",
             "Median object-store calls to online-pins-v1 during the seed import, excluding SDK retries and subsequent reopen work.",
             "",
-            "| Files | Target | File concurrency | Pin GETs | Conditional PUT attempts | Pin PUT bytes | Import time |",
-            "|---:|---:|---:|---:|---:|---:|---:|",
+            "| Files | File size | Target | File concurrency | Pin GETs | Conditional PUT attempts | Pin PUT bytes | Import time |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
-    for (files, target, concurrency), samples in sorted(grouped.items()):
+    for (files, file_kib, target, concurrency), samples in sorted(grouped.items()):
         gets = statistics.median(sample["import_pin_gets"] for sample in samples)
         puts = statistics.median(sample["import_pin_puts"] for sample in samples)
         written = elapsed = "n/a"
@@ -354,7 +358,7 @@ def render_report(result: dict[str, object]) -> str:
             seconds = statistics.median(sample["import_wall_nanos"] for sample in samples) / 1e9
             elapsed = f"{seconds:.4f} s"
         lines.append(
-            f"| {files} | {target} MiB | {concurrency or 'default'} | {gets:g} | {puts:g} | "
+            f"| {files} | {file_kib} KiB | {target} MiB | {concurrency or 'default'} | {gets:g} | {puts:g} | "
             f"{written} | {elapsed} |"
         )
 
@@ -365,13 +369,13 @@ def render_report(result: dict[str, object]) -> str:
             "",
             "This includes fixture import plus cold and warm opens; the narrower open timings above come from inside the helper.",
             "",
-            "| Files | Target | File concurrency | Median process wall | Median peak RSS |",
-            "|---:|---:|---:|---:|---:|",
+            "| Files | File size | Target | File concurrency | Median process wall | Median peak RSS |",
+            "|---:|---:|---:|---:|---:|---:|",
         ]
     )
-    for (files, target, concurrency), samples in sorted(process_grouped.items()):
+    for (files, file_kib, target, concurrency), samples in sorted(process_grouped.items()):
         lines.append(
-            f"| {files} | {target} MiB | {concurrency or 'default'} | "
+            f"| {files} | {file_kib} KiB | {target} MiB | {concurrency or 'default'} | "
             f"{statistics.median(float(sample.get('process_wall_seconds', 0)) for sample in samples):.4f} s | "
             f"{bench.human_bytes(int(statistics.median(float(sample.get('max_rss_bytes', 0)) for sample in samples)))} |"
         )
@@ -384,16 +388,16 @@ def render_report(result: dict[str, object]) -> str:
             "",
             "Writer open includes s3wal's initial manifest GET. Fragment GET measures transfer time. Fragment parsing and state decoding are measured separately.",
             "",
-            "| Files | Target | File concurrency | Objects | State bytes | Tail deltas | Fragment records | Record bytes | s3wal open | Writer/manifest | Fragment GET | Fragment bytes | Fragment parse | State decode | First refresh | Cached refresh |",
-            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Files | File size | Target | File concurrency | Objects | State bytes | Tail deltas | Fragment records | Record bytes | s3wal open | Writer/manifest | Fragment GET | Fragment bytes | Fragment parse | State decode | First refresh | Cached refresh |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
-    for (files, target, concurrency), samples in sorted(grouped.items()):
+    for (files, file_kib, target, concurrency), samples in sorted(grouped.items()):
         def median(name: str) -> float:
             return statistics.median(sample[name] for sample in samples)
 
         lines.append(
-            f"| {files} | {target} MiB | {concurrency or 'default'} | {median('warm_open_wal_checkpoint_objects'):g} | "
+            f"| {files} | {file_kib} KiB | {target} MiB | {concurrency or 'default'} | {median('warm_open_wal_checkpoint_objects'):g} | "
             f"{bench.human_bytes(int(median('warm_open_wal_checkpoint_bytes')))} | "
             f"{median('warm_open_wal_tail_deltas'):g} | "
             f"{median('warm_open_wal_fragment_records'):g} | "
@@ -414,11 +418,11 @@ def render_report(result: dict[str, object]) -> str:
             "",
             "Counts include the payload catalog and s3wal. Writer open's initial manifest GET is explicit. Each unchanged snapshot uses one manifest HEAD.",
             "",
-            "| Files | Target | File concurrency | Warm open | Payload | s3wal manifest | s3wal fragment | First snapshot | Cached snapshot |",
-            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Files | File size | Target | File concurrency | Warm open | Payload | s3wal manifest | s3wal fragment | First snapshot | Cached snapshot |",
+            "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
-    for (files, target, concurrency), samples in sorted(grouped.items()):
+    for (files, file_kib, target, concurrency), samples in sorted(grouped.items()):
         ledgers = [request_ledger(sample) for sample in samples]
 
         def ledger_median(phase: str, name: str) -> float:
@@ -447,7 +451,7 @@ def render_report(result: dict[str, object]) -> str:
             for name in ("wal_fragment_get", "wal_fragment_put")
         )
         lines.append(
-            f"| {files} | {target} MiB | {concurrency or 'default'} | {ledger_median('warm_open', 'total'):g} | "
+            f"| {files} | {file_kib} KiB | {target} MiB | {concurrency or 'default'} | {ledger_median('warm_open', 'total'):g} | "
             f"{payload:g} | {wal_manifest:g} | {wal_fragment:g} | "
             f"{ledger_median('warm_first_snapshot', 'total'):g} | "
             f"{ledger_median('warm_repeat_snapshot', 'total'):g} |"
@@ -494,7 +498,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--file-concurrency", type=pack_gc.unique_positive_csv,
         help="comma-separated limits for concurrent file ingestion (default: repository setting)",
     )
-    parser.add_argument("--file-kib", type=int, default=8)
+    parser.add_argument(
+        "--file-kib", type=pack_gc.unique_positive_csv, default=[8],
+        help="comma-separated sizes of individual input files in KiB",
+    )
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument(
         "--helper", type=pathlib.Path, default=pathlib.Path("target/release/examples/pack_index_rustfs")
@@ -511,8 +518,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     limits = args.file_concurrency or [None]
     targets = pack_gc.unique_positive_csv(args.targets_mib)
     file_counts = pack_gc.unique_positive_csv(args.files)
-    if min(args.file_kib, args.repetitions) < 1:
-        raise SystemExit("--file-kib and --repetitions must be positive")
+    if args.repetitions < 1:
+        raise SystemExit("--repetitions must be positive")
     budgets = entrypoint_budgets("s3-pack-index")
     if not args.no_build:
         subprocess.run(
@@ -533,37 +540,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     output = args.output or pathlib.Path("benchmarks/results") / f"s3-pack-index-{timestamp}.json"
     report = args.report or output.with_suffix(".md")
-    sources: dict[int, pathlib.Path] = {}
-    for files in file_counts:
-        source = work / f"source-{files}"
-        pack_gc.generate_files(source, files, args.file_kib * 1024)
-        sources[files] = source
     rustfs = Rustfs(work / "rustfs")
     samples: list[dict[str, object]] = []
     try:
-        total = len(file_counts) * len(targets) * len(limits) * args.repetitions
+        total = len(file_counts) * len(args.file_kib) * len(targets) * len(limits) * args.repetitions
         index = 0
-        for files in file_counts:
+        for files, file_kib in itertools.product(file_counts, args.file_kib):
+            source = work / f"source-{files}-{file_kib}"
+            pack_gc.generate_files(source, files, file_kib * 1024)
+            # Changing either the file size or count changes the expected root.
             root = None
             cases = itertools.product(targets, range(1, args.repetitions + 1), limits)
             for target, repetition, limit in cases:
                 index += 1
                 print(
-                    f"[{index}/{total}] files={files} target={target}MiB "
+                    f"[{index}/{total}] files={files} size={file_kib}KiB target={target}MiB "
                     f"concurrency={limit or 'default'} repetition={repetition}",
                     flush=True,
                 )
                 writer = f"bench-{files}-{target}-{repetition}-{time.time_ns()}"
                 helper_command = [
                     str(args.helper),
-                    str(sources[files]),
+                    str(source),
                     str(target * MIB),
                     writer,
                     rustfs.endpoint,
                 ]
                 if limit is not None:
                     helper_command.append(str(limit))
-                stem = f"helper-{files}-{target}-{limit or 'default'}-{repetition}"
+                stem = f"helper-{files}-{file_kib}-{target}-{limit or 'default'}-{repetition}"
                 stdout = work / f"{stem}.stdout"
                 stderr = work / f"{stem}.stderr"
                 process_metrics = bench.measured_command(
@@ -578,6 +583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 samples.append(
                     {
                         "files": files,
+                        "file_kib": file_kib,
                         "file_concurrency": limit,
                         "import_root": root,
                         "target_mib": target,
@@ -592,7 +598,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     }
                 )
         result: dict[str, object] = {
-            "result_schema": "casita.s3-pack-index.v8",
+            "result_schema": "casita.s3-pack-index.v9",
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "configuration": {
                 "endpoint": rustfs.endpoint,

@@ -1753,18 +1753,28 @@ objects. Peak RSS covers the entire helper process, including both reopens.
 
 Use `--file-concurrency` to vary how many files can reach the same staging
 pin together. Omitting it keeps the repository default (currently 16).
-Each size must produce the same root across all limits, repetitions and pack
-targets. Every run also verifies the closure after both reopens. Run
-`benchmark all --suites s3-pack-index --profile smoke` for the serial, 16-file
-and 64-file cases. To reproduce the full concurrency sweep, run
+Use `--file-kib` to vary individual file sizes. With the default 256 KiB
+average chunk size, inputs smaller than 128 KiB take the single-chunk fast
+path. Inputs of 128 KiB or more enter the streaming chunker and can still
+produce one chunk. The 1 MiB case exercises multiple chunks per file.
+
+Each combination of file count and file size must produce the same root
+across all concurrency limits, repetitions and pack targets. Every run also
+verifies the closure after both reopens. The smoke profile in `benchmark all`
+imports 64 files at each size with concurrency 1, 16, 32 and 64. It checks
+both a 1 MiB pack target and the remote default of 16 MiB.
 
 ```sh
+benchmark all --suites s3-pack-index --profile smoke --repetitions 1
 benchmark run s3-pack-index --files 128,512 --file-kib 8 --targets-mib 1 \
   --file-concurrency 1,8,15,16,17,32,63,64,65,128 --repetitions 3
+benchmark run s3-pack-index --files 128 --file-kib 8,127,128,129,1024 \
+  --targets-mib 1,16 --file-concurrency 16,32,64 --repetitions 3
 ```
 
 See [file concurrency and staging PUTs](pin-ledger-protocol.md#file-concurrency-and-staging-puts)
-for the request counts and memory tradeoff.
+for the small-file results and [S3 imports by file size](reports/2026-12-26-s3-import-pins/README.md)
+for the memory tradeoff at both pack targets.
 
 The helper times repository open and an open-plus-first-snapshot operation,
 including s3wal state recovery. It separately reports the state-first s3wal and

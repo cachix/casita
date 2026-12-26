@@ -226,10 +226,12 @@ cold and warm reopens.
 | 65 | 12 | 27 | 808,608 | 62.3 MiB |
 | 128 | 11 | 24 | 806,814 | 79.6 MiB |
 
-For similar small files, try `--filesystem-concurrency 32` when memory is
-tight or `--filesystem-concurrency 64` to reduce requests further. Going from
-64 to 128 saved three more PUTs at a cost of about 16 MiB of additional peak
-RSS. Larger files and other backends need their own measurements.
+For similar small files, try `--filesystem-concurrency 32` first. Going
+from 64 to 128 saved three more PUTs at a cost of about 16 MiB of
+additional peak RSS. The [file size sweep](reports/2026-12-26-s3-import-pins/README.md)
+supports keeping the default at 16. For 1 MiB files and the default
+16 MiB pack target, going from 16 to 64 saved 24 pin PUTs but increased
+peak RSS by about 126 MiB.
 
 These runs used a debug helper on a busy host with the production code from
 `5bb91fb0`. Scheduling affects batch sizes. At 16 concurrent files the three
