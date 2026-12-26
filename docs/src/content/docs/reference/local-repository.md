@@ -188,9 +188,22 @@ bookkeeping space for ownership transitions while capacity is available.
 
 Before a local `MutationSession` registers its staging pin, Casita samples disk
 usage. At the default 80% threshold it attempts nonblocking collection. If
-usage remains at or above 75%, it releases least recently used evictable roots
-and vacuums after each release. Permanent roots remain. Completed pressure
-passes have a 60-second cooldown shared through a repository stamp file.
+usage remains at or above 75%, Casita scans the retention policies and named
+roots once, in name order. It skips the root scan when there are no policies.
+Casita releases the least recently used evictable root first. After each
+successful batch it vacuums and checks disk usage again. It stops below
+75% usage or when no candidates remain.
+
+The batch sizes normally double up to 256 roots, subject to the repository's
+root change limit. At or above 80% usage Casita combines the next two
+steps when both fit. With the default limit and sustained pressure this
+gives batches of 1, 6, 24, 96, 128 and then 256 roots. If usage falls to
+79% after the batch of six, the next batch contains eight roots. Combining
+steps reduces the number of vacuums but can release more names before
+Casita observes recovery. A concurrent touch, replacement or policy
+change skips that candidate for this pass.
+Permanent roots remain. Completed pressure passes have a 60-second cooldown
+shared through a repository stamp file.
 `Busy` admits the mutation and leaves the attempt pending for a later session.
 Callers may still run `gc`, invoke `collect()` directly, or schedule
 `DiskPressurePolicy::probe_and_collect`. On a filesystem with nonzero reported

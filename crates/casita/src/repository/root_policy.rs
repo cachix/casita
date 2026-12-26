@@ -1,6 +1,7 @@
 //! Opt-in retention policy for local named roots.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap};
 use std::future::Future;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,8 +13,8 @@ use crate::metadata::{MetadataChange, MetadataCheck, MetadataKey, MetadataMutati
 use crate::{NamespaceId, RootName};
 
 use super::{
-    BlobGc, BlobStore, ConditionalPublishResult, MetadataError, MetadataStore, ObjectKey,
-    Repository, RepositoryError, RootChange, RootExpectation, mutation::ClosurePublication,
+    BlobGc, BlobStore, CollectionPhase, ConditionalPublishResult, MetadataError, MetadataStore,
+    ObjectKey, Repository, RepositoryError, RootBatch,
 };
 
 /// Whether disk-pressure collection may release a named root.
@@ -113,20 +114,12 @@ where
                 .root(name)
                 .await?
                 .ok_or_else(|| RepositoryError::Absent(format!("root {name}")))?;
-            let key = policy_key(name);
-            let change = match retention {
-                RootRetention::Permanent => MetadataChange::Delete { key },
-                RootRetention::Evictable => MetadataChange::Set {
-                    key,
-                    value: policy_value(),
-                },
-            };
             let mutation = MetadataMutation::with_metadata(
                 vec![MetadataCheck::Root {
                     name: name.clone(),
                     expected: Some(target),
                 }],
-                vec![change],
+                vec![policy_change(name, retention)],
             )?;
             match self.state.commit(&snapshot.revision(), mutation).await {
                 Ok(_) => return Ok(()),
@@ -201,24 +194,15 @@ where
         if retention.is_some() && !self.state.supports_root_retention() {
             return Err(MetadataError::UnsupportedMetadata.into());
         }
-        let metadata = retention
-            .map(|retention| {
-                MetadataMutation::with_metadata(Vec::new(), vec![policy_change(&name, retention)])
-            })
-            .transpose()?;
+        let mut batch = RootBatch::new();
+        batch.expect(name.clone(), expected);
+        match retention {
+            Some(retention) => batch.set_with_retention(name, target, retention),
+            None => batch.set(name, target),
+        };
         self.mutation_session()
             .await?
-            .publish_inner_with_metadata(
-                Vec::new(),
-                vec![RootExpectation {
-                    name: name.clone(),
-                    target: expected,
-                }],
-                vec![RootChange::Set { name, target }],
-                None,
-                ClosurePublication::default(),
-                metadata,
-            )
+            .publish_root_batch(Vec::new(), batch)
             .await
     }
 
@@ -237,17 +221,27 @@ where
         let _hold = self
             .retention_hold_for(&BTreeSet::from([target.clone()]))
             .await?;
-        let policy = policy_change(&name, retention);
+        let mut batch = RootBatch::new();
+        batch.set_with_retention(name, target, retention);
         self.mutation_session()
             .await?
-            .publish_with_metadata(
-                Vec::new(),
-                Vec::new(),
-                vec![MetadataChange::SetRoot { name, target }, policy],
-            )
+            .publish_root_batch(Vec::new(), batch)
             .await?;
         Ok(())
     }
+}
+
+// Always give a single large artifact a chance to resolve pressure alone.
+const MAX_EVICTION_BATCH: usize = 256;
+
+// Order by last use, then canonical name. Keep the exact target and policy
+// bytes from selection to guard against a concurrent repoint or touch.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Candidate {
+    used: u64,
+    name: RootName,
+    target: ObjectKey,
+    policy: Bytes,
 }
 
 impl<PS, SS> Repository<PS, SS>
@@ -276,72 +270,196 @@ where
         if !self.state.supports_root_retention() {
             return Ok(0);
         }
+        let limit = MAX_EVICTION_BATCH.min(self.limits.max_root_changes);
+        if limit == 0
+            || !probe()
+                .await?
+                .used_percent_at_least(PRESSURE_RECOVERY_USED_PERCENT)
+        {
+            return Ok(0);
+        }
+
+        let scan = CollectionPhase::new("pressure_candidates");
+        let mut candidates = self.eviction_candidates().await?;
+        drop(scan);
+        let mut step = 1;
+        let mut batch_size = step;
         let mut released = 0;
-        loop {
+        while !candidates.is_empty() {
+            let release = CollectionPhase::new("pressure_release");
+            let mut batch = Vec::with_capacity(batch_size);
+            while batch.len() < batch_size
+                && let Some(Reverse(candidate)) = candidates.pop()
+            {
+                batch.push(candidate);
+            }
+            let removed = self.evict_batch(batch).await?;
+            drop(release);
+            if removed == 0 {
+                continue;
+            }
+            released += removed;
+            tracing::info!(removed, released, "evicted roots under disk pressure");
+            let vacuum = CollectionPhase::new("pressure_vacuum");
+            self.try_vacuum().await?;
+            drop(vacuum);
             let usage = probe().await?;
             if !usage.used_percent_at_least(PRESSURE_RECOVERY_USED_PERCENT) {
-                return Ok(released);
+                break;
             }
-            let Some(name) = self.evict_next_root().await? else {
-                return Ok(released);
-            };
-            released += 1;
-            tracing::info!(root = %name, "evicted root under disk pressure");
-            self.try_vacuum().await?;
+
+            // At or above the collection threshold, combine consecutive
+            // doubling steps if both fit. At the default cap this combines
+            // 2+4, 8+16 and 32+64, then returns to 128 and 256. Keeping the
+            // original boundaries lets a falling disk reading resume the
+            // smaller steps immediately after any combined batch.
+            step = (step * 2).min(limit);
+            batch_size = step;
+            if usage.used_percent_at_least(crate::collection::DEFAULT_DISK_PRESSURE_USED_PERCENT)
+                && step * 3 <= limit
+            {
+                step *= 2;
+                batch_size += step;
+            }
         }
+        Ok(released)
     }
 
-    /// Release one oldest evictable root with a revision check. Returns `None`
-    /// when no eligible root remains. Kept separate from the disk probe so
-    /// correctness tests can exercise selection without filling a filesystem.
-    pub(crate) async fn evict_next_root(&self) -> Result<Option<RootName>, RepositoryError> {
-        if !self.state.supports_root_retention() {
-            return Ok(None);
-        }
+    // Scan once per pressure pass. Heap construction is linear and only the
+    // candidates we actually need pay for ordering. Release the read snapshot
+    // before any writes or vacuum so it cannot hold back WAL reclamation.
+    async fn eviction_candidates(&self) -> Result<BinaryHeap<Reverse<Candidate>>, RepositoryError> {
+        let snapshot = self.state.snapshot().await?;
+        let prefix = MetadataKey::new(
+            NamespaceId::try_from(POLICY_NAMESPACE).expect("valid internal namespace"),
+            Bytes::new(),
+        );
+        // Both indexes use canonical name byte order. Merge them without
+        // point reads or a second in-memory index. With no policies the
+        // lazy root stream is never polled.
+        let mut roots = snapshot.roots();
+        let mut root: Option<crate::RootRecord> = None;
+        let mut after: Option<Bytes> = None;
+        let mut candidates = Vec::new();
         loop {
-            let snapshot = self.state.snapshot().await?;
-            let roots = snapshot.roots().try_collect::<Vec<_>>().await?;
-            let mut candidates = Vec::new();
-            for batch in roots.chunks(1024) {
-                let keys = batch
-                    .iter()
-                    .map(|root| policy_key(root.name()))
-                    .collect::<Vec<_>>();
-                let values = snapshot.get(&keys).await?;
-                for (root, value) in batch.iter().zip(values) {
-                    if let Some(value) = value
-                        && let Some(used) = last_use(&value)
-                    {
-                        candidates.push((used, root.name().clone(), root.target().clone(), value));
+            // scan returns one extra record for pagination. Consume it too.
+            let page = snapshot
+                .scan(
+                    &prefix,
+                    after.as_deref(),
+                    crate::metadata::records::MAX_PAGE - 1,
+                )
+                .await?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.key.key.clone());
+            for record in page {
+                let Some(used) = last_use(&record.value) else {
+                    continue;
+                };
+                let name = record.key.key.as_ref();
+                while root
+                    .as_ref()
+                    .is_none_or(|r| r.name().as_str().as_bytes() < name)
+                {
+                    root = roots.try_next().await?;
+                    if root.is_none() {
+                        return Ok(BinaryHeap::from(candidates));
                     }
                 }
+                if let Some(r) = &root
+                    && r.name().as_str().as_bytes() == name
+                {
+                    candidates.push(Reverse(Candidate {
+                        used,
+                        name: r.name().clone(),
+                        target: r.target().clone(),
+                        policy: record.value,
+                    }));
+                }
             }
-            candidates.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-            let Some((_, name, target, value)) = candidates.into_iter().next() else {
-                return Ok(None);
-            };
-            let key = policy_key(&name);
-            let mutation = MetadataMutation::with_metadata(
-                vec![
-                    MetadataCheck::Root {
-                        name: name.clone(),
-                        expected: Some(target),
-                    },
-                    MetadataCheck::Record {
-                        key: key.clone(),
-                        expected: Some(value),
-                    },
-                ],
-                vec![
-                    MetadataChange::RemoveRoot { name: name.clone() },
-                    MetadataChange::Delete { key },
-                ],
-            )?;
-            match self.state.commit(&snapshot.revision(), mutation).await {
-                Ok(_) => return Ok(Some(name)),
-                Err(MetadataError::StaleRevision { .. }) => continue,
+        }
+        Ok(BinaryHeap::from(candidates))
+    }
+
+    async fn evict_batch(&self, mut batch: Vec<Candidate>) -> Result<usize, RepositoryError> {
+        while !batch.is_empty() {
+            let mut checks = Vec::with_capacity(batch.len() * 2);
+            let mut changes = Vec::with_capacity(batch.len());
+            for candidate in &batch {
+                checks.push(MetadataCheck::Root {
+                    name: candidate.name.clone(),
+                    expected: Some(candidate.target.clone()),
+                });
+                checks.push(MetadataCheck::Record {
+                    key: policy_key(&candidate.name),
+                    expected: Some(candidate.policy.clone()),
+                });
+                // Retention-aware stores delete the policy with its root.
+                changes.push(MetadataChange::RemoveRoot {
+                    name: candidate.name.clone(),
+                });
+            }
+            let mutation = MetadataMutation::with_metadata(checks, changes)?;
+            match self.state.commit_checked(mutation).await {
+                Ok(result) => return Ok(result.roots_changed),
+                // Both checks refer to the same candidate. Leave a changed
+                // name for the next pressure pass and retry the others.
+                Err(MetadataError::CheckFailed { index }) if index / 2 < batch.len() => {
+                    batch.swap_remove(index / 2);
+                    // A writer may have touched an entire build at once.
+                    // Discard all stale policies in one read instead of
+                    // submitting a failing transaction per sibling. The
+                    // remaining comparisons still run under the write lock.
+                    if !batch.is_empty() {
+                        let keys = batch
+                            .iter()
+                            .map(|c| policy_key(&c.name))
+                            .collect::<Vec<_>>();
+                        let current = self.state.get_records(&keys).await?;
+                        if current.len() != batch.len() {
+                            return Err(MetadataError::Backend(format!(
+                                "get_records returned {} results for {} keys",
+                                current.len(),
+                                batch.len()
+                            ))
+                            .into());
+                        }
+                        let mut current = current.into_iter();
+                        batch.retain(|c| current.next().flatten().as_ref() == Some(&c.policy));
+                    }
+                }
                 Err(error) => return Err(error.into()),
             }
         }
+        Ok(0)
+    }
+}
+
+// Replay an explicit schedule in the standalone benchmark only. Both arms
+// use the same scan, conditional removal and vacuum. The fixture has no
+// concurrent writers, so every candidate must still match at commit.
+#[cfg(all(test, unix))]
+impl Repository<crate::ChunkedBlobStore, crate::TursoMetadataStore> {
+    pub(super) async fn measure_eviction_batches(&self, growth: &[usize]) -> Vec<(usize, u128)> {
+        let start = std::time::Instant::now();
+        let mut candidates = self.eviction_candidates().await.unwrap();
+        let mut sizes = growth
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(MAX_EVICTION_BATCH));
+        let mut released = 0;
+        let mut checkpoints = Vec::new();
+        while !candidates.is_empty() {
+            let size = sizes.next().unwrap();
+            assert!((1..=MAX_EVICTION_BATCH.min(self.limits.max_root_changes)).contains(&size));
+            let count = size.min(candidates.len());
+            let batch = (0..count).map(|_| candidates.pop().unwrap().0).collect();
+            let removed = self.evict_batch(batch).await.unwrap();
+            assert_eq!(removed, count);
+            released += removed;
+            self.try_vacuum().await.unwrap();
+            checkpoints.push((released, start.elapsed().as_nanos()));
+        }
+        checkpoints
     }
 }

@@ -740,6 +740,75 @@ Additional coverage is available through:
   pass must flush committed state the same number of times regardless of how
   much it deletes, an idle pass must not flush, and the reopened repository
   must pass `fsck`.
+- `build-cache-retention` runs on a local Casita repository without a compiler
+  or external build tool. It compares a full snapshot hold with `retain_only`
+  on three results from caches of 1,024 and 4,096 evictable names. Each build
+  has 15 distinct deterministic 4 KiB files and a directory linking them.
+  Every file and directory has a cache name. The first directory also has
+  a permanent release name. Each conditional commit checks that every new
+  name is absent and publishes 512 cache entries with their policies.
+  Timings separate publication (excluding staging), narrowing, eviction
+  under sustained simulated 75% disk usage, checkout and final vacuum.
+  The probe checks the surviving names, policies and logical object counts,
+  verifies all 45 checked-out files byte for byte after eviction and runs
+  `fsck` after reopening. Iterations alternate the order of the two holds.
+  See the [standalone release measurements](reports/2026-12-23-build-cache-retention/README.md).
+  Reproduce with `benchmark run build-cache-retention --iterations 2
+  --repetitions 3 --output benchmarks/results/build-cache-retention.json`
+  or `benchmark all --suites build-cache-retention,root-eviction --profile smoke`.
+- `build-cache-batches` holds just the three selected builds and compares
+  two fixed schedules in a test-only loop. Both start with one root, use
+  the same candidate scan, checked removals and vacuums, and cap batches at
+  256. Doubling takes 2, 4, 8, 16, 32, 64 and 128 roots before the cap.
+  Pairing takes 6, 24, 96 and 128. Each iteration reverses the order.
+  The probe drains each fresh cache and records cumulative time after each
+  vacuum. Each sample's `recovery` groups all possible recovery goals by the
+  first vacuum that could stop eviction. For a goal of 32 names, for example,
+  doubling stops at 63 and pairing stops at 127. The difference is 64
+  additional names. The model assumes recovery after a given number of
+  released names, independent of how many physical bytes were reclaimed.
+  The probe checks every batch boundary, all 45 checked-out files, the
+  surviving release and the reopened repository's integrity.
+  Run `benchmark run build-cache-batches --iterations 2 --repetitions 3
+  --output benchmarks/results/build-cache-batches.json` or
+  `benchmark all --suites build-cache-batches --profile smoke`.
+  See the [paired timings and recovery tradeoffs](reports/2026-12-24-build-cache-batches/README.md).
+- `build-cache-vacuum` profiles the same local build cache workload in a
+  separate process with collection timing enabled. Run
+  `benchmark run build-cache-vacuum --iterations 2 --repetitions 3
+  --output benchmarks/results/build-cache-vacuum.json` for both hold orders
+  or `benchmark all --suites build-cache-vacuum --profile smoke` for one.
+  Each sample's `profiles` maps case names to the pressure pass and the
+  cleanup vacuum after checkout. `pressure.scan_seconds` covers candidate
+  selection. Each item in `pressure.batches` separates root removal time
+  (`release_seconds`) from vacuum time (`seconds`). The serial `phases` and
+  `other_seconds` account for that vacuum. Database work inside pruning
+  and pack compaction inside sweeping are nested diagnostics. For concurrent
+  compactions, `busy_seconds` counts overlapping intervals once. Both windows
+  include `pin_ledger.journal_append_sync` with the number of journal syncs
+  and their summed duration inside the measured phases. Raw events remain in
+  `stdout`. The driver checks every vacuum boundary and phase, including
+  cleanup. Use `build-cache-retention`
+  for end-to-end timings without the tracing subscriber.
+  See the [Btrfs and tmpfs phase breakdown](reports/2026-12-24-build-cache-vacuum/README.md).
+- `root-eviction` measures publication separately from pressure
+  eviction and vacuum for 1 to 4,096 evictable names. It also times a pressure
+  pass over 4,096 permanent names and checks that all survive.
+  Sixteen build names share an artifact. One permanent root keeps
+  the first artifact live. Cases cover batch growth, the 256-root cap and the
+  1,024-name scan page boundary. A fixed 75% usage probe keeps pressure active
+  in those cases. A separate 202-name graph compares 79% and 80% usage.
+  The probe reports recovery once the 1st, 2nd, 8th or 32nd oldest name
+  disappears, or keeps pressure active until all 202 names disappear.
+  The `eviction_202_used80_goal32_extra_roots` metric counts names released
+  beyond 32 before the probe sees recovery. The corresponding `_vacuums`
+  metric counts collection passes. The early recovery cases include a
+  metadata lookup per disk probe. Sustained cases omit that lookup.
+  Each eviction case checks the release and vacuum counts, reopens the store, checks
+  the surviving roots, objects and policies, and runs `fsck`.
+  Reproduce with `benchmark run root-eviction --iterations 1 --repetitions 3
+  --output benchmarks/results/root-eviction.json` or
+  `benchmark all --suites root-eviction --profile smoke`.
 - `metadata-durability`: Turso commit latency from empty commits to 16384-object
   batches, with the production `fsync` against the drive-cache flush of
   `PRAGMA fullfsync`, which is what flushing every commit would cost on Apple

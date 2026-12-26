@@ -167,7 +167,7 @@ pub use crate::repository::{
     FsckRepairFinding, FsckRepairFindingKind, FsckRepairReport, FsckReport,
     LogicalCollectionOutcome, LogicalCollectionPreview, MutationSession, OwnedRetentionHold,
     Repository, RepositoryError, RepositoryErrorCategory, RepositoryProfile, RetentionHold,
-    RootExpectation, StagedObject,
+    RootBatch, RootExpectation, StagedObject,
 };
 #[cfg(feature = "native")]
 pub use crate::spill::{SpillLimits, SpillMetrics};

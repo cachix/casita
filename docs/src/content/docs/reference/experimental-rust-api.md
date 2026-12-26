@@ -143,6 +143,47 @@ resulting closure is complete and valid. Unrelated revision races can be
 retried; an observed root mismatch is returned as
 `ConditionalPublishResult::RootMismatch` without overwriting the changed name.
 
+On local and in-memory repositories, use `RootBatch` with
+`MutationSession::publish_root_batch` to commit each result's policy with
+its name and staged objects. A batch can change each name once and check
+each name once. Checks may also refer to names the batch leaves untouched.
+Use `batch.at_revision(revision)` to require an exact revision.
+
+| Operation | Effect on retention |
+| --- | --- |
+| `set` | Keeps the existing policy. A new name is permanent. |
+| `set_with_retention` with `Evictable` | Allows disk pressure to release the name and records the time of this use. |
+| `set_with_retention` with `Permanent` | Clears any eviction policy even if the target stays the same. |
+| `remove` | Deletes the name and its policy. |
+
+This example publishes both results only if the release name is still free.
+
+```rust
+# async fn example() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+use casita::experimental::{ConditionalPublishResult, Repository, RootBatch, RootRetention};
+
+let repo = Repository::memory()?;
+let session = repo.mutation_session().await?;
+let build = session.stage_blob(b"compiler output").await?;
+let release = session.stage_blob(b"release manifest").await?;
+let mut batch = RootBatch::new();
+batch.expect("releases/v1".parse()?, None);
+batch.set_with_retention(
+    "cache/build".parse()?,
+    build.record().key().clone(),
+    RootRetention::Evictable,
+);
+batch.set_with_retention(
+    "releases/v1".parse()?,
+    release.record().key().clone(),
+    RootRetention::Permanent,
+);
+let result = session.publish_root_batch(vec![build, release], batch).await?;
+assert!(matches!(result, ConditionalPublishResult::Committed(_)));
+# Ok(())
+# }
+```
+
 To retain several objects under one name, collect their keys in a
 `BTreeSet<ObjectKey>`, call `stage_linked(&keys, &[])` and publish the
 result with `publish_rooted`. An empty set keeps the name with no outgoing
@@ -183,6 +224,26 @@ A hold provides snapshot object lookups, payload opens, and closure
 verification while preventing collection from removing physical data visible
 to that snapshot. Collection can reclaim unrelated data while the hold remains
 live. Dropping the hold makes its otherwise unreferenced data collectible.
+
+For deferred checkout, look up all results on the hold and call
+`retain_only` with an array or `BTreeSet` of their object keys. Both hold
+types keep the same snapshot and protect the selected graphs before releasing the wider pin. The selection
+does not check graph completeness. Subsequent calls can remove keys from the
+selection. Read payloads only within the selected closures. Earlier streams
+keep their original protection until dropped.
+
+```rust
+# async fn example(repo: &casita::experimental::Repository<casita::experimental::MemoryBlobStore, casita::experimental::MemoryMetadataStore>, destination: &std::path::Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+let mut hold = repo.owned_retention_hold().await?;
+let name = "cache/tree".parse()?;
+if let Some(tree) = hold.snapshot().root(&name).await? {
+    hold.retain_only([tree.clone()]).await?;
+    // Keep the hold with the queued checkout, even if the name changes.
+    hold.repository().checkout(&tree, destination).await?;
+}
+# Ok(())
+# }
+```
 
 Repository helpers such as filesystem checkout and transfer source sessions
 take the required hold internally.
