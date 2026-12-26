@@ -1897,7 +1897,9 @@
       "title": "RustFS/s3wal import pin batching, catalog reopen and whole-bucket HTTP attempts",
       "boundaries": {
         "file_concurrency": [1, 8, 15, 16, 17, 32, 63, 64, 65, 128],
-        "files": [128, 512],
+        "files": [64, 128, 512],
+        "file_kib": [8, 127, 128, 129, 1024],
+        "targets_mib": [1, 16],
         "request_matrix": [
           {"files": [127, 128, 129, 512], "file_kib": [8], "targets_mib": [1, 16]},
           {"files": [128], "file_kib": [127, 128, 129, 1024], "targets_mib": [1, 16]}

@@ -224,13 +224,21 @@ bucket warm-verify GET payloads/packs 206 4
         samples = [
             {
                 "files": 32,
+                "file_kib": 8,
                 "target_mib": 16,
                 "metrics": metrics,
                 "bucket_requests": [{"phase": "import", "method": "PUT", "count": 14}],
                 "budget_checks": checks,
             }
         ]
-        samples.append(dict(samples[0], file_concurrency=64, metrics=dict(metrics, import_pin_puts=5)))
+        old = dict(samples[0])
+        del old["file_kib"]
+        legacy_report = s3_pack_index.render_report({"configuration": {"file_kib": 8}, "samples": [old]})
+        self.assertIn("| 32 | 8 KiB | 16 MiB | default | 2 | 14 |", legacy_report)
+        samples.append(dict(samples[0], file_concurrency=64, metrics=dict(metrics, import_pin_puts=5),
+                            bucket_requests=[{"phase": "import", "method": "PUT", "count": 6}]))
+        samples.append(dict(samples[0], file_kib=128, metrics=dict(metrics, import_pin_puts=30),
+                            bucket_requests=[{"phase": "import", "method": "PUT", "count": 30}]))
         report = s3_pack_index.render_report(
             {
                 "budgets": budgets,
@@ -239,18 +247,21 @@ bucket warm-verify GET payloads/packs 206 4
             }
         )
         self.assertIn(
-            "| 32 | 16 MiB | default | 1 | 4 | inline | 0.0200 s | 0.0100 s | 2.00x | 0.0130 s | 0.0030 s | 0.0020 s | 0.0080 s | 0.0070 s | 0 | 0 |",
+            "| 32 | 8 KiB | 16 MiB | default | 1 | 4 | inline | 0.0200 s | 0.0100 s | 2.00x | 0.0130 s | 0.0030 s | 0.0020 s | 0.0080 s | 0.0070 s | 0 | 0 |",
             report,
         )
         self.assertIn(
-            "| 32 | 16 MiB | default | 32 | 4.0 KiB | 1 | 4 | 4.2 KiB | 7.000 ms | 2.000 ms | 1.000 ms | 4.5 KiB | 0.500 ms | 0.250 ms | 0.300 ms | 0.200 ms |",
+            "| 32 | 8 KiB | 16 MiB | default | 32 | 4.0 KiB | 1 | 4 | 4.2 KiB | 7.000 ms | 2.000 ms | 1.000 ms | 4.5 KiB | 0.500 ms | 0.250 ms | 0.300 ms | 0.200 ms |",
             report,
         )
-        self.assertIn("| 32 | 16 MiB | default | 2 | 14 | 2.0 KiB | 0.0400 s |", report)
-        self.assertIn("| 32 | 16 MiB | 64 | 2 | 5 | 2.0 KiB | 0.0400 s |", report)
-        self.assertIn("| 32 | 16 MiB | default | import | 0 | 0 | 14 | 0 | 0 | 0 | 14 |", report)
+        self.assertIn("| 32 | 8 KiB | 16 MiB | default | 2 | 14 | 2.0 KiB | 0.0400 s |", report)
+        self.assertIn("| 32 | 8 KiB | 16 MiB | 64 | 2 | 5 | 2.0 KiB | 0.0400 s |", report)
+        self.assertIn("| 32 | 128 KiB | 16 MiB | default | 2 | 30 |", report)
+        self.assertIn("| 32 | 8 KiB | 16 MiB | default | import | 0 | 0 | 14 | 0 | 0 | 0 | 14 |", report)
+        self.assertIn("| 32 | 8 KiB | 16 MiB | 64 | import | 0 | 0 | 6 | 0 | 0 | 0 | 6 |", report)
+        self.assertIn("| 32 | 128 KiB | 16 MiB | default | import | 0 | 0 | 30 | 0 | 0 | 0 | 30 |", report)
         self.assertIn("Overall status: **passed**", report)
-        self.assertIn("| 32 | 16 MiB | default | 3 | 0 | 1 | 2 | 1 | 1 |", report)
+        self.assertIn("| 32 | 8 KiB | 16 MiB | default | 3 | 0 | 1 | 2 | 1 | 1 |", report)
 
     def test_sharded_open_has_one_map_get_and_one_more_total_request(self):
         metrics = {
