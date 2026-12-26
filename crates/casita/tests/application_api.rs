@@ -1117,3 +1117,40 @@ async fn generations_order_the_states_readers_observe() {
         assert_eq!(again.generation().unwrap(), previous);
     }
 }
+
+#[tokio::test]
+async fn retain_only_preserves_the_scope_of_existing_clones_and_open_streams() {
+    let repo = Repository::memory().unwrap();
+    let mut keys = Vec::new();
+    for id in ["selected", "other"] {
+        keys.push(
+            repo.import(casita::import::BlobImport::new(id.as_bytes(), name(id)))
+                .await
+                .unwrap(),
+        );
+    }
+    let mut reader = repo.retained_reader().await.unwrap();
+    let revision = reader.revision();
+    let full = reader.clone();
+    let selected = reader.root(&name("selected")).await.unwrap().unwrap();
+    reader.retain_only([selected.clone()]).await.unwrap();
+    assert_eq!(reader.revision(), revision);
+    repo.remove_root(&name("selected"), &keys[0]).await.unwrap();
+    repo.remove_root(&name("other"), &keys[1]).await.unwrap();
+    let mut stream = full.open(&keys[1]).await.unwrap().unwrap();
+    drop(full);
+    repo.flush().await.unwrap();
+    assert_eq!(repo.collect().await.unwrap().logical_objects, 0);
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"other");
+    drop(stream);
+    repo.flush().await.unwrap();
+    assert_eq!(repo.collect().await.unwrap().logical_objects, 1);
+    assert!(repo.object(&keys[1]).await.unwrap().is_none());
+    assert!(reader.open(&selected).await.unwrap().is_some());
+    reader.retain_only([]).await.unwrap();
+    repo.flush().await.unwrap();
+    assert_eq!(repo.collect().await.unwrap().logical_objects, 1);
+    assert_eq!(reader.revision(), revision);
+}

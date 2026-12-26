@@ -7,7 +7,7 @@ Casita collects objects that no named root or active operation needs. You can
 run collection explicitly. The standard local profile also attempts a
 nonblocking pass before a mutation when disk usage reaches 80%. If that pass
 leaves disk use at or above 75%, it releases local roots explicitly marked
-evictable, oldest used first, and vacuums after each release. Permanent roots
+evictable, oldest used first, and vacuums after each batch. Permanent roots
 are never selected. A completed pressure pass has a 60-second cooldown shared
 by local repository handles.
 

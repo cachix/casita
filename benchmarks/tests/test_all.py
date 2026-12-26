@@ -23,6 +23,15 @@ class AllSuiteTests(unittest.TestCase):
         self.assertTrue(set(options.file_concurrency).issubset(sweep))
         self.assertIsNone(s3_index.build_parser().parse_args([]).file_concurrency)
 
+    def test_pressure_suites_share_the_library_probe_in_all(self):
+        probes = ["root-eviction", "build-cache-batches", "build-cache-retention", "build-cache-vacuum"]
+        commands = runner.build_commands(probes, pathlib.Path("/build"))
+        self.assertEqual(len(commands), 1)
+        self.assertIn("--lib", commands[0])
+        for probe in probes:
+            args = runner.suite_arguments(probe, pathlib.Path("/binaries"), "smoke", 1)
+            self.assertIn("/binaries/casita-lib-test", args)
+
     def test_s3wal_checkpoint_probe_builds_and_receives_the_library_probe(self):
         commands = runner.build_commands(["s3wal-checkpoint-memory", "s3wal-checkpoint-replay", "s3wal-checkpoint-traversal",
                                          "s3wal-publication-checkpoints"],

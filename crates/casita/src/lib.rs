@@ -166,6 +166,9 @@ mod error;
 #[cfg(feature = "native")]
 mod filesystem;
 mod format;
+#[cfg(all(test, feature = "native"))]
+#[path = "../benches/bench_util/gc_timing.rs"]
+mod gc_timing;
 mod git;
 /// Import requests for built-in and experimental repository workflows.
 #[cfg(feature = "native")]

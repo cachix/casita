@@ -300,14 +300,7 @@ impl VerifiedPublication<'_> {
         );
         mutation.mark_validated_closures(self.witnesses.iter().cloned());
         for change in &self.plan.root_changes {
-            match change {
-                RootChange::Set { name, target } => {
-                    mutation.set_root(name.clone(), target.clone());
-                }
-                RootChange::Remove { name } => {
-                    mutation.remove_root(name.clone());
-                }
-            }
+            mutation.add_root_change(change.clone());
         }
         mutation
     }

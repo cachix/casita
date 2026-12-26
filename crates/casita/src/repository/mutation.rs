@@ -49,6 +49,62 @@ pub struct RootExpectation {
     pub target: Option<ObjectKey>,
 }
 
+/// Root changes and optional preconditions for one atomic publication.
+///
+/// Use [`MutationSession::publish_root_batch`] to commit this batch together
+/// with staged objects. Each name may be changed once and checked once.
+#[derive(Debug, Clone, Default)]
+pub struct RootBatch {
+    changes: Vec<RootChange>,
+    expectations: Vec<RootExpectation>,
+    policies: Vec<crate::MetadataChange>,
+    revision: Option<crate::RepositoryRevision>,
+}
+
+impl RootBatch {
+    /// Start an unconditional batch.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Require this exact repository revision, disabling stale-revision retries.
+    pub fn at_revision(&mut self, revision: crate::RepositoryRevision) -> &mut Self {
+        self.revision = Some(revision);
+        self
+    }
+
+    /// Require a matching target, or absence for `None`.
+    pub fn expect(&mut self, name: RootName, target: Option<ObjectKey>) -> &mut Self {
+        self.expectations.push(RootExpectation { name, target });
+        self
+    }
+
+    /// Set a target, preserving its policy. New names default to permanent.
+    pub fn set(&mut self, name: RootName, target: ObjectKey) -> &mut Self {
+        self.changes.push(RootChange::Set { name, target });
+        self
+    }
+
+    /// Set a target and replace its policy, even for an unchanged target.
+    /// Requires a backend with [`MetadataStore::supports_root_retention`].
+    pub fn set_with_retention(
+        &mut self,
+        name: RootName,
+        target: ObjectKey,
+        retention: RootRetention,
+    ) -> &mut Self {
+        self.policies
+            .push(root_policy::policy_change(&name, retention));
+        self.set(name, target)
+    }
+
+    /// Remove a name and its policy if present.
+    pub fn remove(&mut self, name: RootName) -> &mut Self {
+        self.changes.push(RootChange::Remove { name });
+        self
+    }
+}
+
 /// Outcome of a mutation guarded by root-value expectations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConditionalPublishResult {
@@ -256,7 +312,7 @@ where
             pin,
             protection: Arc::new(DataProtection {
                 _payload_batch: payload_batch,
-                _pin: None,
+                pin: None,
             }),
         })
     }
@@ -963,6 +1019,8 @@ where
     /// committed and [`ConditionalPublishResult::RootMismatch`] reports the
     /// first mismatch in canonical root-name order. Payloads already written
     /// while staging remain safe collectible residue.
+    ///
+    /// For per-root retention policies, use [`Self::publish_root_batch`].
     #[tracing::instrument(
         name = "repository.publish",
         skip_all,
@@ -981,6 +1039,57 @@ where
     ) -> Result<ConditionalPublishResult, RepositoryError> {
         self.publish_inner(staged, expectations, root_changes, None, BTreeSet::new())
             .await
+    }
+
+    /// Atomically publish staged objects, names and their retention policies.
+    ///
+    /// Root expectations are checked on each attempt as in
+    /// [`Self::publish_if_roots_match`]. A mismatch commits nothing.
+    /// An exact revision set with [`RootBatch::at_revision`] is checked first.
+    #[tracing::instrument(
+        name = "repository.publish",
+        skip_all,
+        fields(objects = staged.len(), root_changes = batch.changes.len(),
+            root_expectations = batch.expectations.len(), policies = batch.policies.len())
+    )]
+    pub async fn publish_root_batch(
+        &self,
+        staged: Vec<StagedObject<'_>>,
+        batch: RootBatch,
+    ) -> Result<ConditionalPublishResult, RepositoryError> {
+        if batch.changes.len() > self.repository.limits.max_root_changes {
+            return Err(RepositoryError::LimitExceeded(format!(
+                "mutation has {} root changes, limit is {}",
+                batch.changes.len(),
+                self.repository.limits.max_root_changes
+            )));
+        }
+        if !batch.policies.is_empty() && !self.repository.state.supports_root_retention() {
+            return Err(MetadataError::UnsupportedMetadata.into());
+        }
+        let mut names = BTreeSet::new();
+        for change in &batch.changes {
+            if !names.insert(change.name()) {
+                return Err(RepositoryError::InvalidInput(format!(
+                    "mutation has duplicate root change for {}",
+                    change.name()
+                )));
+            }
+        }
+        let metadata = if batch.policies.is_empty() {
+            None
+        } else {
+            Some(MetadataMutation::with_metadata(Vec::new(), batch.policies)?)
+        };
+        self.publish_inner_with_metadata(
+            staged,
+            batch.expectations,
+            batch.changes,
+            batch.revision,
+            ClosurePublication::default(),
+            metadata,
+        )
+        .await
     }
 
     /// Publish one batch whose complete filesystem closures were established

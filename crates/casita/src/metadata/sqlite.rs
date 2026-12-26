@@ -988,7 +988,7 @@ impl TursoMetadataStore {
     async fn commit_impl(
         &self,
         expected: Option<RepositoryRevision>,
-        mutation: MetadataMutation,
+        mut mutation: MetadataMutation,
     ) -> Result<CommitResult, MetadataError> {
         use crate::repository::CollectionPhase;
 
@@ -1034,13 +1034,7 @@ impl TursoMetadataStore {
                         .map_err(state_as_database)?;
 
                     let next_revision = fresh_revision(Some(actual)).map_err(state_as_database)?;
-                    let root_policy_changes = mutation
-                        .root_changes()
-                        .map(|change| match change {
-                            RootChange::Set { name, .. } => (name.clone(), true),
-                            RootChange::Remove { name } => (name.clone(), false),
-                        })
-                        .collect::<Vec<_>>();
+                    let refresh = mutation.prepare_root_policies();
                     let mut result = CommitResult {
                         revision: next_revision,
                         objects_inserted: 0,
@@ -1116,7 +1110,7 @@ impl TursoMetadataStore {
                     apply_metadata_tx(&transaction, mutation.records)
                         .await
                         .map_err(state_as_database)?;
-                    refresh_root_policies_tx(&transaction, root_policy_changes)
+                    refresh_root_policies_tx(&transaction, refresh)
                         .await
                         .map_err(state_as_database)?;
                     transaction
@@ -1939,18 +1933,9 @@ async fn apply_metadata_tx(
 
 async fn refresh_root_policies_tx(
     transaction: &Transaction<'_>,
-    changes: Vec<(RootName, bool)>,
+    keys: Vec<MetadataKey>,
 ) -> Result<(), MetadataError> {
-    for (name, set) in changes {
-        let key = crate::repository::root_policy::policy_key(&name);
-        if !set {
-            transaction
-                .prepare_cached("DELETE FROM metadata_records WHERE namespace = ?1 AND key = ?2")
-                .await?
-                .execute(params![key.namespace.as_str(), key.key.as_ref()])
-                .await?;
-            continue;
-        }
+    for key in keys {
         let mut statement = transaction
             .prepare_cached("SELECT value FROM metadata_records WHERE namespace = ?1 AND key = ?2")
             .await?;

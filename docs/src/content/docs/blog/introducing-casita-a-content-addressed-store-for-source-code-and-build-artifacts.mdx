@@ -209,7 +209,7 @@ local repository, starting a mutation when the filesystem is at least 80% full
 triggers a nonblocking collection attempt. Casita first reclaims data no root
 or active operation needs. If disk use remains at or above 75%, it releases
 the least recently used roots explicitly marked evictable, vacuuming after
-each release until use falls below 75% or no eligible roots remain. Permanent
+each batch until use falls below 75% or no eligible roots remain. Permanent
 roots stay, and manual `gc` preserves every named root, including evictable
 ones.
 

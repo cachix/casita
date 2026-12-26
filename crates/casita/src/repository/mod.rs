@@ -70,7 +70,9 @@ pub use integrity::{
 pub(crate) use mutation::PendingGitWitnesses;
 #[cfg(test)]
 use mutation::PublicationTimer;
-pub use mutation::{ConditionalPublishResult, MutationSession, RootExpectation, StagedObject};
+pub use mutation::{
+    ConditionalPublishResult, MutationSession, RootBatch, RootExpectation, StagedObject,
+};
 #[cfg(test)]
 pub(crate) use mutation::{PUBLICATION_PHASES, PublicationProfile};
 use open::{LocalMutationStart, MutationStart};
@@ -341,6 +343,8 @@ where
     }
 }
 
+#[cfg(all(test, unix))]
+mod build_cache_benchmark;
 #[cfg(test)]
 mod closure_benchmarks;
 #[cfg(all(test, unix))]

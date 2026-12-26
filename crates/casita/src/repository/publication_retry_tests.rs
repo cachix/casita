@@ -28,6 +28,7 @@ struct Script {
 #[derive(Clone)]
 struct RetryStore {
     records: bool,
+    retention: bool,
     inner: MemoryMetadataStore,
     script: Arc<Script>,
 }
@@ -83,6 +84,10 @@ impl MetadataSnapshot for ShardedSnapshot {
 
 #[async_trait]
 impl MetadataStore for RetryStore {
+    fn supports_root_retention(&self) -> bool {
+        self.retention
+    }
+
     fn supports_metadata_records(&self) -> bool {
         self.records
     }
@@ -198,6 +203,7 @@ fn retry_store(
 ) -> RetryStore {
     RetryStore {
         records: false,
+        retention: false,
         inner: MemoryMetadataStore::new().unwrap(),
         script: Arc::new(Script {
             remaining: AtomicUsize::new(failures),
@@ -514,4 +520,45 @@ async fn collection_preserves_staged_payload_during_maintenance_refusal() {
     let mut bytes = Vec::new();
     read.read_to_end(&mut bytes).await.unwrap();
     assert_eq!(bytes, b"concurrent collection");
+}
+
+#[tokio::test(start_paused = true)]
+async fn conditional_retention_requires_backend_support_and_survives_retries() {
+    for supported in [false, true] {
+        let mut store = retry_store(Failure::Mixed, 2, None);
+        store.retention = supported;
+        let repo = Repository::new(MemoryBlobStore::new(), store);
+        let session = repo.mutation_session().await.unwrap();
+        let blob = session.stage_blob(b"retry").await.unwrap();
+        let target = blob.record().key().clone();
+        let name = RootName::try_from("cache/retry").unwrap();
+        let mut batch = RootBatch::new();
+        batch.expect(name.clone(), None).set_with_retention(
+            name.clone(),
+            target,
+            RootRetention::Evictable,
+        );
+        let outcome = session.publish_root_batch(vec![blob], batch).await;
+        let attempts = repo.state.script.attempts.load(Ordering::SeqCst);
+        if supported {
+            assert!(matches!(
+                outcome,
+                Ok(ConditionalPublishResult::Committed(_))
+            ));
+            assert_eq!(attempts, 3);
+            assert_eq!(
+                repo.root_retention(&name).await.unwrap(),
+                Some(RootRetention::Evictable)
+            );
+        } else {
+            assert!(matches!(
+                outcome,
+                Err(RepositoryError::Metadata(
+                    MetadataError::UnsupportedMetadata
+                ))
+            ));
+            assert_eq!(attempts, 0);
+            assert_eq!(repo.root_retention(&name).await.unwrap(), None);
+        }
+    }
 }

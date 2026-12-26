@@ -56,15 +56,54 @@ where
         if self.profile.coordinates_processes() {
             self.publication.refresh_retained(&self.payloads).await?;
         }
+        Ok((HeldSnapshot(snapshot), self.protect_snapshot(pin)?))
+    }
+
+    fn protect_snapshot(
+        &self,
+        pin: crate::metadata::DataPinLease,
+    ) -> Result<Arc<DataProtection>, RepositoryError> {
         let payload_batch = self
             .payloads
             .begin_pinned_batch(pin.clone())?
             .without_batching();
-        let protection = Arc::new(DataProtection {
+        Ok(Arc::new(DataProtection {
             _payload_batch: payload_batch,
-            _pin: Some(pin),
-        });
-        Ok((HeldSnapshot(snapshot), protection))
+            pin: Some(pin),
+        }))
+    }
+
+    async fn narrow_protection(
+        &self,
+        snapshot: &HeldSnapshot,
+        current: &Arc<DataProtection>,
+        roots: BTreeSet<ObjectKey>,
+    ) -> Result<Arc<DataProtection>, RepositoryError> {
+        use crate::metadata::{DataPin, DataPinLease, PinScope};
+
+        // A released graph may already be gone from the live repository even
+        // though its metadata is still visible through this snapshot.
+        if let Some(PinScope::Closures(previous)) = current.pin.as_ref().map(DataPinLease::scope) {
+            if previous == &roots {
+                return Ok(current.clone());
+            }
+            if !roots.is_subset(previous) {
+                return Err(RepositoryError::InvalidInput(
+                    "retain_only cannot add roots to a narrowed hold".into(),
+                ));
+            }
+        }
+        // Keep the old protection until the new claim covers this exact view.
+        let pin = DataPinLease::acquire_reader(
+            self.state.pin_store().await?,
+            DataPin {
+                scope: PinScope::Closures(roots),
+                catalog: snapshot.as_ref().payload_catalog().map(ToOwned::to_owned),
+                resources: snapshot.as_ref().retention_resources(),
+            },
+        )
+        .await?;
+        self.protect_snapshot(pin)
     }
 
     /// Take a stable-read retention hold. Its snapshot remains logically
@@ -122,7 +161,7 @@ where
         Ok(OwnedRetentionHold {
             repository,
             snapshot,
-            _protection: protection,
+            protection,
         })
     }
 }
@@ -290,7 +329,7 @@ pub struct RetentionHold<'a, PS, SS> {
 pub struct OwnedRetentionHold<PS, SS> {
     pub(super) repository: Repository<PS, SS>,
     pub(super) snapshot: HeldSnapshot,
-    pub(super) _protection: Arc<DataProtection>,
+    pub(super) protection: Arc<DataProtection>,
 }
 
 impl<PS, SS> OwnedRetentionHold<PS, SS>
@@ -298,6 +337,33 @@ where
     PS: BlobStore,
     SS: MetadataStore,
 {
+    /// Narrow collection protection to these snapshot objects and their
+    /// forward closures. See [`RetentionHold::retain_only`] for lifetime rules.
+    pub async fn retain_only(
+        &mut self,
+        roots: impl Into<BTreeSet<ObjectKey>>,
+    ) -> Result<(), RepositoryError> {
+        self.protection = self
+            .repository
+            .narrow_protection(&self.snapshot, &self.protection, roots.into())
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn narrowed(
+        &self,
+        roots: BTreeSet<ObjectKey>,
+    ) -> Result<Self, RepositoryError> {
+        Ok(Self {
+            repository: self.repository.clone(),
+            snapshot: HeldSnapshot(self.snapshot.0.clone()),
+            protection: self
+                .repository
+                .narrow_protection(&self.snapshot, &self.protection, roots)
+                .await?,
+        })
+    }
+
     /// Repository whose coordination and physical payloads this hold owns.
     pub fn repository(&self) -> &Repository<PS, SS> {
         &self.repository
@@ -328,7 +394,7 @@ where
         key: &ObjectKey,
     ) -> Result<Option<(ObjectRecord, Box<dyn BlobReader>)>, RepositoryError> {
         self.snapshot
-            .open_payload(&self.repository.payloads, key, self._protection.clone())
+            .open_payload(&self.repository.payloads, key, self.protection.clone())
             .await
     }
 
@@ -367,33 +433,23 @@ where
     PS: BlobStore,
     SS: MetadataStore,
 {
-    pub(crate) async fn retain_only(
+    /// Narrow collection protection to the selected objects and their forward
+    /// closures without releasing the original pin before the new one is live.
+    ///
+    /// Select keys from this snapshot. This does not verify their existence or
+    /// completeness. The snapshot stays readable, but restrict subsequent
+    /// payload reads and verification to the selected graphs. Already open
+    /// streams keep their original protection. An empty set releases all
+    /// logical objects. Further calls may only remove keys from the selection.
+    /// A failed call leaves the previous protection intact.
+    pub async fn retain_only(
         &mut self,
-        roots: BTreeSet<ObjectKey>,
+        roots: impl Into<BTreeSet<ObjectKey>>,
     ) -> Result<(), RepositoryError> {
-        // Keep the old protection until the new claim covers this exact view.
-        let pin = crate::metadata::DataPinLease::acquire_reader(
-            self.repository.state.pin_store().await?,
-            crate::metadata::DataPin {
-                scope: crate::metadata::PinScope::Closures(roots),
-                catalog: self
-                    .snapshot
-                    .as_ref()
-                    .payload_catalog()
-                    .map(ToOwned::to_owned),
-                resources: self.snapshot.as_ref().retention_resources(),
-            },
-        )
-        .await?;
-        let batch = self
+        self.protection = self
             .repository
-            .payloads
-            .begin_pinned_batch(pin.clone())?
-            .without_batching();
-        self.protection = Arc::new(DataProtection {
-            _payload_batch: batch,
-            _pin: Some(pin),
-        });
+            .narrow_protection(&self.snapshot, &self.protection, roots.into())
+            .await?;
         Ok(())
     }
 
@@ -478,5 +534,5 @@ where
 
 pub(super) struct DataProtection {
     pub(super) _payload_batch: crate::blob::BlobBatchGuard,
-    pub(super) _pin: Option<crate::metadata::DataPinLease>,
+    pub(super) pin: Option<crate::metadata::DataPinLease>,
 }

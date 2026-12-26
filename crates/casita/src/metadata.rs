@@ -48,14 +48,14 @@ pub(crate) use admission::{AdmittedSnapshot, read_snapshot};
 /// A change to one durable named root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootChange {
-    /// Create or atomically repoint a name.
+    /// Create a permanent root or repoint a root while preserving its policy.
     Set {
         /// Exact canonical name.
         name: RootName,
         /// Complete object graph to retain.
         target: ObjectKey,
     },
-    /// Remove a name if present.
+    /// Remove a name and its policy if present.
     Remove {
         /// Exact canonical name.
         name: RootName,
@@ -63,7 +63,7 @@ pub enum RootChange {
 }
 
 impl RootChange {
-    fn name(&self) -> &RootName {
+    pub(crate) fn name(&self) -> &RootName {
         match self {
             Self::Set { name, .. } | Self::Remove { name } => name,
         }
@@ -165,6 +165,38 @@ impl RetainedObjects for BTreeSet<ObjectKey> {
 }
 
 impl MetadataMutation {
+    pub(crate) fn add_root_change(&mut self, change: RootChange) {
+        self.roots.insert(change.name().clone(), change);
+    }
+
+    // Run under the store's write lock after checking expectations. Explicit
+    // policies and removals each need just one record write. Only ordinary
+    // sets need to look up whether the previous policy should be refreshed.
+    fn prepare_root_policies(&mut self) -> Vec<MetadataKey> {
+        use crate::repository::root_policy::{policy_key, policy_value};
+
+        let mut refresh = Vec::new();
+        for change in self.roots.values() {
+            let key = policy_key(change.name());
+            match change {
+                RootChange::Set { .. } => match self.records.get_mut(&key) {
+                    // Timestamp an explicit policy at commit, even after retries.
+                    Some(Some(value))
+                        if crate::repository::root_policy::last_use(value).is_some() =>
+                    {
+                        *value = policy_value();
+                    }
+                    Some(_) => {}
+                    None => refresh.push(key),
+                },
+                RootChange::Remove { .. } => {
+                    self.records.insert(key, None);
+                }
+            }
+        }
+        refresh
+    }
+
     pub(crate) fn take_root_changes(&mut self) -> Vec<RootChange> {
         std::mem::take(&mut self.roots).into_values().collect()
     }
@@ -214,14 +246,13 @@ impl MetadataMutation {
 
     /// Create or atomically repoint a named root.
     pub fn set_root(&mut self, name: RootName, target: ObjectKey) -> &mut Self {
-        self.roots
-            .insert(name.clone(), RootChange::Set { name, target });
+        self.add_root_change(RootChange::Set { name, target });
         self
     }
 
     /// Remove a named root if it exists.
     pub fn remove_root(&mut self, name: RootName) -> &mut Self {
-        self.roots.insert(name.clone(), RootChange::Remove { name });
+        self.add_root_change(RootChange::Remove { name });
         self
     }
 
@@ -1011,7 +1042,7 @@ impl MemoryMetadataStore {
     async fn commit_impl(
         &self,
         expected: Option<RepositoryRevision>,
-        mutation: MetadataMutation,
+        mut mutation: MetadataMutation,
     ) -> Result<CommitResult, MetadataError> {
         // The ephemeral store keeps its whole state in memory anyway, so
         // reading the retained source into one set costs nothing it was not
@@ -1076,8 +1107,7 @@ impl MemoryMetadataStore {
         let mut objects_inserted = 0usize;
         let mut objects_removed = 0usize;
         let mut roots_changed = 0usize;
-        let mut named_roots_set = Vec::new();
-        let mut named_roots_removed = Vec::new();
+        let refresh = mutation.prepare_root_policies();
 
         if let Some(retained) = retained {
             validate_retained_set(&next_objects, &next_roots, &retained)?;
@@ -1116,7 +1146,6 @@ impl MemoryMetadataStore {
                 let name = change.name().clone();
                 match change {
                     RootChange::Set { target, .. } => {
-                        named_roots_set.push(name.clone());
                         if next_roots.get(&name) != Some(&target) {
                             roots_changed += 1;
                             next_roots.insert(name, target.clone());
@@ -1124,7 +1153,6 @@ impl MemoryMetadataStore {
                         newly_named.push(target);
                     }
                     RootChange::Remove { .. } => {
-                        named_roots_removed.push(name.clone());
                         if next_roots.contains_key(&name) {
                             next_roots.remove(&name);
                             roots_changed += 1;
@@ -1170,13 +1198,7 @@ impl MemoryMetadataStore {
                 }
             }
         }
-        for name in named_roots_removed {
-            state
-                .records
-                .remove(&crate::repository::root_policy::policy_key(&name));
-        }
-        for name in named_roots_set {
-            let key = crate::repository::root_policy::policy_key(&name);
+        for key in refresh {
             if state
                 .records
                 .get(&key)

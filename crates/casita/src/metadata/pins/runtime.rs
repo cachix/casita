@@ -10,6 +10,7 @@ use tracing::Instrument;
 
 struct OwnedPin {
     token: PinToken,
+    scope: PinScope,
     store: Arc<dyn PinStore>,
     confirmed: Mutex<BTreeSet<PinResource>>,
     present: Mutex<BTreeSet<PinResource>>,
@@ -280,6 +281,7 @@ impl DataPinLease {
                         "online pin acquired");
                     Ok(Some(Self(Arc::new(OwnedPin {
                         token,
+                        scope: pin.scope,
                         store,
                         confirmed: Mutex::new(pin.resources),
                         present: Mutex::new(BTreeSet::new()),
@@ -317,6 +319,10 @@ impl DataPinLease {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+    }
+
+    pub(crate) fn scope(&self) -> &PinScope {
+        &self.0.scope
     }
 
     pub fn token(&self) -> &PinToken {

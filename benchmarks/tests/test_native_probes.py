@@ -259,6 +259,115 @@ class NativeProbeTests(unittest.TestCase):
                 self.assertFalse(output.exists())
             self.assertEqual(suite.main(arguments + [str(fake_probe(root, complete))]), 0)
 
+    def test_build_cache_batches_compare_every_recovery_goal(self):
+        metrics = {"cache_iterations": 1}
+        for count in (1024, 4096):
+            for schedule, first in (("doubling", [1, 3, 7, 15, 31, 63, 127]), ("paired", [1, 7, 31, 127])):
+                prefix = f"cache_{count}_{schedule}_i0_"
+                for phase in ("publication", "narrow", "checkout", "cleanup"):
+                    metrics[prefix + phase + "_nanos"] = 1
+                checkpoints = [*first, *range(255, count, 256), count]
+                for i, released in enumerate(checkpoints, 1):
+                    metrics[f"{prefix}through_{released}_nanos"] = i * 10
+                metrics[prefix + "eviction_nanos"] = len(checkpoints) * 10
+                metrics[prefix + "vacuums"] = len(checkpoints)
+                metrics[prefix + "retained_objects"] = 64
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            output = root / "report.json"
+            binary = fake_probe(root, "\n".join(f"{key} {value}" for key, value in metrics.items()))
+            suite.main(["--probe", "build-cache-batches", "--iterations", "1", "--blobs", "4096",
+                        "--repetitions", "1", "--output", str(output), "--probe-binary", str(binary)])
+            recovery = json.loads(output.read_text())["samples"][0]["recovery"]
+        for count in (1024, 4096):
+            rows = recovery[f"cache_{count}_i0"]
+            self.assertEqual([(r["first_goal"], r["last_goal"], r["additional_roots"])
+                              for r in rows if r["additional_roots"]], [(2, 3, 4), (8, 15, 16), (32, 63, 64)])
+            self.assertEqual([n for r in rows for n in range(r["first_goal"], r["last_goal"] + 1)],
+                             list(range(1, count + 1)))
+            self.assertEqual(rows[0]["paired"], rows[0]["doubling"])
+            self.assertEqual(rows[1]["paired"], dict(released=7, vacuums=2, elapsed_nanos=20))
+            self.assertEqual(rows[-1]["paired"]["released"], count)
+            self.assertEqual(rows[-1]["doubling"]["vacuums"] - rows[-1]["paired"]["vacuums"], 3)
+
+        prefix = "cache_1024_paired_i0_"
+        for field in ("vacuums", "retained_objects"):
+            with self.assertRaises(suite.common.BenchmarkError):
+                suite.build_cache_metrics(metrics | {prefix + field: 0}, 1, batches=True)
+        for field in ("through_3_nanos", "through_7_nanos", "eviction_nanos"):
+            with self.assertRaises(suite.common.BenchmarkError):
+                suite.batch_recovery(metrics | {prefix + field: 1}, 1)
+        del metrics[prefix + "through_7_nanos"]
+        with self.assertRaises(suite.common.BenchmarkError):
+            suite.batch_recovery(metrics, 1)
+
+    def test_build_cache_reports_every_hold_and_repetition(self):
+        metrics = {"running": 1, "cache_iterations": 2}
+        for count in (1024, 4096):
+            for iteration in range(2):
+                for scope in ("snapshot", "selected"):
+                    prefix = f"cache_{count}_{scope}_i{iteration}_"
+                    for phase in ("publication", "eviction", "checkout", "cleanup"):
+                        metrics[prefix + phase + "_nanos"] = 1
+                    metrics[prefix + "vacuums"] = 12 if count == 1024 else 24
+                    metrics[prefix + "retained_objects"] = count if scope == "snapshot" else 64
+                    if scope == "selected":
+                        metrics[prefix + "narrow_nanos"] = 2
+        self.assertNotIn("running", suite.build_cache_metrics(metrics, 2))
+        for key in ("cache_1024_selected_i0_narrow_nanos", "cache_4096_snapshot_i1_checkout_nanos"):
+            incomplete = metrics.copy()
+            del incomplete[key]
+            with self.assertRaisesRegex(suite.common.BenchmarkError, "full matrix"):
+                suite.build_cache_metrics(incomplete, 2)
+
+        for key in ("cache_1024_selected_i1_retained_objects", "cache_4096_snapshot_i0_vacuums"):
+            with self.assertRaisesRegex(suite.common.BenchmarkError, "full matrix"):
+                suite.build_cache_metrics({**metrics, key: 0}, 2)
+
+    def test_root_eviction_reports_publication_and_permanent_only_costs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            output = root / "report.json"
+            cases = [f"eviction_{count}_{metric} 1"
+                     for count in (1, 2, 255, 256, 511, 512, 1022, 1023, 1024, 1025, 4096)
+                     for metric in ("nanos", "publication_nanos", "vacuums")]
+            for (used, goal), (passes, extra) in suite.EVICTION_RECOVERY.items():
+                prefix = f"eviction_202_used{used}_goal{goal}_"
+                cases.extend([prefix + "nanos 1", prefix + "publication_nanos 1",
+                              f"{prefix}vacuums {passes}", f"{prefix}extra_roots {extra}"])
+            binary = fake_probe(root, "\n".join(["running 1 test", "eviction_iterations 1",
+                                                "eviction_permanent_4096_nanos 2", *cases]))
+            suite.main(["--probe", "root-eviction", "--blobs", "4096", "--iterations", "1",
+                        "--repetitions", "1", "--output", str(output), "--probe-binary", str(binary)])
+            metrics = json.loads(output.read_text())["samples"][0]["metrics"]
+            self.assertEqual(metrics["eviction_permanent_4096_nanos"], 2)
+            self.assertEqual(metrics["eviction_4096_publication_nanos"], 1)
+            self.assertEqual(metrics["eviction_202_used80_goal202_vacuums"], 5)
+            self.assertEqual(metrics["eviction_202_used79_goal202_vacuums"], 8)
+            self.assertEqual(metrics["eviction_202_used80_goal32_extra_roots"], 95)
+            binary.write_text(binary.read_text().replace("goal32_extra_roots 95", "goal32_extra_roots 0"))
+            with self.assertRaisesRegex(suite.common.BenchmarkError, "exact recovery counts"):
+                suite.main(["--probe", "root-eviction", "--blobs", "4096", "--iterations", "1",
+                            "--repetitions", "1", "--output", str(output), "--probe-binary", str(binary)])
+            self.assertNotIn("running", metrics)
+
+    def test_native_probes_reject_an_incomplete_matrix(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            output = root / "report.json"
+            for probe, metrics in [
+                ("root-eviction", "eviction_iterations 100 eviction_1_nanos 10"),
+                ("build-cache-retention", "cache_iterations 100 cache_1024_snapshot_i0_vacuums 12"),
+                ("build-cache-vacuum", "cache_iterations 100 cache_1024_snapshot_i0_vacuums 12"),
+            ]:
+                binary = fake_probe(root, metrics)
+                with self.assertRaisesRegex(suite.common.BenchmarkError, "full matrix"):
+                    suite.main(["--probe", probe, "--blobs", "4096",
+                                "--repetitions", "1", "--output", str(output),
+                                "--probe-binary", str(binary)])
+            self.assertFalse(output.exists())
+
     def test_raw_blob_closures_requires_every_batch_to_be_full(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / "report.json"
