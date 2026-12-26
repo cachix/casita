@@ -17,6 +17,8 @@ mod codec;
 mod persistent;
 pub use persistent::{FilePinStore, ObjectPinStore};
 mod runtime;
+#[cfg(all(test, feature = "s3"))]
+pub(super) mod window;
 pub(crate) use runtime::PruningPinStore;
 #[cfg(feature = "s3")]
 pub(super) use runtime::SnapshotPin;

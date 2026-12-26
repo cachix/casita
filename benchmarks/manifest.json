@@ -2123,6 +2123,20 @@
       ]
     },
     {
+      "id": "s3-pin-window",
+      "suite_id": "state-and-publication",
+      "title": "RustFS staging pin coalescing at fixed file concurrency",
+      "boundaries": {
+        "window_ms": [0, 1, 4],
+        "file_concurrency": [1, 16],
+        "file_kib": [8, 127, 128, 129, 1024],
+        "files": [16, 128]
+      },
+      "kind": "module",
+      "target": "benchmarks.suites.pin_window",
+      "profiles": ["custom"]
+    },
+    {
       "id": "s3wal-staging",
       "suite_id": "state-and-publication",
       "title": "RustFS pin ledger traffic when starting a mutation before and after checkpoint rollover",
