@@ -184,6 +184,8 @@ and, on Linux, importer peak RSS through cleanup. Process wall time includes
 RustFS startup and verification. Each run must leave no pins, reopen the same
 root with an independent client and pass a full closure check. The runner
 requires matching roots and chunk counts across variants of the same input.
+See the [RustFS results](reports/2026-12-26-s3-pin-window/README.md) for
+the tradeoffs on either side of 128 KiB.
 
 ## s3wal staging admission
 
