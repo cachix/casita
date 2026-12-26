@@ -155,6 +155,36 @@ full; the smoke profile uses exactly that. The suite runs in
 supply an existing `casita-lib-test` executable, which must be built with the
 `s3` feature so the s3wal cases run.
 
+## S3 import pin coalescing
+
+With RustFS and GNU time on PATH, run the full sweep or the 16-file smoke case.
+
+```sh
+benchmark run s3-pin-window --files 128 --file-kib 8,127,128,129,1024 \
+  --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-window.json
+benchmark all --suites s3-pin-window --profile smoke --repetitions 1
+```
+
+Each import uses a fresh library test process and RustFS bucket, the default
+pack target and cache, and the same deterministic input for all variants.
+The 127, 128 and 129 KiB cases straddle the filesystem writer's fast path.
+Serial imports show the cost when no other file can join the batch.
+
+The 0 ms control yields once as in production. In the 1 and 4 ms cases, a
+staging request containing a chunk starts a deadline when queued. If the
+leader still needs protection after acquiring the gate, it waits until
+that deadline before collecting siblings. Time behind an earlier ledger
+write counts towards the window. All writers still need durable protection
+before dependent I/O. Only the test binary contains this experiment.
+
+The probe counts HTTP GET and PUT attempts on `state/online-pins-v1` from
+import through lease cleanup. It also records successful batches containing
+chunks, chunk identities in those batches, timer waits, import nanoseconds
+and, on Linux, importer peak RSS through cleanup. Process wall time includes
+RustFS startup and verification. Each run must leave no pins, reopen the same
+root with an independent client and pass a full closure check. The runner
+requires matching roots and chunk counts across variants of the same input.
+
 ## s3wal staging admission
 
 With RustFS on PATH, run

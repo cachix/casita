@@ -14,7 +14,7 @@ from benchmarks import storage
 from benchmarks.suites import repository as common
 from benchmarks.suites.native_probes import PROBES as NATIVE_PROBES
 
-LIBRARY_PROBES = {*NATIVE_PROBES, "s3-catalog-index"}
+LIBRARY_PROBES = {*NATIVE_PROBES, "s3-catalog-index", "s3-pin-window"}
 
 CORE_BENCHES = ("write_path", "hash_inputs", "tar_import", "tar_scaling", "filesystem_import", "dedup", "repairing", "optimization", "metadata_verification", "retention_set", "compression_handoff", "git_fetch_fairness", "verified_io", "overwrite_pages", "manifest_reads", "verified_manifest_reads", "nar_associations", "nar_import", "bao_packing", "cdcs", "sliced_transfer")
 
@@ -151,6 +151,7 @@ SMOKE = {
     "s3wal-checkpoint-memory": [],
     "s3wal-checkpoint-replay": [],
     "s3wal-checkpoint-traversal": [],
+    "s3-pin-window": ["--files", "16"],
     "s3wal-staging": [],
     "s3wal-recovered-append": [],
     "s3wal-publication-checkpoints": ["--checkpoint-corpora", "512,8192"],

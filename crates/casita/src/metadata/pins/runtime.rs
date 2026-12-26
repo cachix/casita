@@ -9,6 +9,8 @@ use std::sync::{Mutex, Weak};
 use tracing::Instrument;
 
 struct OwnedPin {
+    #[cfg(all(test, feature = "s3"))]
+    window: Option<Arc<super::window::Window>>,
     token: PinToken,
     scope: PinScope,
     store: Arc<dyn PinStore>,
@@ -263,6 +265,8 @@ impl DataPinLease {
         pin: DataPin,
         reader: bool,
     ) -> Result<Option<Self>, MetadataError> {
+        #[cfg(all(test, feature = "s3"))]
+        let window = super::window::Window::capture(&pin.scope);
         run_lease_task("pin acquisition", |send| async move {
             let registration = if reader {
                 store.register_reader(pin.clone()).await
@@ -280,6 +284,8 @@ impl DataPinLease {
                     tracing::debug!(token = %token, process_id = std::process::id(), scope,
                         "online pin acquired");
                     Ok(Some(Self(Arc::new(OwnedPin {
+                        #[cfg(all(test, feature = "s3"))]
+                        window,
                         token,
                         scope: pin.scope,
                         store,
@@ -355,6 +361,12 @@ impl DataPinLease {
             pending.retain(|request| request.strong_count() != 0);
             pending.push(Arc::downgrade(&request));
         }
+        #[cfg(all(test, feature = "s3"))]
+        let deadline = self
+            .0
+            .window
+            .as_ref()
+            .and_then(|w| w.deadline(&request).map(|d| (w, d)));
         // Let already-ready sibling writes enqueue their identities before
         // the first caller starts a durable update. This adds no payload
         // buffering and never waits for another request or a timer.
@@ -369,6 +381,10 @@ impl DataPinLease {
             .collect();
         if missing.is_empty() {
             return Ok(true);
+        }
+        #[cfg(all(test, feature = "s3"))]
+        if let Some((window, deadline)) = deadline {
+            window.wait(deadline).await;
         }
         let pending: BTreeSet<_> = self
             .0
@@ -418,6 +434,10 @@ impl DataPinLease {
     }
 
     fn confirm(&self, resources: &BTreeSet<PinResource>) {
+        #[cfg(all(test, feature = "s3"))]
+        if let Some(window) = &self.0.window {
+            window.record(resources);
+        }
         self.0
             .confirmed
             .lock()
