@@ -209,6 +209,8 @@ measure of the opportunity under the observed grouping. It does not show
 that any update can safely be skipped. The pack upload count is separate
 from the ledger PUT count. Process time and peak RSS include seeding on
 reuse, while import time and the HTTP counters exclude it.
+See the [pack pin results](reports/2026-12-27-s3-pack-pins/README.md)
+for the vacuum check and the fresh and reuse request counts.
 
 The probe counts HTTP GET and PUT attempts on `state/online-pins-v1` from
 import through lease cleanup. It also records successful batches containing

@@ -175,6 +175,12 @@ waiters. The small-blob path also combines blob/chunk identity protection.
 Consequently an unbatched reference is a request-shape control, not a description
 of every execution of today's importer.
 
+Keep chunk identities in the batch even when the lease protects the pack
+path and the original catalog. Vacuum can remove an unpinned chunk from
+the current catalog while the pack still exists. The
+[pack pin experiment](reports/2026-12-27-s3-pack-pins/README.md) checks
+both outcomes with a second client.
+
 The next batching step should combine simultaneously known identities before
 starting dependent I/O. Bound by encoded bytes as well as count. A useful
 experiment is 8 resources per flush, including 7/8/9-resource boundary cases;
