@@ -1,5 +1,6 @@
 import json
 import pathlib
+import tempfile
 import unittest
 
 from benchmarks import all as runner, cli
@@ -19,28 +20,46 @@ class PinWindowTests(unittest.TestCase):
             args = suite.build_parser().parse_args([*flags, "--output", "results.json"])
             self.assertEqual(args.probe_binary, binary_dir / "casita-lib-test")
             self.assertEqual(args.files, files)
-            self.assertEqual(args.file_kib, boundaries["file_kib"])
+            self.assertEqual(args.file_kib, [*boundaries["file_kib"], "mixed"])
+            self.assertEqual(list(suite.COMPARISONS[args.compare]), boundaries["variants"])
+            self.assertEqual(list(suite.SIZES), boundaries["mixed_kib"])
             self.assertEqual(args.file_concurrency, boundaries["file_concurrency"])
             self.assertEqual(args.repetitions, 1)
         self.assertEqual(list(suite.WINDOWS), boundaries["window_ms"])
-        orders = [suite.order(i) for i in range(1, 4)]
-        for position in zip(*orders):
-            self.assertCountEqual(position, [0, 1, 4])
+        for variants in suite.COMPARISONS.values():
+            orders = [suite.order(i, variants) for i in range(1, 1 + len(variants))]
+            for position in zip(*orders):
+                self.assertCountEqual(position, variants)
+
+    def test_mixed_fixture_includes_partial_cycles(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = pathlib.Path(work) / "mixed"
+            self.assertEqual(suite.fixture(source, 7, "mixed"), 4)
+            self.assertEqual([p.stat().st_size // 1024 for p in sorted(source.iterdir())],
+                             [8, 127, 128, 129, 1024, 8, 127])
 
     def test_probe_rejects_mismatched_imports_and_inconsistent_counts(self):
         counts = dict(window_ms=0, file_concurrency=16, chunks=128, chunk_batches=8,
-                      pin_gets=1, pin_puts=16, waits=0, root="root", import_nanos=100)
+                      pin_gets=1, pin_puts=16, waits=0, grouped=False, small_readers=0, eof_waits=0,
+                      root="root", import_nanos=100)
         def output(**changes):
             return "pin_window " + json.dumps(counts | changes) + "\ntest result: ok. 1 passed;\n"
 
         expected = ("root", 128)
-        self.assertEqual(suite.parse_sample(output(), 16, 0, None), counts)
-        suite.parse_sample(output(window_ms=4, waits=8), 16, 4, expected)
+        self.assertEqual(suite.parse_sample(output(), 16, "0ms", None, 128), counts)
+        suite.parse_sample(output(window_ms=4, waits=8), 16, "4ms", expected, 128)
+        grouped = dict(grouped=True, small_readers=128, eof_waits=120)
+        suite.parse_sample(output(**grouped), 16, "grouped", expected, 128)
+        for changes in (dict(small_readers=127), dict(grouped=False), dict(waits=1),
+                        dict(eof_waits=128), dict(eof_waits=-1), dict(file_concurrency=1)):
+            with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):
+                suite.parse_sample(output(**(grouped | changes)), changes.get("file_concurrency", 16),
+                                   "grouped", expected, 128)
         for changes in (dict(window_ms=1), dict(file_concurrency=1), dict(root="other"),
                         dict(chunks=127), dict(chunks=None), dict(chunk_batches=129),
                         dict(pin_puts=8), dict(pin_gets=2), dict(waits=1), dict(import_nanos=0)):
             with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):
-                suite.parse_sample(output(**changes), 16, 0, expected)
+                suite.parse_sample(output(**changes), 16, "0ms", expected, 128)
         for text in ("", output() * 2, output().replace("ok.", "FAILED.")):
             with self.assertRaises(suite.bench.BenchmarkError):
-                suite.parse_sample(text, 16, 0, expected)
+                suite.parse_sample(text, 16, "0ms", expected, 128)

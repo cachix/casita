@@ -8,6 +8,8 @@ async fn benchmark_pin_window() {
         .unwrap()
         .parse()
         .unwrap();
+    let grouped = std::env::var("CASITA_PIN_WINDOW_GROUP").as_deref() == Ok("1");
+    assert!(!grouped || delay_ms == 0);
     let concurrency = std::env::var("CASITA_PIN_WINDOW_FILES")
         .unwrap()
         .parse()
@@ -25,7 +27,13 @@ async fn benchmark_pin_window() {
     http.take_pin_counts();
     let window = Window::new(Duration::from_millis(delay_ms));
     let started = Instant::now();
-    let root = window.run(repo.import(import)).await.unwrap();
+    let ingest = window.run(repo.import(import));
+    let (result, readers, eof_waits) = if grouped {
+        crate::repository::read_group::run(ingest).await
+    } else {
+        (ingest.await, 0, 0)
+    };
+    let root = result.unwrap();
     crate::flush_repository_leases().await.unwrap();
     let (waits, batches, chunks) = window.counts();
     let nanos = started.elapsed().as_nanos();
@@ -66,6 +74,7 @@ async fn benchmark_pin_window() {
         "pin_window {}",
         serde_json::json!({
             "root":root.to_string(), "window_ms":delay_ms, "file_concurrency":concurrency.get(),
+            "grouped":grouped, "small_readers":readers, "eof_waits":eof_waits,
             "waits":waits, "chunk_batches":batches, "chunks":chunks,
             "pin_gets":gets, "pin_puts":puts, "import_nanos":nanos,
             "peak_rss_kib":peak_kib,

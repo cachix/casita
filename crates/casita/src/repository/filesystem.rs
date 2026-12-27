@@ -443,6 +443,8 @@ where
         .unwrap_or(crate::filesystem::FILE_READ_BUFFER_SIZE)
         .clamp(1, crate::filesystem::FILE_READ_BUFFER_SIZE);
     let mut file = tokio::io::BufReader::with_capacity(capacity, file);
+    #[cfg(all(test, feature = "s3"))]
+    let mut file = super::read_group::reader(&mut file, metadata.len());
     let object = mutation.stage_blob_reader(&mut file).await?;
     Ok((object.record().payload_size(), executable, object))
 }

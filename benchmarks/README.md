@@ -157,11 +157,14 @@ supply an existing `casita-lib-test` executable, which must be built with the
 
 ## S3 import pin coalescing
 
-With RustFS and GNU time on PATH, run the full sweep or the 16-file smoke case.
+With RustFS and GNU time on PATH, run the timer comparison, the timer-free
+comparison or the 16-file smoke case covering all variants.
 
 ```sh
-benchmark run s3-pin-window --files 128 --file-kib 8,127,128,129,1024 \
+benchmark run s3-pin-window --compare timers --files 128 --file-kib 8,127,128,129,1024 \
   --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-window.json
+benchmark run s3-pin-window --compare grouped --files 128 --file-concurrency 1,16 \
+  --repetitions 4 --output /tmp/pin-grouped.json
 benchmark all --suites s3-pin-window --profile smoke --repetitions 1
 ```
 
@@ -176,6 +179,19 @@ leader still needs protection after acquiring the gate, it waits until
 that deadline before collecting siblings. Time behind an earlier ledger
 write counts towards the window. All writers still need durable protection
 before dependent I/O. Only the test binary contains this experiment.
+
+The `grouped` variant uses the 0 ms pin queue. Open, nonempty files below
+128 KiB join a group until the first reader reaches EOF. Those readers
+finish together so the writers can enqueue their protection requests in
+the same scheduler turn. A lone reader proceeds immediately. A slow member
+can delay its peers. Errors, cancellation and growth to the streaming size
+release membership. The group uses the existing file slots and buffers.
+
+The default fixture list includes `--file-kib mixed`, which cycles through
+8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
+eligible readers, rejects any EOF waits at concurrency one, and rejects
+timer waits in the grouped variant. Use `--compare all` (the default) to
+include all four variants.
 
 The probe counts HTTP GET and PUT attempts on `state/online-pins-v1` from
 import through lease cleanup. It also records successful batches containing

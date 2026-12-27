@@ -80,7 +80,7 @@ from benchmarks.suites.pack.catalog import parse_probe_binary
 print(parse_probe_binary(sys.stdin.read()))
 ' < /tmp/casita-pin-build.jsonl)
 for kib in 8 127 128 129 1024; do
-  python3 -m benchmarks.cli run s3-pin-window --probe-binary "$probe" \
+  python3 -m benchmarks.cli run s3-pin-window --compare timers --probe-binary "$probe" \
     --files 128 --file-kib "$kib" --file-concurrency 1,16 --repetitions 3 \
     --output "/tmp/pin-window-$kib.json"
 done

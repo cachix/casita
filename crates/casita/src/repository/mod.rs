@@ -45,6 +45,8 @@ mod mutation;
 mod open;
 mod profile;
 mod read;
+#[cfg(all(test, feature = "s3"))]
+pub(crate) mod read_group;
 mod retention;
 pub(crate) mod root_policy;
 mod traversal;
