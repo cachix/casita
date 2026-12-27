@@ -1,4 +1,4 @@
-"""Durable small-blob staging across the FastCDC minimum-size boundary."""
+"""Durable small-blob staging across FastCDC boundaries and upload limits."""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +23,8 @@ def main(argv=None):
     parser.add_argument("--profile", choices=("smoke", "standard"), default="standard")
     parser.add_argument("--counts", type=positive_csv)
     parser.add_argument("--sizes", type=positive_csv, default=[64, 511, 512, 513, 2047, 2048, 2049])
+    parser.add_argument("--upload-concurrency", type=positive_csv, default=[1, 2, 32],
+                        help="comma-separated limits for concurrent chunk uploads per blob")
     parser.add_argument("--layouts", nargs="+", choices=("packed", "loose"), default=["packed", "loose"])
     parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--probe-binary", type=pathlib.Path)
@@ -42,10 +44,12 @@ def main(argv=None):
     binary = binary.resolve()
     with binary.open("rb") as source:
         digest = hashlib.file_digest(source, "sha256").hexdigest()
-    result = dict(schema_version=1, suite_id="state-and-publication", complete=False,
+    result = dict(result_schema="casita.native-probes.v1", schema_version=1,
+                  suite_id="state-and-publication", complete=False,
                   environment=common.environment_metadata(cli.ROOT),
                   configuration=dict(counts=counts, sizes=args.sizes, repetitions=args.repetitions,
-                                     average_chunk_bytes=1024, profile=args.profile, layouts=args.layouts),
+                                     average_chunk_bytes=1024, profile=args.profile, layouts=args.layouts,
+                                     upload_concurrency=args.upload_concurrency),
                   artifacts=[dict(path=str(binary), sha256=digest)], samples=[], processes=[])
 
     def save():
@@ -54,9 +58,12 @@ def main(argv=None):
             lines = ["# Small-blob pin protection", "", f"Complete: {result['complete']}", "",
                      "Fresh local payload store (loose and packed) and durable pin ledger. Timings cover staging only; publication, readback, duplicate writes and release checks are outside timing.",
                      "Ledger edits are revision advances, not syscall counts. Raw process output and binary identity are retained in JSON.", "",
-                     "| Layout | Files | Bytes/file | Repetition | Seconds | Ledger edits |", "|---|---:|---:|---:|---:|---:|"]
+                     "| Layout | Files | Bytes/file | Upload slots | Repetition | Seconds | Ledger edits |",
+                     "|---|---:|---:|---:|---:|---:|---:|"]
             for sample in result["samples"]:
-                lines.append(f"| {sample['layout']} | {sample['entries']} | {sample['bytes_per_file']} | {sample['repetition']} | {sample['wall_seconds']:.6f} | {sample['ledger_edits']} |")
+                lines.append(f"| {sample['layout']} | {sample['entries']} | {sample['bytes_per_file']} | "
+                             f"{sample['concurrency']} | {sample['repetition']} | "
+                             f"{sample['wall_seconds']:.6f} | {sample['ledger_edits']} |")
             if "error" in result:
                 lines += ["", result["error"]]
             common.write_atomic(args.report, "\n".join(lines) + "\n")
@@ -64,12 +71,14 @@ def main(argv=None):
     save()
     try:
         for count in counts:
-            for layout, size in itertools.product(args.layouts, args.sizes):
+            for layout, size, slots in itertools.product(args.layouts, args.sizes, args.upload_concurrency):
                 for repetition in range(1, args.repetitions + 1):
+                    env = dict(os.environ, CASITA_BENCH_BLOBS=str(count), CASITA_BENCH_BLOB_BYTES=str(size),
+                               CASITA_BENCH_PIN_LAYOUT=layout, CASITA_BENCH_UPLOAD_SLOTS=str(slots))
                     process = subprocess.run([str(binary), PROBE, "--exact", "--ignored", "--nocapture"],
-                        env={**os.environ, "CASITA_BENCH_BLOBS": str(count), "CASITA_BENCH_BLOB_BYTES": str(size), "CASITA_BENCH_PIN_LAYOUT": layout},
-                        capture_output=True, text=True)
-                    result["processes"].append(dict(layout=layout, count=count, size=size, repetition=repetition,
+                                             env=env, capture_output=True, text=True)
+                    result["processes"].append(dict(
+                        layout=layout, count=count, size=size, concurrency=slots, repetition=repetition,
                         exit_code=process.returncode, stdout=process.stdout, stderr=process.stderr))
                     rows = [json.loads(line.removeprefix("small_blob_pins_sample "))
                             for line in process.stdout.splitlines() if line.startswith("small_blob_pins_sample ")]
@@ -77,12 +86,16 @@ def main(argv=None):
                         raise common.BenchmarkError("expected exactly one passing small-blob probe")
                     sample = rows[0]
                     if (sample.get("layout") != layout or sample.get("count") != count or sample.get("bytes") != size
+                            or type(sample.get("upload_slots")) is not int or sample["upload_slots"] != slots
                             or sample.get("correctness") != CORRECTNESS
                             or type(sample.get("nanos")) is not int or sample["nanos"] <= 0
                             or type(sample.get("ledger_edits")) is not int or sample["ledger_edits"] < count):
                         raise common.BenchmarkError("invalid small-blob sample or correctness gate")
-                    result["samples"].append(dict(status="ok", operation="small-blob-staging", layout=layout, entries=count,
+                    result["samples"].append(dict(
+                        status="ok", operation="small-blob-staging", layout=layout, entries=count,
                         bytes_per_file=size, repetition=repetition, wall_seconds=sample["nanos"] / 1e9,
+                        variant=layout, file_bytes=size, concurrency=slots,
+                        metrics={"ledger_edits": sample["ledger_edits"]},
                         ledger_edits=sample["ledger_edits"], correctness=CORRECTNESS))
                     save()
         result["complete"] = True

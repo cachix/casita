@@ -1377,6 +1377,11 @@
       "id": "small-blob-pins",
       "suite_id": "state-and-publication",
       "title": "Loose and packed durable pin batching across chunker minimum and maximum boundaries",
+      "boundaries": {
+        "bytes_per_file": [64, 511, 512, 513, 2047, 2048, 2049],
+        "upload_concurrency": [1, 2, 32],
+        "layouts": ["packed", "loose"]
+      },
       "kind": "module",
       "target": "benchmarks.suites.small_blob_pins",
       "profiles": [
