@@ -228,6 +228,8 @@ Releases count separately. Each update counts once. For example,
 The 15, 16 and 17 KiB inputs cover the first Bao outboard boundary. The
 runner reconciles chunk edits with the existing batch counters and checks
 that confirmed edits never exceed total ledger PUT attempts.
+See the [small-file results](reports/2026-12-27-s3-pin-opening/README.md)
+for the breakdown and both sweeps comparing pending opens.
 
 The probe counts HTTP GET and PUT attempts on `state/online-pins-v1` from
 import through lease cleanup. It also records successful batches containing
