@@ -214,6 +214,8 @@ checks the count of participating files, records `queue_waits` separately
 from EOF waits and rejects waits in serial imports. Both profiles of
 `benchmark all` include `--batch-boundaries` to compare 15, 16 and 17
 files of 8 KiB with 16 file slots, including the final partial group.
+See the [queue batching measurements](reports/2026-12-27-s3-pin-batch/README.md)
+for the small-file savings and the mixed-tree regression.
 
 The default fixture list includes `--file-kib mixed`, which cycles through
 8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
