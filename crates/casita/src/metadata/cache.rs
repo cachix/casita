@@ -92,6 +92,94 @@ impl MetadataMutation {
     }
 }
 
+/// Group independent cache records by namespace and binary key to reduce
+/// index page rewrites during bulk population and replacement.
+///
+/// Each item contains a record and optionally the old blob root to remove
+/// with it. All input is validated before yielding the first batch. Duplicate
+/// keys or root names are rejected even across batch boundaries.
+///
+/// Use the same grouping for subsequent full replacements. Scattering the
+/// replacements across the index can outweigh the initial write savings.
+///
+/// Pass each batch separately to [`crate::Repository::commit_cache`]. Each
+/// commit is atomic and independently visible, advances the generation and
+/// determines eviction age. Earlier commits survive a later failure. Only
+/// use this when publication order is flexible. Keep dependent changes and
+/// their optimistic checks in one cache commit. Supply a root check if a
+/// concurrent update must prevent removal. Planning takes no snapshot.
+///
+/// `max_records` counts sets (1 to 4096). `max_bytes` counts stored key
+/// and value bytes (1 to 16 MiB), excluding namespaces and root names.
+/// The 4096-change limit counts each root removal separately. Checks added
+/// at commit time share the commit byte limit. Sorting retains the whole
+/// input in memory. Payloads are moved without copying. No I/O is performed.
+#[cfg(feature = "experimental")]
+pub fn cache_population_batches(
+    mut entries: Vec<(super::MetadataRecord, Option<crate::RootName>)>,
+    max_records: usize,
+    max_bytes: usize,
+) -> Result<impl Iterator<Item = Vec<MetadataChange>>, MetadataError> {
+    if !(1..=records::MAX_BATCH).contains(&max_records)
+        || !(1..=records::MAX_BATCH_BYTES).contains(&max_bytes)
+    {
+        return Err(records::invalid("invalid cache population batch limits"));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for (record, root) in &entries {
+        if !eligible(&record.key) {
+            return Err(records::invalid("invalid inline cache key"));
+        }
+        if record.value.len() > records::MAX_VALUE_BYTES
+            || record.key.key.len() + record.value.len() > max_bytes
+        {
+            return Err(records::invalid(
+                "cache record exceeds the batch or value limit",
+            ));
+        }
+        if let Some(name) = root
+            && !names.insert(name)
+        {
+            return Err(records::invalid("duplicate root change"));
+        }
+    }
+    drop(names);
+    entries.sort_unstable_by(|(a, _), (b, _)| a.key.cmp(&b.key));
+    if entries
+        .windows(2)
+        .any(|pair| pair[0].0.key == pair[1].0.key)
+    {
+        return Err(records::invalid("duplicate metadata change"));
+    }
+
+    let mut entries = entries.into_iter().peekable();
+    Ok(std::iter::from_fn(move || {
+        entries.peek()?;
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        for _ in 0..max_records {
+            let Some((record, root)) = entries.peek() else {
+                break;
+            };
+            bytes += record.key.key.len() + record.value.len();
+            if bytes > max_bytes
+                || batch.len() + 1 + usize::from(root.is_some()) > records::MAX_BATCH
+            {
+                break;
+            }
+            let (record, root) = entries.next().expect("peeked record");
+            batch.push(MetadataChange::Set {
+                key: record.key,
+                value: record.value,
+            });
+            if let Some(name) = root {
+                batch.push(MetadataChange::RemoveRoot { name });
+            }
+        }
+        Some(batch)
+    }))
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Candidate {
     generation: u64,

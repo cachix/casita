@@ -23,6 +23,33 @@ class LocalCacheTests(unittest.TestCase):
         for width in (15, 16, 17, 31, 32, 33, 63, 64, 65, 66):
             self.assertIn(("cache", 2150, 0, width), workloads)
 
+    def test_ordered_population_matrix(self):
+        smoke = list(suite.cases("smoke"))
+        standard = list(suite.cases("standard"))
+        for mode in ("cache", "planned", "planned-all"):
+            self.assertIn((mode, 2150, 256, 1536), smoke)
+            for count in (10000, 100000):
+                self.assertIn((mode, count, 256, 1536), standard)
+        for mode in ("planned", "planned-all"):
+            for n in (2047, 2048, 2049):
+                self.assertIn((mode, n, 256, 2048), standard)
+            for n in (1015, 1016, 1017):
+                self.assertIn((mode, n, 4096, 1536), standard)
+
+    def test_replanning_covers_both_replacements(self):
+        samples = [{"operation": op, "records": 1}
+                   for op in ("insert", "unchanged", "changed", "edit", "verify", "trim", "plan")]
+        samples.extend({"operation": op, "width": width}
+                       for op in ("hit", "miss", "mixed", "snapshot")
+                       for width in (15, 16, 17, 31, 32, 33, 64, 256, 1024))
+        samples.append({"operation": "flush", "wal_bytes": 0})
+        result = {"samples": samples, "correctness": "passed"}
+        suite.check("planned", 1, result)
+        with self.assertRaises(BenchmarkError):
+            suite.check("planned-all", 1, result)
+        samples.extend([{"operation": "plan", "records": 1}] * 2)
+        suite.check("planned-all", 1, result)
+
     def test_missing_work_and_double_winners_fail(self):
         with self.assertRaises(BenchmarkError):
             suite.check("cache", 100, {"correctness": "passed", "samples": [
