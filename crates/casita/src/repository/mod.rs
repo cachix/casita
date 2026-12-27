@@ -43,6 +43,8 @@ mod filesystem;
 mod integrity;
 mod mutation;
 mod open;
+#[cfg(all(test, feature = "s3"))]
+pub(crate) mod pin_batch;
 mod profile;
 mod read;
 #[cfg(all(test, feature = "s3"))]

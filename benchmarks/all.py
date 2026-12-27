@@ -263,6 +263,8 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
     if identifier in {"obrador-reads", "filesystem-transports", "erofs-transports", "pack-read-planning", "native-fskit", "native-fskit-portable", "native-fskit-repository", "native-fskit-launch", "native-fskit-launch-uncached", "native-fskit-launch-eager", "native-fskit-launch-enumeration-uncached", "native-fskit-launch-density-enumeration-uncached", "native-fskit-launch-density", "native-fskit-launch-density-phases", "native-fskit-launch-capabilities", "native-fskit-launch-zero-times", "native-fskit-first-launch", "native-fskit-workloads", "native-fskit-workloads-readers-16", "native-fskit-workloads-uncached", "native-fskit-workloads-read-trace", "native-fskit-first-launch-uncached", "native-fskit-launch-density-filename-bytes", "native-fskit-launch-profile", "native-fskit-launch-explicit-xattrs", "native-fskit-launch-density-explicit-xattrs"}:
         return ["--profile", profile, "--repetitions", str(repetitions)]
     arguments = list(SMOKE.get(identifier, [])) if profile == "smoke" else []
+    if identifier == "s3-pin-window":
+        arguments += ["--batch-boundaries"]
     if identifier == "s3-fragmentation" and profile == "standard":
         arguments += ["--include-small-buffer-control"]
     if identifier == "fsck":

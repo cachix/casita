@@ -362,6 +362,8 @@ impl DataPinLease {
             pending.push(Arc::downgrade(&request));
         }
         #[cfg(all(test, feature = "s3"))]
+        crate::repository::pin_batch::queued().await;
+        #[cfg(all(test, feature = "s3"))]
         let deadline = self
             .0
             .window

@@ -214,38 +214,45 @@ where
                 })
                 .collect();
             let ingest_file = &ingest_file;
+            #[cfg(all(test, feature = "s3"))]
+            let mut slots = crate::repository::pin_batch::slots(walked_entries, concurrency.get());
             let ingests = stream::iter(prepared)
                 .enumerate()
-                .map(|(index, (root_index, entry, known))| async move {
-                    let entry = match entry {
-                        RootedEntry::Directory { path } => Ok(FilesystemEntry::Directory { path }),
-                        RootedEntry::Symlink { path, target } => Ok(FilesystemEntry::Symlink {
-                            path,
-                            target: crate::filesystem::names::os_str_bytes(target.as_os_str())?.to_vec(),
-                        }),
-                        RootedEntry::File { path, identity } => {
-                            // A recognized file is never opened: its content is already
-                            // stored under the digest recorded for exactly this
-                            // device, inode, size and timestamps.
-                            if let (Some((size, digest)), Some(identity)) = (known, identity) {
-                                return Ok((index, (root_index, FilesystemEntry::Regular {
+                .map(move |(index, (root_index, entry, known))| {
+                    let ingest = async move {
+                        let entry = match entry {
+                            RootedEntry::Directory { path } => Ok(FilesystemEntry::Directory { path }),
+                            RootedEntry::Symlink { path, target } => Ok(FilesystemEntry::Symlink {
+                                path,
+                                target: crate::filesystem::names::os_str_bytes(target.as_os_str())?.to_vec(),
+                            }),
+                            RootedEntry::File { path, identity } => {
+                                // A recognized file is never opened: its content is already
+                                // stored under the digest recorded for exactly this
+                                // device, inode, size and timestamps.
+                                if let (Some((size, digest)), Some(identity)) = (known, identity) {
+                                    return Ok((index, (root_index, FilesystemEntry::Regular {
+                                        path,
+                                        size,
+                                        executable: identity.executable,
+                                        digest,
+                                    })));
+                                }
+                                let (size, executable, digest) =
+                                    ingest_file(root_index, path.clone(), identity).await?;
+                                Ok::<_, Error>(FilesystemEntry::Regular {
                                     path,
                                     size,
-                                    executable: identity.executable,
+                                    executable,
                                     digest,
-                                })));
+                                })
                             }
-                            let (size, executable, digest) =
-                                ingest_file(root_index, path.clone(), identity).await?;
-                            Ok::<_, Error>(FilesystemEntry::Regular {
-                                path,
-                                size,
-                                executable,
-                                digest,
-                            })
-                        }
-                    }?;
-                    Ok((index, (root_index, entry)))
+                        }?;
+                        Ok((index, (root_index, entry)))
+                    };
+                    #[cfg(all(test, feature = "s3"))]
+                    let ingest = crate::repository::pin_batch::file(slots.next(), ingest);
+                    ingest
                 });
             // A completed file frees a slot immediately, even when an earlier
             // file is still reading. Restore post-order positions within this

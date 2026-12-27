@@ -10,6 +10,8 @@ async fn benchmark_pin_window() {
         .unwrap();
     let grouped = std::env::var("CASITA_PIN_WINDOW_GROUP").as_deref() == Ok("1");
     let opening = std::env::var("CASITA_PIN_WINDOW_OPENING").as_deref() == Ok("1");
+    let batch = std::env::var("CASITA_PIN_WINDOW_BATCH").as_deref() == Ok("1");
+    assert!(!batch || (!grouped && delay_ms == 0));
     assert!(!opening || grouped);
     assert!(!grouped || delay_ms == 0);
     let concurrency = std::env::var("CASITA_PIN_WINDOW_FILES")
@@ -17,7 +19,7 @@ async fn benchmark_pin_window() {
         .parse()
         .unwrap();
     let reuse = std::env::var("CASITA_PIN_WINDOW_REUSE").as_deref() == Ok("1");
-    assert!(!reuse || (!grouped && delay_ms == 0));
+    assert!(!reuse || (!batch && !grouped && delay_ms == 0));
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let bucket = rustfs_bucket(&rustfs).await;
@@ -54,7 +56,9 @@ async fn benchmark_pin_window() {
     http.pack_puts.store(0, Ordering::Relaxed);
     let started = Instant::now();
     let ingest = window.run(repo.import(import));
-    let (result, readers, eof_waits) = if grouped {
+    let (result, readers, eof_waits) = if batch {
+        crate::repository::pin_batch::run(ingest).await
+    } else if grouped {
         crate::repository::read_group::run(opening, ingest).await
     } else {
         (ingest.await, 0, 0)
@@ -109,7 +113,9 @@ async fn benchmark_pin_window() {
         serde_json::json!({
             "root":root.to_string(), "window_ms":delay_ms, "file_concurrency":concurrency.get(),
             "opening":opening, "ledger_edits":ledger_edits,
-            "grouped":grouped, "small_readers":readers, "eof_waits":eof_waits,
+            "grouped":grouped, "small_readers":readers,
+            "eof_waits":if grouped { eof_waits } else { 0 },
+            "batch":batch, "queue_waits":if batch { eof_waits } else { 0 },
             "reuse":reuse, "pack_puts":pack_puts, "chunk_only_batches":window.chunk_only_batches(),
             "waits":waits, "chunk_batches":batches, "chunks":chunks,
             "pin_gets":gets, "pin_puts":puts, "import_nanos":nanos,

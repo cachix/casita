@@ -157,8 +157,8 @@ supply an existing `casita-lib-test` executable, which must be built with the
 
 ## S3 import pin coalescing
 
-With RustFS and GNU time on PATH, compare timers, grouped reads or pack
-reuse. The 16-file smoke case covers all variants.
+With RustFS and GNU time on PATH, compare timers, grouped reads, explicit
+queue batching or pack reuse. The 16-file smoke case covers all variants.
 
 ```sh
 benchmark run s3-pin-window --compare timers --files 128 --file-kib 8,127,128,129,1024 \
@@ -167,6 +167,8 @@ benchmark run s3-pin-window --compare grouped --files 128 --file-concurrency 1,1
   --repetitions 4 --output /tmp/pin-grouped.json
 benchmark run s3-pin-window --compare opening --files 128 --file-kib 8,15,16,17,127,128,129 \
   --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-opening.json
+benchmark run s3-pin-window --compare batch --batch-boundaries --files 128 --file-kib 8,15,16,17,127,128,129 \
+  --file-concurrency 1,16 --repetitions 4 --output /tmp/pin-batch.json
 benchmark run s3-pin-window --compare packs --files 128 --file-concurrency 1,16 \
   --repetitions 2 --output /tmp/pin-packs.json
 benchmark all --suites s3-pin-window --profile smoke --repetitions 1
@@ -198,11 +200,26 @@ open reveals their size. A cancelled or failed open releases its slot in
 the group. Only tasks already occupying a file slot participate. Compare
 `0ms`, `grouped` and `opening` with `--compare opening`.
 
+The `batch` variant groups consecutive entries on each walk page up to
+the file concurrency limit. Small files enqueue their blob, chunk and
+optional Bao identities before waiting for the group. The last member
+allows the normal pin queue to admit pending identities together. Other
+writers can still lead an earlier ledger update. No waiter holds an upload
+permit or the ledger lock. Empty files and streams leave when the writer
+sees their actual length. Cancellation drops group membership and the
+pending request. A slow file can delay the group.
+
+Use `--compare batch` for the control and queue batching. The runner
+checks the count of participating files, records `queue_waits` separately
+from EOF waits and rejects waits in serial imports. Both profiles of
+`benchmark all` include `--batch-boundaries` to compare 15, 16 and 17
+files of 8 KiB with 16 file slots, including the final partial group.
+
 The default fixture list includes `--file-kib mixed`, which cycles through
 8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
 eligible readers, rejects any EOF waits at concurrency one, and rejects
 timer waits in both grouped variants. Use `--compare all` (the default) to
-include all six variants.
+include all seven variants.
 
 The `packs` comparison uses the unmodified queue for a fresh import and
 a forced reread of the same files through another client. The `reuse` case

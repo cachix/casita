@@ -20,12 +20,18 @@ class PinWindowTests(unittest.TestCase):
             args = suite.build_parser().parse_args([*flags, "--output", "results.json"])
             self.assertEqual(args.probe_binary, binary_dir / "casita-lib-test")
             self.assertEqual(args.files, files)
+            self.assertTrue(args.batch_boundaries)
+            self.assertEqual(list(suite.BATCH_FILES), boundaries["batch_files"])
+            edge = [case for case in suite.cases(args) if case[0] == 8]
+            self.assertEqual(sorted(c[1] for c in edge), sorted(set([files, *suite.BATCH_FILES])))
+            self.assertTrue(all(16 in c[2] and "batch" in c[3] and "0ms" in c[3] for c in edge))
             self.assertEqual(args.file_kib, [*boundaries["file_kib"], "mixed"])
             self.assertEqual(list(suite.COMPARISONS[args.compare]), boundaries["variants"])
             self.assertEqual(list(suite.MIXED_KIB), boundaries["mixed_kib"])
             self.assertEqual(args.file_concurrency, boundaries["file_concurrency"])
             self.assertEqual(args.repetitions, 1)
         self.assertEqual(list(suite.WINDOWS), boundaries["window_ms"])
+        self.assertEqual(suite.COMPARISONS["batch"], ("0ms", "batch"))
         self.assertEqual(suite.COMPARISONS["packs"], ("0ms", "reuse"))
         self.assertEqual(suite.COMPARISONS["opening"], ("0ms", "grouped", "opening"))
         for variants in suite.COMPARISONS.values():
@@ -43,7 +49,7 @@ class PinWindowTests(unittest.TestCase):
     def test_probe_rejects_mismatched_imports_and_inconsistent_counts(self):
         edits = {"register.staging": 1, "release": 1, "chunk": 2, "blob+chunk": 6, "object": 1}
         counts = dict(ledger_edits=edits, opening=False, window_ms=0, file_concurrency=16,
-                      chunks=128, chunk_batches=8,
+                      chunks=128, chunk_batches=8, batch=False, queue_waits=0,
                       pin_gets=1, pin_puts=16, waits=0, grouped=False, small_readers=0, eof_waits=0,
                       root="root", import_nanos=100, chunk_only_batches=2, pack_puts=1, reuse=False)
         def output(**changes):
@@ -57,6 +63,13 @@ class PinWindowTests(unittest.TestCase):
         for changes in (dict(pack_puts=1), dict(reuse=False), dict(waits=1), dict(grouped=True)):
             with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):
                 suite.parse_sample(output(**(reuse | changes)), 16, "reuse", expected, 128)
+        batch = dict(batch=True, small_readers=128, queue_waits=120)
+        suite.parse_sample(output(**batch), 16, "batch", expected, 128)
+        for changes in (dict(batch=False), dict(queue_waits=-1), dict(queue_waits=129),
+                        dict(eof_waits=1), dict(waits=1), dict(file_concurrency=1)):
+            with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):
+                suite.parse_sample(output(**(batch | changes)), changes.get("file_concurrency", 16),
+                                   "batch", expected, 128)
         grouped = dict(grouped=True, small_readers=128, eof_waits=120)
         suite.parse_sample(output(**grouped), 16, "grouped", expected, 128)
         suite.parse_sample(output(**grouped, opening=True), 16, "opening", expected, 128)

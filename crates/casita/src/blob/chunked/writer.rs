@@ -121,6 +121,10 @@ async fn chunk_and_upload(
             .await?;
     }
 
+    #[cfg(all(test, feature = "s3"))]
+    if head.is_empty() || head.len() >= min {
+        crate::repository::pin_batch::leave();
+    }
     if head.len() < min {
         // The empty blob chunks to nothing and keeps its empty manifest, the
         // one single-chunk shape the elision below does not apply to.
@@ -142,13 +146,31 @@ async fn chunk_and_upload(
             return Ok((blob_digest, 0));
         }
         let size = head.len() as u64;
+        #[cfg(not(all(test, feature = "s3")))]
         let permit = memory_budget.reserve(head.len()).await;
+        // In the batching probe, let every sibling reach admission before
+        // reserving any upload memory, even with a one-permit budget.
+        #[cfg(all(test, feature = "s3"))]
+        let permit = if crate::repository::pin_batch::active() {
+            None
+        } else {
+            Some(memory_budget.reserve(head.len()).await)
+        };
         let (blob_digest, outboard) = hashing.finish()?;
         let mut resources = blob_resources(&base_path, blob_digest, outboard.len);
         // The chunk and its loose path, when present, are known alongside the
         // blob and Bao path before this upload. Admit the full set together.
         resources.extend(uploader.protection_resources(single_chunk_id(blob_digest)));
         pins.protect(resources).await?;
+        #[cfg(all(test, feature = "s3"))]
+        let permit = match permit {
+            Some(permit) => permit,
+            None => {
+                // Already-confirmed identities skipped the pending queue.
+                crate::repository::pin_batch::leave();
+                memory_budget.reserve(head.len()).await
+            }
+        };
         let meta = uploader
             .upload_prehashed(head, single_chunk_id(blob_digest), permit)
             .await?;
