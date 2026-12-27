@@ -67,6 +67,8 @@ class PinWindowTests(unittest.TestCase):
                         dict(pin_puts=8), dict(pin_gets=2), dict(waits=1), dict(import_nanos=0)):
             with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):
                 suite.parse_sample(output(**changes), 16, "0ms", expected, 128)
+        with self.assertRaisesRegex(suite.bench.BenchmarkError, "pin_gets=2, pin_puts=16"):
+            suite.parse_sample(output(pin_gets=2), 16, "0ms", expected, 128)
         for text in ("", output() * 2, output().replace("ok.", "FAILED.")):
             with self.assertRaises(suite.bench.BenchmarkError):
                 suite.parse_sample(text, 16, "0ms", expected, 128)

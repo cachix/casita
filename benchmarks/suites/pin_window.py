@@ -90,7 +90,8 @@ def parse_sample(output, concurrency, variant, expected, small):
             and data["chunk_batches"] < data["pin_puts"]
             and 0 <= data["waits"] <= data["chunk_batches"]
             and (window or data["waits"] == 0)):
-        raise bench.BenchmarkError("invalid pin admission counts")
+        observed = ", ".join(f"{key}={data[key]}" for key in counts)
+        raise bench.BenchmarkError(f"invalid pin admission counts: {observed}")
     return data
 
 
