@@ -25,6 +25,10 @@ Runs on Linux, macOS, and Windows.
   FastCDC chunking, and zstd compression.
 - **Named roots:** give graphs durable names, replace them atomically, and
   collect unreachable data while active readers retain what they need.
+- **Inline caches** let Rust applications store disposable metadata with
+  `Repository::commit_cache` and read it with `get`. Under disk pressure
+  the local store can discard older writes. An ordinary `commit` that
+  sets the same key makes it permanent again.
 - **Synchronization:** copy graphs between local repositories or from SSH
   sources, with independent verification at the destination. An experimental
   S3 profile supports shared repositories across runners.

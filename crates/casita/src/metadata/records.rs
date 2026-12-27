@@ -194,6 +194,11 @@ impl MetadataMutation {
         let mut mutation = Self::new();
         mutation.checks = checks;
         for change in changes {
+            if let MetadataChange::Set { key, .. } | MetadataChange::Delete { key } = &change
+                && key.namespace.as_str() == super::cache::POLICY_NAMESPACE
+            {
+                return Err(invalid("reserved inline cache policy namespace"));
+            }
             match change {
                 MetadataChange::Set { key, value } => {
                     account(&key, Some(&value))?;

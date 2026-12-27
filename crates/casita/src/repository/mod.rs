@@ -36,6 +36,7 @@ use crate::{BlobGc, BlobId, ChunkId, DirectoryId, Node};
 
 // Implementation modules share only repository-scoped state. Public names
 // remain re-exported here for the application and experimental facades.
+mod cache;
 mod closure;
 mod collection;
 mod error;

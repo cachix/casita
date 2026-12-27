@@ -845,6 +845,9 @@ impl MetadataStore for TursoMetadataStore {
     fn supports_root_retention(&self) -> bool {
         true
     }
+    fn supports_record_retention(&self) -> bool {
+        true
+    }
     fn verification_facts(&self) -> Option<Arc<dyn super::VerificationFacts>> {
         Some(Arc::new(TursoVerificationFacts {
             db: self.db.clone(),
@@ -1034,6 +1037,7 @@ impl TursoMetadataStore {
                         .map_err(state_as_database)?;
 
                     let next_revision = fresh_revision(Some(actual)).map_err(state_as_database)?;
+                    mutation.prepare_cache_policies(generation as u64);
                     let refresh = mutation.prepare_root_policies();
                     let mut result = CommitResult {
                         revision: next_revision,

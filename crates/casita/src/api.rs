@@ -698,6 +698,29 @@ impl Repository {
             .await
     }
 
+    /// Write evictable inline metadata with the same checks and value limits
+    /// as [`Self::commit`]. Sets opt in to pressure eviction. Deletes and
+    /// root removals may accompany them. Root sets and reserved `casita.*`
+    /// namespaces are rejected. The namespace, one separator byte and the
+    /// application key together must fit in 4096 bytes.
+    ///
+    /// Use the ordinary read APIs. A subsequent ordinary set restores permanent
+    /// retention. The local profile may trim before an unconditional cache write.
+    pub async fn commit_cache(
+        &self,
+        checks: Vec<MetadataCheck>,
+        changes: Vec<MetadataChange>,
+    ) -> Result<MetadataCommitResult, Error> {
+        self.inner.commit_cache(checks, changes).await.app()
+    }
+
+    /// Remove up to 256 evictable records in oldest-write order. This never
+    /// releases roots or runs object collection. A concurrent commit can cause
+    /// the pass to return zero. Freed database pages are available for reuse.
+    pub async fn trim_cache(&self, limit: usize) -> Result<usize, Error> {
+        self.inner.trim_cache(limit).await.app()
+    }
+
     /// Atomically insert, replace or delete application records and GC roots,
     /// conditional on current expected values. Checks are evaluated in input
     /// order and a conflict changes nothing. Unrelated writes do not cause
