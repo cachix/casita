@@ -157,14 +157,16 @@ supply an existing `casita-lib-test` executable, which must be built with the
 
 ## S3 import pin coalescing
 
-With RustFS and GNU time on PATH, run the timer comparison, the timer-free
-comparison or the 16-file smoke case covering all variants.
+With RustFS and GNU time on PATH, compare timers, grouped reads or pack
+reuse. The 16-file smoke case covers all variants.
 
 ```sh
 benchmark run s3-pin-window --compare timers --files 128 --file-kib 8,127,128,129,1024 \
   --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-window.json
 benchmark run s3-pin-window --compare grouped --files 128 --file-concurrency 1,16 \
   --repetitions 4 --output /tmp/pin-grouped.json
+benchmark run s3-pin-window --compare packs --files 128 --file-concurrency 1,16 \
+  --repetitions 2 --output /tmp/pin-packs.json
 benchmark all --suites s3-pin-window --profile smoke --repetitions 1
 ```
 
@@ -191,7 +193,22 @@ The default fixture list includes `--file-kib mixed`, which cycles through
 8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
 eligible readers, rejects any EOF waits at concurrency one, and rejects
 timer waits in the grouped variant. Use `--compare all` (the default) to
-include all four variants.
+include all five variants.
+
+The `packs` comparison uses the unmodified queue for a fresh import and
+a forced reread of the same files through another client. The `reuse` case
+seeds a separate root before measurement, then publishes under a new name.
+The runner requires at least one pack PUT on a fresh import and zero on
+reuse. Files at 511, 512 and 513 KiB bracket the default maximum chunk
+size. Content-defined splitting can yield multiple chunks below that size.
+
+`chunk_only_batches` counts staging ledger updates that confirmed only
+chunk identities. Updates also confirming a blob, path or other resource
+would still be required if chunk identities were removed. The count is a
+measure of the opportunity under the observed grouping. It does not show
+that any update can safely be skipped. The pack upload count is separate
+from the ledger PUT count. Process time and peak RSS include seeding on
+reuse, while import time and the HTTP counters exclude it.
 
 The probe counts HTTP GET and PUT attempts on `state/online-pins-v1` from
 import through lease cleanup. It also records successful batches containing

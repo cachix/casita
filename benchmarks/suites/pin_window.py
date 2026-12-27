@@ -14,8 +14,14 @@ from benchmarks.suites.pack.gc import generate_files, unique_positive_csv
 PROBE = "metadata::s3wal::tests::benchmark_pin_window"
 WINDOWS = (0, 1, 4)
 TIMERS = tuple(f"{ms}ms" for ms in WINDOWS)
-COMPARISONS = {"all": (*TIMERS, "grouped"), "timers": TIMERS, "grouped": ("0ms", "grouped")}
-SIZES = (8, 127, 128, 129, 1024)
+COMPARISONS = {
+    "all": (*TIMERS, "grouped", "reuse"),
+    "timers": TIMERS,
+    "grouped": ("0ms", "grouped"),
+    "packs": ("0ms", "reuse"),
+}
+SIZES = (8, 127, 128, 129, 511, 512, 513, 1024)
+MIXED_KIB = (8, 127, 128, 129, 1024)
 
 
 def file_sizes(value):
@@ -29,7 +35,7 @@ def fixture(source, files, kib):
     source.mkdir()
     small = 0
     for i in range(files):
-        size = SIZES[i % len(SIZES)]
+        size = MIXED_KIB[i % len(MIXED_KIB)]
         small += size < 128
         path = source / f"file-{i:06d}.bin"
         path.write_bytes(bench.deterministic_bytes(f"pack-gc-{i}", size * 1024))
@@ -44,12 +50,13 @@ def order(repetition, variants):
 
 
 def delay(variant):
-    return 0 if variant == "grouped" else int(variant.removesuffix("ms"))
+    return int(variant.removesuffix("ms")) if variant in TIMERS else 0
 
 
 def parse_sample(output, concurrency, variant, expected, small):
     window = delay(variant)
     grouped = variant == "grouped"
+    reuse = variant == "reuse"
     lines = [line.removeprefix("pin_window ") for line in output.splitlines()
              if line.startswith("pin_window ")]
     if len(lines) != 1 or "test result: ok. 1 passed;" not in output:
@@ -59,11 +66,15 @@ def parse_sample(output, concurrency, variant, expected, small):
     except json.JSONDecodeError as error:
         raise bench.BenchmarkError("malformed pin probe output") from error
     counts = ("window_ms", "file_concurrency", "pin_gets", "pin_puts", "import_nanos",
-              "chunk_batches", "chunks", "waits", "small_readers", "eof_waits")
+              "chunk_batches", "chunk_only_batches", "chunks", "waits", "small_readers",
+              "eof_waits", "pack_puts")
     if not isinstance(data, dict) or any(type(data.get(key)) is not int for key in counts):
         raise bench.BenchmarkError("missing or malformed pin counters")
     if (data["window_ms"], data["file_concurrency"]) != (window, concurrency):
         raise bench.BenchmarkError("unexpected pin window or file concurrency")
+    valid_packs = data["pack_puts"] == 0 if reuse else data["pack_puts"] > 0
+    if data.get("reuse") is not reuse or not valid_packs:
+        raise bench.BenchmarkError("unexpected pack upload count or reuse mode")
     readers = small if grouped else 0
     if (data.get("grouped") is not grouped or data["small_readers"] != readers
             or not 0 <= data["eof_waits"] <= max(0, readers - 1)
@@ -75,6 +86,7 @@ def parse_sample(output, concurrency, variant, expected, small):
             f"import root or chunk count changed across runs: expected {expected}, got {identity}")
     if not (data["pin_gets"] == 1 and data["import_nanos"] > 0
             and 0 < data["chunk_batches"] <= data["chunks"]
+            and 0 <= data["chunk_only_batches"] <= data["chunk_batches"]
             and data["chunk_batches"] < data["pin_puts"]
             and 0 <= data["waits"] <= data["chunk_batches"]
             and (window or data["waits"] == 0)):
@@ -118,6 +130,7 @@ def main(argv=None):
                         env = dict(os.environ, CASITA_PIN_WINDOW_SOURCE=str(source),
                                    CASITA_PIN_WINDOW_FILES=str(concurrency),
                                    CASITA_PIN_WINDOW_MS=str(delay(variant)),
+                                   CASITA_PIN_WINDOW_REUSE="1" if variant == "reuse" else "0",
                                    CASITA_PIN_WINDOW_GROUP="1" if variant == "grouped" else "0")
                         command = [str(binary), PROBE, "--exact", "--ignored", "--nocapture"]
                         timing = bench.measured_command(
@@ -142,7 +155,7 @@ def main(argv=None):
         "suite_id": "state-and-publication", "environment": environment,
         "configuration": {"files": args.files, "file_kib": args.file_kib,
                           "file_concurrency": args.file_concurrency, "variants": variants,
-                          "window_ms": sorted(set(map(delay, variants))), "mixed_kib": SIZES,
+                          "window_ms": sorted(set(map(delay, variants))), "mixed_kib": MIXED_KIB,
                           "repetitions": args.repetitions},
         "samples": samples,
     }

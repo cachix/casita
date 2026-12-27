@@ -14,17 +14,38 @@ async fn benchmark_pin_window() {
         .unwrap()
         .parse()
         .unwrap();
+    let reuse = std::env::var("CASITA_PIN_WINDOW_REUSE").as_deref() == Ok("1");
+    assert!(!reuse || (!grouped && delay_ms == 0));
     let _lock = rustfs_test_lock().lock().await;
     let rustfs = Rustfs::start();
     let bucket = rustfs_bucket(&rustfs).await;
+    // Seed through another client, outside the measured interval. A new
+    // root name forces publication even when all data is already packed.
+    let seeded = if reuse {
+        let seed =
+            rustfs_repository(Arc::new(bucket.clone().build().unwrap()), "window", "seed").await;
+        let request = crate::import::FilesystemImport::new(
+            source.clone(),
+            RootName::try_from("bench/seed").unwrap(),
+        )
+        .with_file_concurrency(concurrency);
+        let root = seed.import(request).await.unwrap();
+        drop(seed);
+        crate::flush_repository_leases().await.unwrap();
+        Some(root)
+    } else {
+        None
+    };
     let http = Arc::new(rustfs_http::Probe::default());
     let repo = rustfs_repository(http.client(&bucket), "window", "writer").await;
     let pins = repo.metadata().pin_store().await.unwrap();
     let name = RootName::try_from("bench/current").unwrap();
     let import = crate::import::FilesystemImport::new(source, name.clone())
-        .with_file_concurrency(concurrency);
+        .with_file_concurrency(concurrency)
+        .reread(reuse);
     crate::flush_repository_leases().await.unwrap();
     http.take_pin_counts();
+    http.pack_puts.store(0, Ordering::Relaxed);
     let window = Window::new(Duration::from_millis(delay_ms));
     let started = Instant::now();
     let ingest = window.run(repo.import(import));
@@ -38,6 +59,13 @@ async fn benchmark_pin_window() {
     let (waits, batches, chunks) = window.counts();
     let nanos = started.elapsed().as_nanos();
     let (gets, puts) = http.take_pin_counts();
+    let pack_puts = http.pack_puts.load(Ordering::Relaxed);
+    if let Some(seeded) = seeded {
+        assert_eq!(seeded, root);
+        assert_eq!(pack_puts, 0);
+    } else {
+        assert!(pack_puts > 0);
+    }
     let peak_kib = std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|text| {
@@ -75,6 +103,7 @@ async fn benchmark_pin_window() {
         serde_json::json!({
             "root":root.to_string(), "window_ms":delay_ms, "file_concurrency":concurrency.get(),
             "grouped":grouped, "small_readers":readers, "eof_waits":eof_waits,
+            "reuse":reuse, "pack_puts":pack_puts, "chunk_only_batches":window.chunk_only_batches(),
             "waits":waits, "chunk_batches":batches, "chunks":chunks,
             "pin_gets":gets, "pin_puts":puts, "import_nanos":nanos,
             "peak_rss_kib":peak_kib,

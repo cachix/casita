@@ -842,3 +842,81 @@ async fn remote_coordination_gc_cancellation_releases_ownership_after_io() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn pack_path_pin_retains_bytes_but_not_unpinned_chunk_entries() {
+    use crate::metadata::{DataPin, DataPinLease, PinResource, PinScope};
+    use crate::{BlobStore as _, flush_repository_leases};
+    use object_store::ObjectStoreExt;
+
+    // Seed one unrooted multi-chunk blob. A writer may have discovered its
+    // chunks before knowing the identity of the blob it is constructing.
+    let storage: Arc<dyn object_store::ObjectStore> =
+        Arc::new(object_store::memory::InMemory::new());
+    let seed = rustfs_repository(storage.clone(), "pack-pin", "seed").await;
+    let session = seed.mutation_session().await.unwrap();
+    let staged = session.stage_blob(&vec![7; 600 * 1024]).await.unwrap();
+    let payload = staged.record().payload();
+    session.publish_unrooted(vec![staged]).await.unwrap();
+    drop(session);
+    flush_repository_leases().await.unwrap();
+
+    let packed = seed.payloads().benchmark_packed();
+    let chunks = seed.payloads().chunks(&payload).await.unwrap().unwrap();
+    let kept = chunks[0].digest;
+    let other = chunks.last().unwrap().digest;
+    assert_ne!(kept, other);
+    let path = packed.pack_path_of(&kept).await.unwrap().unwrap();
+    assert_eq!(
+        packed.pack_path_of(&other).await.unwrap().as_ref(),
+        Some(&path)
+    );
+    let snapshot = seed.metadata().snapshot().await.unwrap();
+    let catalog = snapshot.payload_catalog().unwrap().to_vec();
+    drop(snapshot);
+    let pins = seed.metadata().pin_store().await.unwrap();
+    drop(packed);
+    drop(seed);
+    flush_repository_leases().await.unwrap();
+
+    // Mirror a staging lease with its original catalog and pack path, but
+    // admit just one of the two digests, independently of any blob pin.
+    let pin = DataPinLease::acquire(
+        pins.clone(),
+        DataPin {
+            scope: PinScope::Staging,
+            catalog: None,
+            resources: BTreeSet::from([
+                PinResource::Catalog(catalog),
+                PinResource::StorageObject(path.to_string()),
+                PinResource::Chunk(kept),
+            ]),
+        },
+    )
+    .await
+    .unwrap();
+    let gc = rustfs_repository(storage.clone(), "pack-pin", "collector").await;
+    assert!(gc.vacuum().await.unwrap().removed.chunks > 0);
+    flush_repository_leases().await.unwrap();
+    storage.head(&path).await.unwrap();
+    let reader = rustfs_repository(storage.clone(), "pack-pin", "reader").await;
+    let current = reader.payloads().benchmark_packed();
+    assert!(current.get(&kept).await.unwrap().is_some());
+    assert!(current.pack_path_of(&other).await.unwrap().is_none());
+    assert!(current.get(&other).await.unwrap().is_none());
+    drop(pin);
+    flush_repository_leases().await.unwrap();
+    assert!(pins.inventory().await.unwrap().pins.is_empty());
+    assert!(gc.vacuum().await.unwrap().removed.chunks > 0);
+    flush_repository_leases().await.unwrap();
+    let empty = rustfs_repository(storage, "pack-pin", "empty").await;
+    assert!(
+        empty
+            .payloads()
+            .benchmark_packed()
+            .get(&kept)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

@@ -12,6 +12,7 @@ pub(in crate::metadata) struct Window {
     delay: Duration,
     waits: AtomicU64,
     batches: AtomicU64,
+    chunk_only: AtomicU64,
     chunks: AtomicU64,
 }
 
@@ -56,9 +57,17 @@ impl Window {
     pub(super) fn record(&self, batch: &BTreeSet<PinResource>) {
         let chunks = batch.iter().filter(|r| is_chunk(r)).count() as u64;
         if chunks != 0 {
+            // Mixed batches would still have to admit the other resources.
+            if chunks == batch.len() as u64 {
+                self.chunk_only.fetch_add(1, Relaxed);
+            }
             self.batches.fetch_add(1, Relaxed);
             self.chunks.fetch_add(chunks, Relaxed);
         }
+    }
+
+    pub(in crate::metadata) fn chunk_only_batches(&self) -> u64 {
+        self.chunk_only.load(Relaxed)
     }
 
     pub(in crate::metadata) fn counts(&self) -> (u64, u64, u64) {
@@ -116,6 +125,13 @@ async fn late_chunk_joins_before_durable_admission_and_cancelled_waiter_is_omitt
     .await
     .unwrap();
     assert_eq!(window.counts(), (2, 2, 3));
+    assert_eq!(window.chunk_only_batches(), 2);
+    window.record(&BTreeSet::from([
+        chunk(5),
+        PinResource::StorageObject("pack".into()),
+    ]));
+    assert_eq!(window.counts(), (2, 3, 4));
+    assert_eq!(window.chunk_only_batches(), 2);
     crate::metadata::flush_repository_leases().await.unwrap();
     assert!(store.inventory().await.unwrap().pins.is_empty());
 }

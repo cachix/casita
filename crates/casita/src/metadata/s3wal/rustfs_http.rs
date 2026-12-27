@@ -15,6 +15,7 @@ mod rustfs_http {
         pub(super) resume: Notify,
         pin_gets: AtomicU64,
         pin_puts: AtomicU64,
+        pub(super) pack_puts: AtomicU64,
         pub(super) puts: Mutex<Vec<(&'static str, u16)>>,
     }
 
@@ -74,6 +75,9 @@ mod rustfs_http {
                 return self.client.execute(req).await;
             }
             let kind = if req.method() != "PUT" {
+                return self.client.execute(req).await;
+            } else if path.contains("/payloads/packs/b3/") {
+                self.probe.pack_puts.fetch_add(1, Ordering::Relaxed);
                 return self.client.execute(req).await;
             } else if path.ends_with("/state/manifest/MANIFEST") {
                 // Leave the uploaded fragment available for a peer to recover.
