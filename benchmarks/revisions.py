@@ -187,6 +187,11 @@ SUITE_BUILD_SPECS["git-ingest-scheduling"] = SuiteBuildSpec(
 )
 SUITE_BUILD_SPECS["git-import-profile"] = SUITE_BUILD_SPECS["git-ingest-scheduling"]
 SUITE_BUILD_SPECS["collection-phases"] = SUITE_BUILD_SPECS["graph-traversal"]
+SUITE_BUILD_SPECS["local-cache"] = SuiteBuildSpec(
+    ("build", "--release", "--example", "local_cache", "--features", "native,experimental"),
+    "--probe-binary", "local_cache", relative_artifact="release/examples/local_cache",
+    supports_no_build=False, supports_report=False,
+)
 SUITE_BUILD_SPECS["collection-reuse"] = SuiteBuildSpec(
     ("build", "--release", "--example", "collection_reuse", "--features", "native,experimental"),
     "--probe-binary", "collection_reuse", relative_artifact="release/examples/collection_reuse",

@@ -28,13 +28,26 @@ fn eligible(key: &MetadataKey) -> bool {
 // Namespace IDs cannot contain NUL. The remaining bytes are uninterpreted,
 // including an empty key, embedded NULs and invalid UTF-8.
 fn policy_key(key: &MetadataKey) -> MetadataKey {
+    policy(policy_bytes(key))
+}
+
+pub(super) fn policy_bytes(key: &MetadataKey) -> Vec<u8> {
     debug_assert!(eligible(key));
     let namespace = key.namespace.as_str();
     let mut bytes = Vec::with_capacity(namespace.len() + 1 + key.key.len());
     bytes.extend_from_slice(namespace.as_bytes());
     bytes.push(0);
     bytes.extend_from_slice(&key.key);
-    policy(bytes)
+    bytes
+}
+
+pub(super) fn stamp(generation: u64, value: &[u8]) -> [u8; 40] {
+    let mut stamp = [0; 40];
+    stamp[..8].copy_from_slice(&generation.to_be_bytes());
+    // An older writer can replace a record without clearing its marker.
+    // Never authorize deletion of different bytes.
+    stamp[8..].copy_from_slice(blake3::hash(value).as_bytes());
+    stamp
 }
 
 impl MetadataMutation {
@@ -68,14 +81,10 @@ impl MetadataMutation {
             .iter()
             .filter(|(key, _)| eligible(key))
             .map(|(key, value)| {
-                let stamp = value.as_ref().filter(|_| self.cache).map(|value| {
-                    let mut stamp = [0; 40];
-                    stamp[..8].copy_from_slice(&generation.to_be_bytes());
-                    // An older writer can replace a record without clearing its
-                    // marker. Never authorize deletion of different bytes.
-                    stamp[8..].copy_from_slice(blake3::hash(value).as_bytes());
-                    Bytes::copy_from_slice(&stamp)
-                });
+                let stamp = value
+                    .as_ref()
+                    .filter(|_| self.cache)
+                    .map(|value| Bytes::copy_from_slice(&stamp(generation, value)));
                 (policy_key(key), stamp)
             })
             .collect();

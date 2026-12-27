@@ -1,0 +1,348 @@
+"""Measure checked local cache batches in fresh processes, with optional alternating controls."""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import threading
+import time
+
+from benchmarks.suites import repository as common
+
+
+def cases(profile):
+    # A size of zero selects the deterministic mixed payload distribution.
+    yield "cache", 2150, 0, 1536
+    yield "controls", 1536, 0, 1536
+    yield "transition", 65, 256, 65
+    for mode in ("threads", "processes"):
+        yield mode, 32 if profile == "smoke" else 256, 256, 1
+    yield "sql", 2048, 768, 1
+    yield "held", 2150 if profile == "smoke" else 10000, 0, 256
+    if profile == "standard":
+        yield "layout", 100000, 256, 1536
+        yield "sorted", 100000, 256, 1536
+        yield "sorted", 2150, 0, 1536
+        for n in (100, 1000, 2000, 10000, 100000):
+            for size in (0, 256, 1024, 4096, 16384):
+                yield "cache", n, size, 1536
+        for width in (15, 16, 17, 31, 32, 33, 63, 64, 65, 66, 256, 512, 1024, 2048):
+            yield "cache", 2150, 0, width
+
+
+def check(mode, n, result):
+    if result.get("correctness") != "passed" or not result.get("samples"):
+        raise common.BenchmarkError("local cache probe did not complete its checks")
+    samples = result["samples"]
+    if mode in ("cache", "held", "layout", "sorted"):
+        for op in ("insert", "unchanged", "changed", "edit", "verify", "trim"):
+            expected = {"edit": (n + 99) // 100, "trim": min(n, 256)}.get(op, n)
+            if sum(s["records"] for s in samples if s["operation"] == op) != expected:
+                raise common.BenchmarkError(f"incomplete {op} workload")
+        for op in ("hit", "miss", "mixed", "snapshot"):
+            if {s["width"] for s in samples if s["operation"] == op} != {15, 16, 17, 31, 32, 33, 64, 256, 1024}:
+                raise common.BenchmarkError(f"incomplete {op} widths")
+        if not any(s["operation"] == "flush" and s["wal_bytes"] == 0 for s in samples):
+            raise common.BenchmarkError("checkpoint did not truncate the WAL")
+    if mode == "sorted" and sum(s["records"] for s in samples if s["operation"] == "sort-input") != n:
+        raise common.BenchmarkError("missing sort timing")
+    if mode == "sql":
+        expected = {(op, width, n // width)
+                    for width in (1, 4, 8, 16, 32, 64, 128, 256)
+                    for op in ("read-miss", "delete-miss", "insert", "replace", "same", "changed",
+                               "read-hit", "delete-hit")}
+        if {(s["operation"], s["width"], s["statements"]) for s in samples} != expected:
+            raise common.BenchmarkError("incomplete Turso comparison")
+        limit = result["wal_autocheckpoint"]
+        if [(s["limit"], s["frames"], s["automatic"]) for s in result["boundaries"]] != [
+                (limit, limit - 1, False), (limit, limit, False), (limit, limit + 1, True),
+                (limit + 1, limit + 1, False), (limit + 1, limit + 2, True)]:
+            raise common.BenchmarkError("unexpected Turso checkpoint boundary")
+    if mode in ("threads", "processes"):
+        wins = [s["won"] for s in samples if s["operation"] == "race"]
+        if sorted(wins) != [False, True] or len(samples) != 18:
+            raise common.BenchmarkError("expected one winner and 16 disjoint commits")
+    if mode == "transition" and [s["operation"] for s in samples] != ["inline-to-blob", "unrelated-roots", "blob-to-inline"]:
+        raise common.BenchmarkError("missing root transition")
+
+
+def trace_calls(trace):
+    # Keep raw times and file types for attribution to individual commit windows.
+    calls = []
+    pending = {}
+    for line in trace.splitlines():
+        # Concurrent processes can begin another sync before the first returns.
+        if "<unfinished ...>" in line and "sync(" in line:
+            pending[line.split()[0]] = line.split("<unfinished ...>")[0].rstrip()
+            continue
+        if "sync resumed>" in line:
+            start = pending.pop(line.split()[0], None)
+            if start is None:
+                raise common.BenchmarkError("sync trace missing start")
+            line = start + line.split("sync resumed>", 1)[1]
+        match = re.search(r"(\d+\.\d+) (f?datasync|fsync)\(.*?\)\s+= 0\s+<([\d.]+)>", line)
+        if match:
+            name = "other"
+            for suffix in ("casita.sqlite-wal", "casita.sqlite"):
+                if suffix + ">" in line:
+                    name = suffix
+            calls.append([int(float(match[1]) * 1e9), match[2], name, int(float(match[3]) * 1e9)])
+    if pending or not calls or len(calls) != sum("= 0" in s and "sync" in s for s in trace.splitlines()):
+        raise common.BenchmarkError("incomplete sync trace")
+    return calls
+
+
+@contextlib.contextmanager
+def recent_trim(work, enabled):
+    """Model the existing trim cooldown in an isolated fixture on a full disk."""
+    if not enabled:
+        yield
+        return
+    repo = work / "repo"
+    repo.mkdir()
+    stamp = repo / ".casita-cache-trim"
+    stamp.touch()
+    stop = threading.Event()
+    errors = []
+
+    def refresh():
+        while not stop.wait(30):
+            try:
+                stamp.touch()
+            except OSError as exc:
+                errors.append(exc)
+                return
+
+    thread = threading.Thread(target=refresh)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+    if errors:
+        raise errors[0]
+
+
+@contextlib.contextmanager
+def pressure(work, enabled):
+    if not enabled:
+        yield
+        return
+    # Bound both footprint and rate. Only touch this run's private scratch file.
+    stop = threading.Event()
+    started = threading.Event()
+    errors = []
+
+    def stress():
+        try:
+            with (work / "pressure").open("wb", buffering=0) as f:
+                block = os.urandom(1024 * 1024)
+                while not stop.is_set():
+                    f.seek(0)
+                    f.write(block)
+                    os.fsync(f.fileno())
+                    started.set()
+                    stop.wait(.005)
+        except OSError as exc:
+            errors.append(exc)
+            started.set()
+
+    thread = threading.Thread(target=stress)
+    thread.start()
+    try:
+        started.wait()
+        yield
+    finally:
+        stop.set()
+        thread.join()
+    if errors:
+        raise errors[0]
+
+
+def layout(work, n):
+    """Model a schema rebuild with stock SQLite on an offline fixture only."""
+    import sqlite3
+    source = work / "repo" / "casita.sqlite"
+    if (source.parent / "casita.sqlite-wal").exists() and (source.parent / "casita.sqlite-wal").stat().st_size:
+        raise common.BenchmarkError("layout requires a checkpointed database")
+    query = """
+        SELECT a.namespace, a.key, a.value, p.value
+        FROM fixture.metadata_records AS a JOIN fixture.metadata_records AS p
+        ON p.namespace='casita.record-retention.v1'
+        AND p.key=cast(a.namespace || x'00' || a.key AS blob)
+        WHERE a.namespace='example.eval.v1'
+    """
+    layouts = {}
+    for kind in ("combined", "integer", "without-rowid"):
+        path = work / f"{kind}.sqlite"
+        with contextlib.closing(sqlite3.connect(path, uri=True)) as db:
+            db.execute("ATTACH ? AS fixture", (source.resolve().as_uri() + "?immutable=1",))
+            db.execute("PRAGMA synchronous=FULL")
+            has_stats = db.execute("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')").fetchone()[0]
+            if not layouts:
+                target = work / "vacuum.sqlite"
+                start = time.perf_counter_ns()
+                db.execute("VACUUM fixture INTO ?", (str(target),))
+                layouts["vacuum"] = {"copy_ns": time.perf_counter_ns() - start,
+                                     "bytes": target.stat().st_size, "initial_bytes": source.stat().st_size}
+                with contextlib.closing(sqlite3.connect(target)) as compacted:
+                    if compacted.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                        raise common.BenchmarkError("compacted copy failed integrity verification")
+                    if compacted.execute("SELECT count(*) FROM metadata_records WHERE namespace=?",
+                                         ("example.eval.v1",)).fetchone() != (n,):
+                        raise common.BenchmarkError("compacted copy lost cache entries")
+            if has_stats and "existing" not in layouts:
+                layouts["existing"] = db.execute(
+                    "SELECT name,count(*),sum(pgsize),sum(unused) FROM dbstat('fixture') "
+                    "WHERE name LIKE '%metadata_records%' GROUP BY name").fetchall()
+            start = time.perf_counter_ns()
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE cache(ns " + ("INTEGER" if kind == "integer" else "TEXT") +
+                       ",key BLOB,value BLOB,stamp BLOB,PRIMARY KEY(ns,key))" +
+                       (" WITHOUT ROWID" if kind == "without-rowid" else ""))
+            select = query.replace("SELECT a.namespace", "SELECT 1") if kind == "integer" else query
+            db.execute("INSERT INTO cache " + select)
+            db.commit()
+            elapsed = time.perf_counter_ns() - start
+            if db.execute("SELECT count(*) FROM cache").fetchone()[0] != n or db.execute(
+                    select + " EXCEPT SELECT * FROM cache LIMIT 1").fetchone():
+                raise common.BenchmarkError(f"incorrect migration of {kind}")
+            layouts[kind] = {"copy_ns": elapsed, "bytes": path.stat().st_size}
+            if has_stats:
+                layouts[kind]["pages"] = db.execute(
+                    "SELECT name,count(*),sum(pgsize),sum(unused) FROM dbstat GROUP BY name").fetchall()
+    return {"sqlite": sqlite3.sqlite_version, "layouts": layouts}
+
+
+def heap_usage(log):
+    log = re.sub(r"\x1b\[[0-9;]*m", "", log)
+    sizes = re.search(r"heap total: (\d+), heap peak: (\d+)", log)
+    calls = re.findall(r"^\s*(malloc|calloc|realloc|free)\|\s*(\d+)", log, re.MULTILINE)
+    if not sizes or len(calls) != 4:
+        raise common.BenchmarkError("missing glibc libmemusage heap statistics")
+    return {"bytes": int(sizes[1]), "peak_bytes": int(sizes[2]),
+            **{name: int(count) for name, count in calls}}
+
+
+def run_one(binary, case, repetition, args):
+    mode, n, size, width = case
+    with tempfile.TemporaryDirectory(dir=args.work_dir, prefix="local-cache-") as directory:
+        work = pathlib.Path(directory)
+        command = [binary, work / "repo", mode, str(n), str(size), str(width)]
+        if mode == "layout":
+            command[2] = "cache"
+        if mode == "sql":
+            command[3] = str(repetition)
+        if args.trace_sync:
+            # Avoid a ptrace stop on every unrelated read.
+            command = ["strace", "-qq", "-f", "--seccomp-bpf", "-ttt", "-T", "-y",
+                       "-e", "trace=fsync,fdatasync",
+                       "-o", work / "trace", *command]
+        if args.allocations and mode == "processes":
+            raise common.BenchmarkError("measure allocations in a single process")
+        # Multiple passes over the largest disk-backed fixtures can exceed
+        # fifteen minutes on a busy volume even when every commit succeeds.
+        timeout = 3600 if n >= 100000 else 900
+        cooldown = args.recent_trim and mode in {"cache", "sorted", "held", "layout", "threads", "processes"}
+        with recent_trim(work, cooldown), pressure(work, args.pressure):
+            start = time.monotonic()
+            if args.allocations:
+                proc = subprocess.run(command, env={**os.environ, "LD_PRELOAD": "libmemusage.so"},
+                                      capture_output=True, timeout=timeout)
+                if proc.returncode:
+                    raise common.BenchmarkError(proc.stderr.decode(errors="replace")[-2000:])
+                result = json.loads(proc.stdout)
+                result["heap"] = heap_usage(proc.stderr.decode())
+            else:
+                result = json.loads(subprocess.check_output(command, timeout=timeout))
+            result["process_wall_seconds"] = time.monotonic() - start
+        result["recent_trim"] = cooldown
+        check(mode, n, result)
+        if mode in ("controls", "layout"):
+            # The cache fixture ends with one bounded trim.
+            result["layout"] = layout(work, n if mode == "controls" else max(n - 256, 0))
+        if args.trace_sync:
+            result["syncs"] = trace_calls((work / "trace").read_text())
+        return result
+
+
+def summarize(rows):
+    groups = {}
+    for sample in rows:
+        key = sample["operation"], sample.get("width")
+        groups.setdefault(key, []).append(sample)
+    for (op, width), group in groups.items():
+        durations = [ns for s in group for ns in s.get("calls_ns", [s.get("wall_ns", s.get("execute_ns"))])]
+        total = sum(durations)
+        records = sum(s.get("records", 2048) for s in group)
+        yield {"operation": op, "width": width, "records": records, "calls": len(durations),
+               "wall_seconds": total / 1e9, "records_per_second": records * 1e9 / total,
+               **{f"p{p}_ns": common.percentile(durations, p / 100) for p in (50, 95, 99)
+                  if len(durations) >= {50: 2, 95: 20, 99: 100}[p]}}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--probe-binary", type=pathlib.Path, required=True)
+    parser.add_argument("--baseline-binary", type=pathlib.Path)
+    parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--profile", choices=["smoke", "standard"], default="standard")
+    parser.add_argument("--case", action="append", help="mode,records,size,write-width (repeatable)")
+    instrumentation = parser.add_mutually_exclusive_group()
+    instrumentation.add_argument("--allocations", action="store_true", help="separate glibc libmemusage run")
+    instrumentation.add_argument("--trace-sync", action="store_true", help="separate Linux strace run")
+    parser.add_argument("--recent-trim", action="store_true",
+                        default=os.environ.get("CASITA_BENCH_LOCAL_CACHE_RECENT_TRIM") == "1",
+                        help="simulate recent cache maintenance on the private repository fixture")
+    parser.add_argument("--pressure", action="store_true", help="concurrent writes and syncs")
+    parser.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path(tempfile.gettempdir()))
+    parser.add_argument("--output", type=pathlib.Path, required=True)
+    args = parser.parse_args(argv)
+    if args.allocations and not args.case:
+        parser.error("use --allocations with explicit single-process cases")
+    if args.repetitions < 1:
+        parser.error("repetitions must be positive")
+    plans = list(cases(args.profile))
+    if args.case:
+        plans = []
+        for raw in args.case:
+            mode, n, size, width = raw.split(",")
+            n, size, width = int(n), int(size), int(width)
+            if mode not in {"cache", "held", "layout", "sorted", "controls", "threads", "processes", "transition", "sql"}:
+                parser.error("unknown workload mode")
+            if n < 1 or not 1 <= width <= 2048 or not 0 <= size <= 16384:
+                parser.error("expected a positive count, 0 to 16384 bytes and a width of 1 to 2048")
+            if mode == "sql" and (n, size, width) != (2048, 768, 1):
+                parser.error("the SQL sweep requires sql,2048,768,1")
+            if mode not in {"cache", "held", "layout", "sorted", "sql"} and n > 2048:
+                parser.error("a single commit can contain at most 2048 pairs")
+            plans.append((mode, n, size, width))
+    binaries = [("candidate", args.probe_binary.resolve())]
+    if args.baseline_binary:
+        binaries.insert(0, ("baseline", args.baseline_binary.resolve()))
+    artifacts = {}
+    for label, path in binaries:
+        with path.open("rb") as f:
+            artifacts[label] = hashlib.file_digest(f, "sha256").hexdigest()
+    result = {"schema_version": 1, "result_schema": "casita.local-cache.v1",
+              "suite_id": "state-and-publication", "profile": args.profile,
+              "environment": common.environment_metadata(args.work_dir), "artifacts": artifacts,
+              "pressure": args.pressure, "trace_sync": args.trace_sync, "recent_trim": args.recent_trim,
+              "allocations": args.allocations, "samples": []}
+    for case in plans:
+        for i in range(1, args.repetitions + 1):
+            for label, binary in binaries if i % 2 else reversed(binaries):
+                print(*case, label, i, flush=True)
+                load = os.getloadavg() if hasattr(os, "getloadavg") else None
+                run = run_one(binary, case, i, args)
+                result["samples"].append({"status": "ok", "implementation": "casita", "variant": label,
+                                          "workload": case, "repetition": i, "load": load,
+                                          "operations": list(summarize(run["samples"])), "raw": run})
+        common.write_atomic(args.output, json.dumps(result) + "\n")
+    return 0

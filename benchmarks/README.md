@@ -1,5 +1,72 @@
 # Benchmark suite
 
+## Local metadata cache
+
+Build the probe and run it against fresh temporary repositories. The default
+standard matrix includes 100,000 records of 16 KiB each and needs several GiB
+of free space. Use a volume below the local disk-pressure threshold so autonomous
+trimming does not invalidate the readback checks. If this checkout has no
+Cargo.lock, the investigation includes the exact dependency lock used here.
+
+If the fixture volume has reached 80% usage, use `--recent-trim` to
+isolate publication or contention. This explicitly simulates the existing
+60-second maintenance cooldown by touching the advisory trim marker every
+30 seconds in the private fixture. It applies to cache, sorted,
+held, layout, threads and processes. It does not measure admission under
+disk pressure. Each raw result records whether this control was active.
+For `benchmark all`, set `CASITA_BENCH_LOCAL_CACHE_RECENT_TRIM=1` for the
+same control. It defaults to off.
+
+```sh
+test -e Cargo.lock || gzip -dc benchmarks/reports/2026-12-27-local-cache/Cargo.lock.gz > Cargo.lock
+cargo build --release --locked --no-default-features --features native,experimental --example local_cache
+benchmark run local-cache --probe-binary target/release/examples/local_cache \
+  --profile smoke --repetitions 1 --output /tmp/cache.json
+benchmark all --suites local-cache --bin-dir target/release/examples --output /tmp/cache-all
+```
+
+Add `--baseline-binary PATH` to alternate two builds on identical inputs.
+Use `--work-dir PATH` for the fixture filesystem. Select individual workloads
+with repeatable `--case MODE,RECORDS,BYTES,WRITE_WIDTH`. For example,
+`--case cache,2150,0,1536` exercises the synthetic evaluator distribution.
+The zero selects mixed sizes averaging 832 B, including a 1-in-32 tail of
+8 KiB. It models precompressed application bytes at an assumed 3 to 1 ratio
+for the 4 MiB uncompressed budget. Values and binary keys are deterministic.
+Each record has a corresponding potential blob root to remove. Casita's
+4096-change cap allows at most 2048 such pairs. The probe waits for each
+publication. It does not time evaluator work, LZ4 or overlap with evaluation.
+
+The cache fixture measures initialization, empty misses, insertion, last-handle
+drop, reopen, restart reads, misses in a populated store, hits, alternating
+misses and hits, retained snapshots, identical and changed overwrites, a 1%
+edit, complete readback, flush and trim. The held variant retains the initial
+snapshot across inserts. The sorted variant orders the same keys across
+commit boundaries and times the global sort separately. It leaves the
+incremental edit order unchanged. The transition case publishes a real staged blob
+under multiple roots and replaces it with inline values. Concurrent tasks and
+child processes race a conditional batch, then publish disjoint ranges while a
+reader checks atomic visibility. The controls measure setup costs and compare
+physical layouts with an offline SQLite copy of the closed fixture. The
+layout case repeats the cache workload and copies its survivors after trim. The SQL
+case isolates Turso preparation, execution and commit at eight widths, and
+tests checkpoints from 999 through 1002 frames.
+
+In the JSON, each process has raw samples plus per-operation totals and
+nearest-rank latency percentiles with at least 2, 20 and 100 calls for p50,
+p95 and p99. Inputs and validation are outside timed repository operations.
+CPU is process-wide. Linux additionally reports the process peak RSS,
+task scheduler delay and kernel-accounted bytes written. WAL and database
+sizes are file lengths at phase boundaries. Use a separate Linux
+`--trace-sync` run for successful fsync and fdatasync times. The tracer uses
+strace's syscall filter to limit tracing overhead. The `--pressure` option
+continuously overwrites and syncs a private 1 MiB file
+on the fixture volume, waiting 5 ms after each sync. On glibc systems,
+use `--allocations` with an explicit single-process case for a separate
+libmemusage run. Both instrumentation modes affect latency.
+
+See the [local cache investigation](reports/2026-12-27-local-cache/README.md)
+for workload details, limitations and the paired procedure.
+
 ## Retention sets
 
 Run `cargo bench --no-default-features --features native,experimental --bench retention_set`
