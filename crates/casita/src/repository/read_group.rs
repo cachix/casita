@@ -15,6 +15,7 @@ const STREAMING: u64 = crate::blob::DEFAULT_AVG_CHUNK_SIZE as u64 / 2;
 
 #[derive(Default)]
 struct Group {
+    before_open: bool,
     open: Weak<watch::Sender<()>>,
     readers: usize,
     waits: usize,
@@ -24,32 +25,61 @@ tokio::task_local! {
     static GROUP: RefCell<Group>;
 }
 
-pub(crate) async fn run<F: Future>(import: F) -> (F::Output, usize, usize) {
+pub(crate) async fn run<F: Future>(before_open: bool, import: F) -> (F::Output, usize, usize) {
     GROUP
-        .scope(RefCell::default(), async {
-            let result = import.await;
-            GROUP.with(|g| {
-                let g = g.borrow();
-                (result, g.readers, g.waits)
-            })
-        })
+        .scope(
+            RefCell::new(Group {
+                before_open,
+                ..Group::default()
+            }),
+            async {
+                let result = import.await;
+                GROUP.with(|g| {
+                    let g = g.borrow();
+                    (result, g.readers, g.waits)
+                })
+            },
+        )
         .await
 }
 
-pub(super) fn reader<R: AsyncRead + Unpin>(source: R, size: u64) -> impl AsyncRead + Unpin {
+type Member = Arc<watch::Sender<()>>;
+
+impl Group {
+    fn join(&mut self) -> Member {
+        if let Some(open) = self.open.upgrade() {
+            return open;
+        }
+        let open = Arc::new(watch::channel(()).0);
+        self.open = Arc::downgrade(&open);
+        open
+    }
+}
+
+// Only polled file tasks may join. Each already owns a file slot, so a
+// waiter can never depend on an unopened file queued behind its own slot.
+// Dropping an in-flight open on error or cancellation releases membership.
+pub(super) fn opening() -> Option<Member> {
+    GROUP
+        .try_with(|g| {
+            let mut group = g.borrow_mut();
+            group.before_open.then(|| group.join())
+        })
+        .ok()
+        .flatten()
+}
+
+pub(super) fn reader<R: AsyncRead + Unpin>(
+    source: R,
+    size: u64,
+    opening: Option<Member>,
+) -> impl AsyncRead + Unpin {
     let member = if (1..STREAMING).contains(&size) {
         GROUP
-            .try_with(|group| {
-                let mut group = group.borrow_mut();
+            .try_with(|g| {
+                let mut group = g.borrow_mut();
                 group.readers += 1;
-                // Only already open files participate. No target count to fill,
-                // and no new members once the first reader starts waiting.
-                if let Some(open) = group.open.upgrade() {
-                    return open;
-                }
-                let open = Arc::new(watch::channel(()).0);
-                group.open = Arc::downgrade(&open);
-                open
+                opening.unwrap_or_else(|| group.join())
             })
             .ok()
     } else {
@@ -65,7 +95,7 @@ pub(super) fn reader<R: AsyncRead + Unpin>(source: R, size: u64) -> impl AsyncRe
 
 struct Reader<R> {
     source: R,
-    member: Option<Arc<watch::Sender<()>>>,
+    member: Option<Member>,
     seen: u64,
     waiting: Option<BoxFuture<'static, ()>>,
 }
@@ -124,13 +154,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for Reader<R> {
 #[tokio::test]
 async fn eof_waits_only_for_current_siblings_and_cancellation_releases_it() {
     use tokio::io::AsyncReadExt;
-    let ((), readers, waits) = run(async {
-        let mut first = reader(&b"abc"[..], 3);
-        let sibling = reader(tokio::io::empty(), 1);
+    let ((), readers, waits) = run(false, async {
+        let mut first = reader(&b"abc"[..], 3, None);
+        let sibling = reader(tokio::io::empty(), 1, None);
         let mut data = Vec::new();
         let mut reading = Box::pin(first.read_to_end(&mut data));
         assert!(futures::poll!(&mut reading).is_pending());
-        let mut late = reader(tokio::io::empty(), 1);
+        let mut late = reader(tokio::io::empty(), 1, None);
         let mut buf = [0];
         assert!(futures::poll!(Box::pin(late.read(&mut buf))).is_ready());
         drop(sibling);
@@ -145,10 +175,10 @@ async fn eof_waits_only_for_current_siblings_and_cancellation_releases_it() {
 #[tokio::test]
 async fn streaming_files_and_growth_release_small_siblings() {
     use tokio::io::AsyncReadExt;
-    let ((), readers, waits) = run(async {
-        let mut first = reader(tokio::io::empty(), 1);
-        let _large = reader(tokio::io::empty(), STREAMING);
-        let mut growing = reader(tokio::io::repeat(1), STREAMING - 1);
+    let ((), readers, waits) = run(false, async {
+        let mut first = reader(tokio::io::empty(), 1, None);
+        let _large = reader(tokio::io::empty(), STREAMING, None);
+        let mut growing = reader(tokio::io::repeat(1), STREAMING - 1, None);
         let mut buf = [0];
         let mut eof = Box::pin(first.read(&mut buf));
         assert!(futures::poll!(&mut eof).is_pending());
@@ -165,10 +195,10 @@ async fn streaming_files_and_growth_release_small_siblings() {
 #[tokio::test]
 async fn last_eof_releases_the_group_without_a_timer() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let ((), readers, waits) = run(async {
+    let ((), readers, waits) = run(false, async {
         let (mut delayed, stream) = tokio::io::duplex(8);
-        let mut slow = reader(stream, 1);
-        let mut fast = reader(&b"ready"[..], 5);
+        let mut slow = reader(stream, 1, None);
+        let mut fast = reader(&b"ready"[..], 5, None);
         let mut data = Vec::new();
         let mut reading = Box::pin(fast.read_to_end(&mut data));
         assert!(futures::poll!(&mut reading).is_pending());
@@ -183,4 +213,26 @@ async fn last_eof_releases_the_group_without_a_timer() {
     })
     .await;
     assert_eq!((readers, waits), (2, 1));
+}
+
+#[tokio::test]
+async fn pending_opens_hold_only_their_original_group() {
+    use tokio::io::AsyncReadExt;
+    let ((), readers, waits) = run(true, async {
+        let mut first = reader(tokio::io::empty(), 1, opening());
+        let slow = opening();
+        let cancelled = opening();
+        let mut buf = [0];
+        let mut eof = Box::pin(first.read(&mut buf));
+        assert!(futures::poll!(&mut eof).is_pending());
+        let late = opening();
+        drop(cancelled);
+        assert!(futures::poll!(&mut eof).is_pending());
+        // A streaming file gives up membership as soon as its size is known.
+        let _streaming = reader(tokio::io::empty(), STREAMING, slow);
+        assert!(matches!(futures::poll!(&mut eof), Poll::Ready(Ok(0))));
+        drop(late);
+    })
+    .await;
+    assert_eq!((readers, waits), (1, 1));
 }

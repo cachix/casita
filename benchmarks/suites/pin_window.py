@@ -14,13 +14,15 @@ from benchmarks.suites.pack.gc import generate_files, unique_positive_csv
 PROBE = "metadata::s3wal::tests::benchmark_pin_window"
 WINDOWS = (0, 1, 4)
 TIMERS = tuple(f"{ms}ms" for ms in WINDOWS)
+GROUPS = ("grouped", "opening")
 COMPARISONS = {
-    "all": (*TIMERS, "grouped", "reuse"),
+    "all": (*TIMERS, *GROUPS, "reuse"),
     "timers": TIMERS,
     "grouped": ("0ms", "grouped"),
+    "opening": ("0ms", *GROUPS),
     "packs": ("0ms", "reuse"),
 }
-SIZES = (8, 127, 128, 129, 511, 512, 513, 1024)
+SIZES = (8, 15, 16, 17, 127, 128, 129, 511, 512, 513, 1024)
 MIXED_KIB = (8, 127, 128, 129, 1024)
 
 
@@ -55,7 +57,8 @@ def delay(variant):
 
 def parse_sample(output, concurrency, variant, expected, small):
     window = delay(variant)
-    grouped = variant == "grouped"
+    grouped = variant in GROUPS
+    opening = variant == "opening"
     reuse = variant == "reuse"
     lines = [line.removeprefix("pin_window ") for line in output.splitlines()
              if line.startswith("pin_window ")]
@@ -76,8 +79,10 @@ def parse_sample(output, concurrency, variant, expected, small):
     if data.get("reuse") is not reuse or not valid_packs:
         raise bench.BenchmarkError("unexpected pack upload count or reuse mode")
     readers = small if grouped else 0
-    if (data.get("grouped") is not grouped or data["small_readers"] != readers
-            or not 0 <= data["eof_waits"] <= max(0, readers - 1)
+    # The last open can turn out to be a streaming file and release every small reader.
+    max_waits = readers if opening else max(0, readers - 1)
+    if (data.get("grouped") is not grouped or data.get("opening") is not opening
+            or data["small_readers"] != readers or not 0 <= data["eof_waits"] <= max_waits
             or (concurrency == 1 and data["eof_waits"])):
         raise bench.BenchmarkError("unexpected small-file group participation")
     identity = (data.get("root"), data["chunks"])
@@ -92,6 +97,14 @@ def parse_sample(output, concurrency, variant, expected, small):
             and (window or data["waits"] == 0)):
         observed = ", ".join(f"{key}={data[key]}" for key in counts)
         raise bench.BenchmarkError(f"invalid pin admission counts: {observed}")
+    edits = data.get("staging_edits")
+    if (not isinstance(edits, dict)
+            or any(not kind or type(value) is not int or value < 1 for kind, value in edits.items())
+            or not edits.get("register") or edits.get("register") != edits.get("release")
+            or edits.get("chunk", 0) != data["chunk_only_batches"]
+            or sum(v for k, v in edits.items() if "chunk" in k.split("+")) != data["chunk_batches"]
+            or sum(edits.values()) > data["pin_puts"]):
+        raise bench.BenchmarkError(f"inconsistent staging edit counts: {edits}")
     return data
 
 
@@ -132,7 +145,8 @@ def main(argv=None):
                                    CASITA_PIN_WINDOW_FILES=str(concurrency),
                                    CASITA_PIN_WINDOW_MS=str(delay(variant)),
                                    CASITA_PIN_WINDOW_REUSE="1" if variant == "reuse" else "0",
-                                   CASITA_PIN_WINDOW_GROUP="1" if variant == "grouped" else "0")
+                                   CASITA_PIN_WINDOW_OPENING="1" if variant == "opening" else "0",
+                                   CASITA_PIN_WINDOW_GROUP="1" if variant in GROUPS else "0")
                         command = [str(binary), PROBE, "--exact", "--ignored", "--nocapture"]
                         timing = bench.measured_command(
                             bench.CommandSpec([command], work, env), work / "stdout", work / "stderr")

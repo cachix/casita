@@ -2128,10 +2128,10 @@
       "title": "RustFS staging pin coalescing at fixed file concurrency",
       "boundaries": {
         "window_ms": [0, 1, 4],
-        "variants": ["0ms", "1ms", "4ms", "grouped", "reuse"],
+        "variants": ["0ms", "1ms", "4ms", "grouped", "opening", "reuse"],
         "mixed_kib": [8, 127, 128, 129, 1024],
         "file_concurrency": [1, 16],
-        "file_kib": [8, 127, 128, 129, 511, 512, 513, 1024],
+        "file_kib": [8, 15, 16, 17, 127, 128, 129, 511, 512, 513, 1024],
         "files": [16, 128]
       },
       "kind": "module",

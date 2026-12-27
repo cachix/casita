@@ -165,6 +165,8 @@ benchmark run s3-pin-window --compare timers --files 128 --file-kib 8,127,128,12
   --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-window.json
 benchmark run s3-pin-window --compare grouped --files 128 --file-concurrency 1,16 \
   --repetitions 4 --output /tmp/pin-grouped.json
+benchmark run s3-pin-window --compare opening --files 128 --file-kib 8,15,16,17,127,128,129 \
+  --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-opening.json
 benchmark run s3-pin-window --compare packs --files 128 --file-concurrency 1,16 \
   --repetitions 2 --output /tmp/pin-packs.json
 benchmark all --suites s3-pin-window --profile smoke --repetitions 1
@@ -189,11 +191,18 @@ the same scheduler turn. A lone reader proceeds immediately. A slow member
 can delay its peers. Errors, cancellation and growth to the streaming size
 release membership. The group uses the existing file slots and buffers.
 
+The `opening` variant joins the group just before a file task starts
+opening its file. The first EOF closes the group to new members. A slow
+open can delay the group. Empty and streaming files leave as soon as the
+open reveals their size. A cancelled or failed open releases its slot in
+the group. Only tasks already occupying a file slot participate. Compare
+`0ms`, `grouped` and `opening` with `--compare opening`.
+
 The default fixture list includes `--file-kib mixed`, which cycles through
 8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
 eligible readers, rejects any EOF waits at concurrency one, and rejects
-timer waits in the grouped variant. Use `--compare all` (the default) to
-include all five variants.
+timer waits in both grouped variants. Use `--compare all` (the default) to
+include all six variants.
 
 The `packs` comparison uses the unmodified queue for a fresh import and
 a forced reread of the same files through another client. The `reuse` case
@@ -211,6 +220,13 @@ from the ledger PUT count. Process time and peak RSS include seeding on
 reuse, while import time and the HTTP counters exclude it.
 See the [pack pin results](reports/2026-12-27-s3-pack-pins/README.md)
 for the vacuum check and the fresh and reuse request counts.
+
+`staging_edits` counts registrations, releases and confirmed staging
+updates by resource kind. Each update counts once. For example,
+`bao+blob+chunk` protects the Bao path, blob and chunk in the same edit.
+The 15, 16 and 17 KiB inputs cover the first Bao outboard boundary. The
+runner reconciles chunk edits with the existing batch counters and checks
+that staging edits never exceed total ledger PUT attempts.
 
 The probe counts HTTP GET and PUT attempts on `state/online-pins-v1` from
 import through lease cleanup. It also records successful batches containing

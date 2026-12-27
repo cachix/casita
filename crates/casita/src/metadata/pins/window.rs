@@ -1,9 +1,9 @@
 //! Test-only staging experiment. Keep the queue, gate and durable admission
 //! protocol identical across cases. No production timer or configuration.
 use super::{PinResource, PinScope};
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -14,6 +14,7 @@ pub(in crate::metadata) struct Window {
     batches: AtomicU64,
     chunk_only: AtomicU64,
     chunks: AtomicU64,
+    edits: Mutex<BTreeMap<String, u64>>,
 }
 
 tokio::task_local! {
@@ -54,7 +55,36 @@ impl Window {
         }
     }
 
+    pub(super) fn edit(&self, kind: &str) {
+        *self
+            .edits
+            .lock()
+            .unwrap()
+            .entry(kind.to_owned())
+            .or_default() += 1;
+    }
+
+    pub(in crate::metadata) fn edits(&self) -> BTreeMap<String, u64> {
+        self.edits.lock().unwrap().clone()
+    }
+
     pub(super) fn record(&self, batch: &BTreeSet<PinResource>) {
+        // Count each confirmed edit once, including batches with mixed identities.
+        let kinds = batch
+            .iter()
+            .map(|resource| match resource {
+                PinResource::Chunk(_) => "chunk",
+                PinResource::Blob(_) => "blob",
+                PinResource::Object(_) => "object",
+                PinResource::Catalog(_) => "catalog",
+                PinResource::MetadataObject(_) => "metadata",
+                PinResource::StorageObject(path) => path
+                    .rsplit_once("/b3/")
+                    .and_then(|(prefix, _)| prefix.rsplit('/').next())
+                    .unwrap_or("storage"),
+            })
+            .collect::<BTreeSet<_>>();
+        self.edit(&kinds.into_iter().collect::<Vec<_>>().join("+"));
         let chunks = batch.iter().filter(|r| is_chunk(r)).count() as u64;
         if chunks != 0 {
             // Mixed batches would still have to admit the other resources.
@@ -134,4 +164,13 @@ async fn late_chunk_joins_before_durable_admission_and_cancelled_waiter_is_omitt
     assert_eq!(window.chunk_only_batches(), 2);
     crate::metadata::flush_repository_leases().await.unwrap();
     assert!(store.inventory().await.unwrap().pins.is_empty());
+    assert_eq!(
+        window.edits(),
+        BTreeMap::from([
+            ("register".to_string(), 1),
+            ("release".to_string(), 1),
+            ("chunk".to_string(), 2),
+            ("chunk+storage".to_string(), 1),
+        ])
+    );
 }
