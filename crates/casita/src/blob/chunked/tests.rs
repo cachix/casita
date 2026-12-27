@@ -3606,17 +3606,19 @@ async fn blob_coadmits_known_identities_and_bao_path() {
         let bytes = vec![size as u8; size];
         let blob = write_blob(&store, &bytes).await;
         let inventory = ledger.inventory().await.unwrap();
-        // Both layouts coadmit a sole chunk, including its loose path, with
-        // the blob after EOF. Only a chunk cut at the maximum is emitted before
-        // the blob identity is known, so it needs one later protection edit.
+        // A maximum-sized chunk can be emitted before EOF. With spare
+        // upload slots its protection still starts after EOF here.
         assert_eq!(
             inventory.revision - before,
-            if size == average as usize * 2 { 2 } else { 1 },
+            1,
             "layout={layout} average={average} size={size}"
         );
         let resources = &inventory.pins[&token].resources;
         assert!(resources.contains(&PinResource::Blob(blob)));
         assert!(resources.contains(&PinResource::Chunk(single_chunk_id(blob))));
+        assert!(!resources.contains(&PinResource::StorageObject(
+            blob_path(&Path::from("blobs"), &blob).to_string()
+        )));
         let bao = PinResource::StorageObject(
             sharded_path(&Path::from("blobs"), "bao", blob.as_digest()).to_string(),
         );
@@ -3865,6 +3867,84 @@ impl crate::metadata::PinStore for RefusalCountingLedger {
         token: &crate::metadata::PinToken,
     ) -> Result<(), crate::MetadataError> {
         self.inner.finish_deletions(token).await
+    }
+}
+
+#[tokio::test]
+async fn manifest_claim_blocks_only_chunks_still_pending_at_eof() {
+    use crate::metadata::{DataPin, DataPinLease, PinResource, PinScope, PinStore};
+    use std::collections::BTreeSet;
+
+    // FastCDC emits a full chunk before it sees EOF, then a one-byte tail.
+    let bytes = vec![0; 2049];
+    let blob = BlobId::new(Digest::hash(&bytes));
+    let first = ChunkId::new(Digest::hash(&bytes[..2048]));
+    let last = ChunkId::new(Digest::hash(&bytes[2048..]));
+    let base = Path::from("blobs");
+    let manifest = PinResource::StorageObject(blob_path(&base, &blob).to_string());
+    for slots in [1, 2] {
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        let store = small_blob_pin_store(objects.clone(), "loose", 1024)
+            .await
+            .with_chunk_upload_concurrency(std::num::NonZeroUsize::new(slots).unwrap());
+        let ledger = Arc::new(RefusalCountingLedger::default());
+        let claim = ledger
+            .claim_deletions(0, BTreeSet::from([manifest.clone()]))
+            .await
+            .unwrap()
+            .unwrap();
+        let pin = DataPinLease::acquire(
+            ledger.clone(),
+            DataPin {
+                scope: PinScope::Staging,
+                catalog: None,
+                resources: BTreeSet::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let token = pin.token().clone();
+        let batch = store.begin_pinned_batch(pin).unwrap();
+        let writing = tokio::spawn({
+            let store = store.clone();
+            let bytes = bytes.clone();
+            async move { write_blob(&store, &bytes).await }
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            ledger.refused_at_least(2),
+        )
+        .await
+        .unwrap();
+        let inventory = ledger.inventory().await.unwrap();
+        let held = &inventory.pins[&token].resources;
+        // A single slot forces the first upload to make progress before EOF.
+        // With two slots both hashes reach admission after EOF.
+        assert_eq!(held.contains(&PinResource::Chunk(first)), slots == 1);
+        assert_eq!(
+            objects.head(&chunk_path(&base, &first)).await.is_ok(),
+            slots == 1
+        );
+        assert!(!held.contains(&PinResource::Chunk(last)));
+        assert!(!held.contains(&PinResource::Blob(blob)));
+        assert!(!held.contains(&manifest));
+        assert!(matches!(
+            objects.head(&chunk_path(&base, &last)).await,
+            Err(object_store::Error::NotFound { .. })
+        ));
+
+        ledger.finish_deletions(&claim).await.unwrap();
+        assert_eq!(writing.await.unwrap(), blob);
+        let inventory = ledger.inventory().await.unwrap();
+        let held = &inventory.pins[&token].resources;
+        assert!(held.contains(&PinResource::Chunk(first)));
+        assert!(held.contains(&PinResource::Chunk(last)));
+        assert!(held.contains(&PinResource::Blob(blob)));
+        assert!(held.contains(&manifest));
+        assert_eq!(read_blob(&store, &blob).await.unwrap(), bytes);
+        drop(batch);
+        crate::flush_repository_leases().await.unwrap();
+        assert!(ledger.inventory().await.unwrap().pins.is_empty());
     }
 }
 

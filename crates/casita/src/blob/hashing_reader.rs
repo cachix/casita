@@ -14,13 +14,25 @@ use crate::verified::ingest::{IngestHasher, OutboardData};
 /// Published only after a read with spare buffer capacity observes EOF. The chunker can
 /// inspect this while it still holds a mutable borrow of the hashing reader.
 #[derive(Default)]
-pub(crate) struct HashCompletion(OnceLock<(BlobId, u64, u64)>);
+pub(crate) struct HashCompletion(OnceLock<CompletedBlob>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CompletedBlob {
+    pub digest: BlobId,
+    pub size: u64,
+    pub outboard_len: u64,
+}
 
 impl HashCompletion {
-    /// The blob identity and outboard length are known together at EOF.
+    /// Any pending chunk can share protection with the blob once EOF is known.
+    pub(crate) fn blob(&self) -> Option<CompletedBlob> {
+        self.0.get().copied()
+    }
+
+    /// Only a chunk covering the entire input can also reuse the blob hash.
     pub(crate) fn single_blob(&self, offset: u64, length: usize) -> Option<(BlobId, u64)> {
-        let &(digest, size, outboard_len) = self.0.get()?;
-        (offset == 0 && length as u64 == size).then_some((digest, outboard_len))
+        let blob = self.blob()?;
+        (offset == 0 && length as u64 == blob.size).then_some((blob.digest, blob.outboard_len))
     }
 }
 
@@ -82,9 +94,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for HashingReader<'_, R> {
                 let result = this.hasher.take().expect("hasher is present").finish();
                 match result {
                     Ok((digest, outboard)) => {
-                        this.completion
-                            .0
-                            .get_or_init(|| (digest, this.size, outboard.len));
+                        this.completion.0.get_or_init(|| CompletedBlob {
+                            digest,
+                            size: this.size,
+                            outboard_len: outboard.len,
+                        });
                         this.finished = Some((digest, outboard));
                     }
                     Err(error) => return Poll::Ready(Err(error)),
@@ -154,12 +168,21 @@ mod tests {
         reader.read_exact(&mut output).await.unwrap();
         assert_eq!(&output, bytes);
         // Consuming exactly the known input length still does not observe EOF.
+        assert_eq!(completion.blob(), None);
         assert_eq!(completion.single_blob(0, bytes.len()), None);
         assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
         let expected = BlobId::new(blake3::hash(bytes).into());
         assert_eq!(
             completion.single_blob(0, bytes.len()).map(|(blob, _)| blob),
             Some(expected)
+        );
+        assert_eq!(
+            completion.blob(),
+            Some(CompletedBlob {
+                digest: expected,
+                size: bytes.len() as u64,
+                outboard_len: 0
+            })
         );
         assert_eq!(completion.single_blob(1, bytes.len()), None);
         assert_eq!(completion.single_blob(0, bytes.len() - 1), None);

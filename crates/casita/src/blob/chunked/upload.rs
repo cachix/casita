@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use object_store::{ObjectStore, path::Path};
 
-use super::{chunk_path, head_exists, put_object};
+use super::{blob_path, chunk_path, head_exists, put_object};
 use crate::blob::ChunkMeta;
 use crate::blob::chunk_index::ChunkIndex;
+use crate::blob::hashing_reader::CompletedBlob;
 use crate::blob::pack::PackedChunks;
-use crate::digest::ChunkId;
+use crate::digest::{BlobId, ChunkId};
 use crate::metadata::{PinResource, WritePins};
 
 /// All uploads in one writer borrow the same context. Owned chunk bytes
@@ -26,10 +27,44 @@ pub(super) struct ChunkUploader<'a> {
 }
 
 impl ChunkUploader<'_> {
+    // The Bao root path is known with the blob identity. Admit it before sidecar
+    // writes so the pinned object store can reuse the same durable protection.
+    // Paged outboard children still acquire their own pins when their hashes exist.
+    pub(super) fn blob_resources(
+        &self,
+        digest: BlobId,
+        outboard_len: u64,
+        manifest: bool,
+    ) -> BTreeSet<PinResource> {
+        let mut resources = BTreeSet::from([PinResource::Blob(digest)]);
+        if manifest {
+            resources.insert(PinResource::StorageObject(
+                blob_path(self.base_path, &digest).to_string(),
+            ));
+        }
+        if outboard_len != 0 {
+            resources.insert(PinResource::StorageObject(
+                super::sharded_path(self.base_path, "bao", digest.as_digest()).to_string(),
+            ));
+        }
+        resources
+    }
+
     /// Identities known before any probe or upload. Pack locations must still
     /// be admitted separately when catalog lookup discovers them.
-    pub(super) fn protection_resources(&self, digest: ChunkId) -> BTreeSet<PinResource> {
-        let mut resources = BTreeSet::from([PinResource::Chunk(digest)]);
+    fn protection_resources(
+        &self,
+        digest: ChunkId,
+        size: u64,
+        blob: Option<CompletedBlob>,
+    ) -> BTreeSet<PinResource> {
+        let mut resources = match blob {
+            // A proper subset of the input proves this blob needs a manifest,
+            // even if the remaining chunk uploads have yet to finish.
+            Some(blob) => self.blob_resources(blob.digest, blob.outboard_len, size < blob.size),
+            None => BTreeSet::new(),
+        };
+        resources.insert(PinResource::Chunk(digest));
         if self.packed_chunks.is_none() {
             resources.insert(PinResource::StorageObject(
                 chunk_path(self.base_path, &digest).to_string(),
@@ -46,7 +81,7 @@ impl ChunkUploader<'_> {
         })
         .await
         .map_err(io::Error::other)?;
-        self.upload_prehashed(data, digest, ()).await
+        self.upload_prehashed(data, digest, (), None).await
     }
 
     /// The digest must come from this writer's own hashing of these bytes.
@@ -56,11 +91,16 @@ impl ChunkUploader<'_> {
         data: Vec<u8>,
         digest: ChunkId,
         mut guard: impl Send + 'static,
+        blob: Option<CompletedBlob>,
     ) -> io::Result<ChunkMeta> {
         let size = data.len() as u64;
         // Local ownership drops bytes before the guard on early returns too.
         let mut data = Some(data);
-        self.pins.protect(self.protection_resources(digest)).await?;
+        if !self.pins.is_empty() {
+            self.pins
+                .protect(self.protection_resources(digest, size, blob))
+                .await?;
+        }
         let _claim = self.chunk_index.claim_upload(digest).await;
         let path = chunk_path(self.base_path, &digest);
         // Packed catalogs are authoritative. Loose stores also deduplicate
