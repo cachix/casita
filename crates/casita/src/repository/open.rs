@@ -285,6 +285,10 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::S3WalMetadataStore> {
 
 #[async_trait]
 pub(super) trait MutationStart: Send + Sync {
+    async fn before_cache_write(&self) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+
     /// Run local maintenance and report whether it refreshed payload discovery.
     async fn before_mutation(&self, spill_limits: SpillLimits) -> Result<bool, RepositoryError>;
 
@@ -304,6 +308,7 @@ pub(super) struct LocalMutationStart<PS, SS> {
 }
 
 const PRESSURE_COLLECTION_STAMP: &str = ".casita-pressure-collection";
+const CACHE_TRIM_STAMP: &str = ".casita-cache-trim";
 const PRESSURE_COLLECTION_COOLDOWN: Duration = Duration::from_secs(60);
 
 impl<PS, SS> LocalMutationStart<PS, SS> {
@@ -317,8 +322,12 @@ impl<PS, SS> LocalMutationStart<PS, SS> {
     }
 
     pub(super) fn collection_is_recent(&self) -> bool {
-        let Ok(modified) = std::fs::metadata(self.root.join(PRESSURE_COLLECTION_STAMP))
-            .and_then(|metadata| metadata.modified())
+        self.recent(PRESSURE_COLLECTION_STAMP)
+    }
+
+    fn recent(&self, stamp: &str) -> bool {
+        let Ok(modified) =
+            std::fs::metadata(self.root.join(stamp)).and_then(|metadata| metadata.modified())
         else {
             return false;
         };
@@ -336,6 +345,33 @@ impl<PS, SS> LocalMutationStart<PS, SS> {
             b"pressure-triggered collection completed\n",
         );
     }
+
+    async fn trim_records(&self) -> Result<(), RepositoryError>
+    where
+        SS: MetadataStore,
+    {
+        if self.repository.metadata().supports_record_retention() {
+            let removed = self
+                .repository
+                .trim_cache(crate::metadata::cache::MAX_TRIM)
+                .await?;
+            tracing::debug!(removed, "trimmed inline cache under disk pressure");
+            let _ = std::fs::write(self.root.join(CACHE_TRIM_STAMP), b"cache trim completed\n");
+        }
+        Ok(())
+    }
+
+    async fn trim_cache_if_needed(&self, usage: crate::DiskUsage) -> Result<(), RepositoryError>
+    where
+        SS: MetadataStore,
+    {
+        if usage.used_percent_at_least(crate::collection::DEFAULT_DISK_PRESSURE_USED_PERCENT)
+            && !self.recent(CACHE_TRIM_STAMP)
+        {
+            self.trim_records().await?;
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -344,6 +380,17 @@ where
     PS: BlobGc + 'static,
     SS: MetadataStore + 'static,
 {
+    // Inline-only traffic must not open a payload mutation session or
+    // evict build roots. Throttle these scans separately from graph GC.
+    async fn before_cache_write(&self) -> Result<(), RepositoryError> {
+        if self.recent(CACHE_TRIM_STAMP) {
+            return Ok(());
+        }
+        let _attempt = self.attempt.lock().await;
+        let usage = crate::collection::probe_disk_usage(&self.root).await?;
+        self.trim_cache_if_needed(usage).await
+    }
+
     #[tracing::instrument(name = "repository.mutation.prepare", level = "debug", skip_all)]
     async fn before_mutation(&self, spill_limits: SpillLimits) -> Result<bool, RepositoryError> {
         use std::sync::atomic::Ordering;
@@ -388,6 +435,9 @@ where
         {
             Ok(crate::DiskPressureOutcome::BelowThreshold { .. }) => {}
             Ok(crate::DiskPressureOutcome::Collected { .. }) => {
+                if !self.recent(CACHE_TRIM_STAMP) {
+                    self.trim_records().await?;
+                }
                 let released = repository.evict_roots_under_pressure(&self.root).await?;
                 tracing::info!(released, "disk-pressure root eviction completed");
                 self.record_collection();
@@ -402,4 +452,54 @@ where
     fn collection_completed(&self) {
         self.record_collection();
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn inline_cache_pressure_preserves_roots_and_observes_cooldown() {
+    use crate::{DiskUsage, MetadataChange, MetadataKey, RootRetention};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::memory().unwrap();
+    let root: RootName = "build/result".parse().unwrap();
+    let session = repo.mutation_session().await.unwrap();
+    let blob = session.stage_blob(b"built").await.unwrap();
+    let target = blob.record().key().clone();
+    let mut batch = RootBatch::new();
+    batch.set_with_retention(root.clone(), target.clone(), RootRetention::Evictable);
+    session.publish_root_batch(vec![blob], batch).await.unwrap();
+    drop(session);
+
+    let start = LocalMutationStart::new(repo.clone(), dir.path().to_owned());
+    let key = MetadataKey::new("example.eval.v1".parse().unwrap(), "slot");
+    let write = || {
+        vec![MetadataChange::Set {
+            key: key.clone(),
+            value: "cached".into(),
+        }]
+    };
+    let read = || repo.metadata().get_records(std::slice::from_ref(&key));
+    repo.commit_cache(vec![], write()).await.unwrap();
+    start
+        .trim_cache_if_needed(DiskUsage::new(100, 21).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(read().await.unwrap(), [Some("cached".into())]);
+    let pressure = DiskUsage::new(100, 20).unwrap();
+    start.trim_cache_if_needed(pressure).await.unwrap();
+    assert_eq!(read().await.unwrap(), [None]);
+    repo.commit_cache(vec![], write()).await.unwrap();
+    start.trim_cache_if_needed(pressure).await.unwrap();
+    assert_eq!(read().await.unwrap(), [Some("cached".into())]);
+    assert!(!start.collection_is_recent());
+    assert_eq!(
+        repo.metadata()
+            .snapshot()
+            .await
+            .unwrap()
+            .root(&root)
+            .await
+            .unwrap(),
+        Some(target)
+    );
 }

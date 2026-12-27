@@ -15,6 +15,7 @@ use imbl::{OrdMap, OrdSet};
 use crate::format::VerifiedObject;
 use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootRecord};
 
+pub(crate) mod cache;
 mod closure;
 pub(crate) mod records;
 pub use records::{
@@ -83,6 +84,8 @@ pub struct MetadataMutation {
     snapshot_pin: Option<pins::SnapshotPin>,
     objects: Vec<VerifiedObject>,
     records: BTreeMap<MetadataKey, Option<bytes::Bytes>>,
+    // Only application sets explicitly admitted through commit_cache.
+    cache: bool,
     checks: Vec<MetadataCheck>,
     pub(crate) require_validated_roots: bool,
     roots: BTreeMap<RootName, RootChange>,
@@ -704,6 +707,11 @@ pub trait MetadataStore: Send + Sync {
         false
     }
 
+    /// Atomic inline cache policies, including removal on an ordinary write.
+    fn supports_record_retention(&self) -> bool {
+        false
+    }
+
     /// Where this store keeps locally verified facts, if it keeps any.
     ///
     /// A store without one leaves every caller measuring again, which is the
@@ -994,6 +1002,9 @@ impl MetadataStore for MemoryMetadataStore {
     fn supports_root_retention(&self) -> bool {
         true
     }
+    fn supports_record_retention(&self) -> bool {
+        true
+    }
     fn verification_facts(&self) -> Option<Arc<dyn VerificationFacts>> {
         Some(self.facts.clone())
     }
@@ -1107,6 +1118,7 @@ impl MemoryMetadataStore {
         let mut objects_inserted = 0usize;
         let mut objects_removed = 0usize;
         let mut roots_changed = 0usize;
+        mutation.prepare_cache_policies(generation);
         let refresh = mutation.prepare_root_policies();
 
         if let Some(retained) = retained {
