@@ -366,6 +366,8 @@ chunk uploads per file. One slot forces a maximum-sized chunk to start
 uploading before EOF. Two slots let the writer observe EOF while that
 chunk is still queued. Run `benchmark all --suites small-blob-pins` for the
 full matrix across both layouts.
+See the [EOF pin measurements](reports/2026-12-27-eof-pins/README.md)
+for ledger edits and RustFS request counts.
 
 ## Transfer hold scope
 
