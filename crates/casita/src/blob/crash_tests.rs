@@ -492,6 +492,8 @@ fn publication_crash_worker() {
                 }
                 ("paged-overwrite", false) => paged_overwrite_writer(&work).await,
                 ("paged-overwrite", true) => paged_overwrite_verifier(&work, &target).await,
+                ("inline-cache", false) => cache_writer(&work).await,
+                ("inline-cache", true) => cache_verifier(&work, &target).await,
                 ("metadata", false) => metadata_writer(&work).await,
                 ("metadata", true) => metadata_verifier(&work, &target).await,
                 ("operation-marker", false) => operation_marker_writer(&work).await,
@@ -780,6 +782,76 @@ fn metadata_key(value: &str) -> crate::MetadataKey {
         crate::NamespaceId::try_from("obrador.v1").unwrap(),
         value.to_owned(),
     )
+}
+
+async fn cache_writer(work: &Path) {
+    use crate::MetadataChange;
+    let repo = crate::Repository::local(work.join("repository"))
+        .await
+        .unwrap();
+    repo.import(crate::import::BlobImport::new(
+        std::io::Cursor::new(b"old"),
+        name("head"),
+    ))
+    .await
+    .unwrap();
+    repo.set_root_retention(&name("head"), crate::RootRetention::Evictable)
+        .await
+        .unwrap();
+    let mut changes: Vec<_> = (0..65)
+        .map(|i| MetadataChange::Set {
+            key: metadata_key(&format!("slot/{i}")),
+            value: "inline".into(),
+        })
+        .collect();
+    changes.push(MetadataChange::RemoveRoot { name: name("head") });
+    arm(work);
+    repo.commit_cache(vec![], changes).await.unwrap();
+    checkpoint("publication-acknowledged");
+}
+
+async fn cache_verifier(work: &Path, target: &str) {
+    let repo = crate::Repository::local(work.join("repository"))
+        .await
+        .unwrap();
+    let committed = target == "control"
+        || target.starts_with("after-state-commit:")
+        || target.starts_with("publication-acknowledged:");
+    assert_eq!(
+        repo.root(&name("head")).await.unwrap(),
+        (!committed).then(|| key(b"old"))
+    );
+    assert_eq!(
+        repo.root_retention(&name("head")).await.unwrap(),
+        (!committed).then_some(crate::RootRetention::Evictable)
+    );
+    let keys: Vec<_> = (0..65)
+        .map(|i| metadata_key(&format!("slot/{i}")))
+        .collect();
+    assert_eq!(
+        repo.get(&keys).await.unwrap(),
+        vec![committed.then(|| "inline".into()); 65]
+    );
+    assert_eq!(
+        repo.trim_cache(256).await.unwrap(),
+        if committed { 65 } else { 0 }
+    );
+}
+
+#[test]
+fn batched_inline_values_and_blob_roots_recover_together() {
+    for event in [
+        "state-root-changed:1",
+        "state-metadata-changed:1",
+        "state-metadata-changed:4",
+        "before-state-commit:1",
+        "after-state-commit:1",
+        "publication-acknowledged:1",
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        run_worker(work.path(), "inline-cache", event, false);
+        run_worker(work.path(), "inline-cache", event, true);
+    }
 }
 
 async fn metadata_writer(work: &Path) {

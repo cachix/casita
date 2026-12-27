@@ -103,6 +103,7 @@ SMOKE = {
     "reader-coordination": ["--profile", "smoke"],
     "decoded-seek-replay": ["--profile", "smoke"],
     "object-reads": ["--profile", "smoke"],
+    "local-cache": ["--profile", "smoke"],
     "metadata-kv": ["--profile", "smoke"],
     "metadata-primitives": ["--profile", "smoke"],
     "metadata-batch": ["--profile", "smoke"],
@@ -245,7 +246,7 @@ def build_binaries(output, build_dir, selected=None):
                     continue
                 target = artifact["target"]
                 name = "casita-lib-test" if target["kind"] == ["lib"] else target["name"]
-                if name not in {"casita", "casita-lib-test", *CORE_BENCHES, *integration_probe_names(), "online_holds", "retained_readers", "transfer_holds", "root_prefix", "gix_odb", "collection_reuse", "pack_index_rustfs", "pack_gc_rustfs", "s3_path_transfer", "git_fetch_s3", "git_pack_cached", "pack_cache_network"}:
+                if name not in {"casita", "casita-lib-test", *CORE_BENCHES, *integration_probe_names(), "online_holds", "retained_readers", "transfer_holds", "root_prefix", "gix_odb", "local_cache", "collection_reuse", "pack_index_rustfs", "pack_gc_rustfs", "s3_path_transfer", "git_fetch_s3", "git_pack_cached", "pack_cache_network"}:
                     continue
                 path = destination / name
                 if name in artifacts:

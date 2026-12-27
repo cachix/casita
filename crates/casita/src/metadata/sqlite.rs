@@ -10,6 +10,8 @@ use futures::stream::BoxStream;
 use turso::transaction::Transaction;
 use turso::{Connection, params};
 
+mod batches;
+
 use super::closure::{ClosureWitness, WitnessedClosureRecord};
 use super::{
     CommitResult, MetadataCheck, MetadataError, MetadataKey, MetadataMutation, MetadataRecord,
@@ -200,6 +202,9 @@ async fn read_records(
     connection: &Connection,
     keys: &[MetadataKey],
 ) -> Result<Vec<Option<bytes::Bytes>>, MetadataError> {
+    if keys.len() >= 16 && keys.iter().all(|k| k.namespace == keys[0].namespace) {
+        return batches::read(connection, keys).await;
+    }
     let mut statement = connection
         .prepare_cached("SELECT value FROM metadata_records WHERE namespace = ?1 AND key = ?2")
         .await?;
@@ -1037,8 +1042,13 @@ impl TursoMetadataStore {
                         .map_err(state_as_database)?;
 
                     let next_revision = fresh_revision(Some(actual)).map_err(state_as_database)?;
-                    mutation.prepare_cache_policies(generation as u64);
-                    let refresh = mutation.prepare_root_policies();
+                    let batch = batches::can_batch(&mutation);
+                    let refresh = if batch {
+                        Vec::new()
+                    } else {
+                        mutation.prepare_cache_policies(generation as u64);
+                        mutation.prepare_root_policies()
+                    };
                     let mut result = CommitResult {
                         revision: next_revision,
                         objects_inserted: 0,
@@ -1046,7 +1056,11 @@ impl TursoMetadataStore {
                         roots_changed: 0,
                     };
                     drop(prepare);
-                    if let Some(retained) = mutation.retained_objects {
+                    if batch {
+                        result.roots_changed = batches::apply_cache(&transaction, &mutation, generation as u64)
+                            .await
+                            .map_err(state_as_database)?;
+                    } else if let Some(retained) = mutation.retained_objects {
                         let _retained = CollectionPhase::new("prune_db_retained");
                         result.objects_removed =
                             install_retained_tx(&transaction, retained.as_ref())
@@ -1111,12 +1125,14 @@ impl TursoMetadataStore {
                             .map_err(state_as_database)?;
                     }
                     let state = collecting.then(|| CollectionPhase::new("prune_db_state"));
-                    apply_metadata_tx(&transaction, mutation.records)
-                        .await
-                        .map_err(state_as_database)?;
-                    refresh_root_policies_tx(&transaction, refresh)
-                        .await
-                        .map_err(state_as_database)?;
+                    if !batch {
+                        apply_metadata_tx(&transaction, mutation.records)
+                            .await
+                            .map_err(state_as_database)?;
+                        refresh_root_policies_tx(&transaction, refresh)
+                            .await
+                            .map_err(state_as_database)?;
+                    }
                     transaction
                         .prepare_cached(
                             "UPDATE repository_state SET revision = ?1, generation = ?3, \
@@ -2287,6 +2303,39 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn forwarded_cache_mutations_still_publish_added_objects_and_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = TursoMetadataStore::open(directory.path().join("state.sqlite"))
+            .await
+            .unwrap();
+        let sets = (0..32u8)
+            .map(|i| crate::MetadataChange::Set {
+                key: MetadataKey::new("example.eval.v1".parse().unwrap(), vec![i]),
+                value: "value".into(),
+            })
+            .collect();
+        let mut mutation = MetadataMutation::cache(vec![], sets).unwrap();
+        let object = blob(b"live").await;
+        let key = object.record().key().clone();
+        let name = RootName::try_from("live").unwrap();
+        let mut insert = mutation.clone();
+        insert.add_object(object);
+        assert_eq!(
+            store.commit_checked(insert).await.unwrap().objects_inserted,
+            1
+        );
+        mutation.set_root(name.clone(), key.clone());
+        assert_eq!(
+            store.commit_checked(mutation).await.unwrap().roots_changed,
+            1
+        );
+        assert_eq!(
+            store.snapshot().await.unwrap().root(&name).await.unwrap(),
+            Some(key)
+        );
     }
 
     async fn directory_with_missing_child() -> crate::VerifiedObject {

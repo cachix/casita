@@ -69,7 +69,7 @@ class RevisionArgumentTests(unittest.TestCase):
                 "metadata-scan",
                 "metadata-primitives",
                 "metadata-kv",
-                "metadata-batch",
+                "metadata-batch", "local-cache",
                 "decoded-seek-replay", "object-reads", "snapshot-connections", "reader-coordination", "durable-ledger", "ledger-boundaries",
                 "fsck",
                 "physical-fsck",
