@@ -97,14 +97,15 @@ def parse_sample(output, concurrency, variant, expected, small):
             and (window or data["waits"] == 0)):
         observed = ", ".join(f"{key}={data[key]}" for key in counts)
         raise bench.BenchmarkError(f"invalid pin admission counts: {observed}")
-    edits = data.get("staging_edits")
+    edits = data.get("ledger_edits")
     if (not isinstance(edits, dict)
             or any(not kind or type(value) is not int or value < 1 for kind, value in edits.items())
-            or not edits.get("register") or edits.get("register") != edits.get("release")
+            or not edits.get("register.staging")
+            or sum(v for k, v in edits.items() if k.startswith("register.")) != edits.get("release")
             or edits.get("chunk", 0) != data["chunk_only_batches"]
             or sum(v for k, v in edits.items() if "chunk" in k.split("+")) != data["chunk_batches"]
             or sum(edits.values()) > data["pin_puts"]):
-        raise bench.BenchmarkError(f"inconsistent staging edit counts: {edits}")
+        raise bench.BenchmarkError(f"inconsistent ledger edit counts: {edits}")
     return data
 
 

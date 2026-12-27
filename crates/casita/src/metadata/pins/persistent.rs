@@ -36,6 +36,8 @@ enum Exchange<V> {
 #[async_trait]
 trait Backend: Send + Sync {
     type Version: Send;
+    #[cfg(all(test, feature = "s3"))]
+    fn committed(&self, _operation: &Operation) {}
     async fn edit(&self, operation: Operation) -> Result<Outcome, MetadataError> {
         optimistic_edit(self, None, operation).await
     }
@@ -65,6 +67,8 @@ trait Backend: Send + Sync {
 pub struct ObjectPinStore {
     // Drop the candidate before the client address can be reused as a queue key.
     edits: Arc<RemoteQueue>,
+    #[cfg(all(test, feature = "s3"))]
+    window: Option<Arc<window::Window>>,
     store: Arc<dyn ObjectStore>,
     path: Path,
 }
@@ -72,7 +76,13 @@ pub struct ObjectPinStore {
 impl ObjectPinStore {
     pub fn new(store: Arc<dyn ObjectStore>, path: Path) -> Self {
         let edits = remote_edits(Arc::as_ptr(&store).cast::<()>() as usize, path.as_ref());
-        Self { store, path, edits }
+        Self {
+            store,
+            path,
+            edits,
+            #[cfg(all(test, feature = "s3"))]
+            window: window::Window::current(),
+        }
     }
 }
 
@@ -83,6 +93,25 @@ fn backend(error: impl std::fmt::Display) -> MetadataError {
 #[async_trait]
 impl Backend for ObjectPinStore {
     type Version = Option<UpdateVersion>;
+
+    // Record the operation at the ledger, including writers spawned outside
+    // the importing task. A refused, redundant or retried edit counts only
+    // when its conditional write succeeds.
+    #[cfg(all(test, feature = "s3"))]
+    fn committed(&self, operation: &Operation) {
+        let Some(window) = &self.window else { return };
+        match operation {
+            Operation::Register(pin) => window.edit(match &pin.scope {
+                PinScope::Staging => "register.staging",
+                PinScope::Metadata => "register.metadata",
+                PinScope::Snapshot { .. } => "register.snapshot",
+                PinScope::Closures(_) => "register.closures",
+            }),
+            Operation::Release(_) => window.edit("release"),
+            Operation::Protect(_, resources) => window.protection(resources),
+            _ => window.edit("maintenance"),
+        }
+    }
 
     async fn edit(&self, operation: Operation) -> Result<Outcome, MetadataError> {
         optimistic_edit(self, Some(&self.edits), operation).await
@@ -662,6 +691,8 @@ async fn attempt_edit<B: Backend + ?Sized>(
     }
     let failure = match store.compare_exchange(version, after).await {
         Ok(Exchange::Committed(next)) => {
+            #[cfg(all(test, feature = "s3"))]
+            store.committed(operation);
             *candidate = next;
             return Ok(Attempt::Done(result));
         }

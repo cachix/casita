@@ -41,8 +41,9 @@ class PinWindowTests(unittest.TestCase):
                              [8, 127, 128, 129, 1024, 8, 127])
 
     def test_probe_rejects_mismatched_imports_and_inconsistent_counts(self):
-        edits = {"register": 1, "release": 1, "chunk": 2, "blob+chunk": 6, "object": 1}
-        counts = dict(staging_edits=edits, opening=False, window_ms=0, file_concurrency=16, chunks=128, chunk_batches=8,
+        edits = {"register.staging": 1, "release": 1, "chunk": 2, "blob+chunk": 6, "object": 1}
+        counts = dict(ledger_edits=edits, opening=False, window_ms=0, file_concurrency=16,
+                      chunks=128, chunk_batches=8,
                       pin_gets=1, pin_puts=16, waits=0, grouped=False, small_readers=0, eof_waits=0,
                       root="root", import_nanos=100, chunk_only_batches=2, pack_puts=1, reuse=False)
         def output(**changes):
@@ -61,10 +62,12 @@ class PinWindowTests(unittest.TestCase):
         suite.parse_sample(output(**grouped, opening=True), 16, "opening", expected, 128)
         with self.assertRaises(suite.bench.BenchmarkError):
             suite.parse_sample(output(**grouped), 16, "opening", expected, 128)
-        for bad in (None, {}, edits | {"release": 2}, edits | {"register": True},
+        extra = edits | {"register.metadata": 1, "release": 2}
+        suite.parse_sample(output(ledger_edits=extra), 16, "0ms", expected, 128)
+        for bad in (None, {}, edits | {"release": 2}, edits | {"register.staging": True},
                     edits | {"chunk": 1}, edits | {"blob+chunk": 5}, edits | {"packs": 7}):
             with self.subTest(bad=bad), self.assertRaises(suite.bench.BenchmarkError):
-                suite.parse_sample(output(staging_edits=bad), 16, "0ms", expected, 128)
+                suite.parse_sample(output(ledger_edits=bad), 16, "0ms", expected, 128)
         for changes in (dict(small_readers=127), dict(grouped=False), dict(waits=1),
                         dict(eof_waits=128), dict(eof_waits=-1), dict(file_concurrency=1)):
             with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):

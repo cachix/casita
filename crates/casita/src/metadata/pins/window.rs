@@ -33,11 +33,15 @@ impl Window {
         WINDOW.scope(self.clone(), future).await
     }
 
-    // Only the acquisition needs the task local. Any task sharing this pin can
-    // lead a batch, including a background pack writer protecting a path.
+    // The test opens its ledger and acquires its staging pin in this scope.
+    // Both keep the counters when work moves to background tasks.
+    pub(super) fn current() -> Option<Arc<Self>> {
+        WINDOW.try_with(Arc::clone).ok()
+    }
+
     pub(super) fn capture(scope: &PinScope) -> Option<Arc<Self>> {
         if *scope == PinScope::Staging {
-            WINDOW.try_with(Arc::clone).ok()
+            Self::current()
         } else {
             None
         }
@@ -64,11 +68,11 @@ impl Window {
             .or_default() += 1;
     }
 
-    pub(in crate::metadata) fn edits(&self) -> BTreeMap<String, u64> {
-        self.edits.lock().unwrap().clone()
+    pub(in crate::metadata) fn take_edits(&self) -> BTreeMap<String, u64> {
+        std::mem::take(&mut *self.edits.lock().unwrap())
     }
 
-    pub(super) fn record(&self, batch: &BTreeSet<PinResource>) {
+    pub(super) fn protection(&self, batch: &BTreeSet<PinResource>) {
         // Count each confirmed edit once, including batches with mixed identities.
         let kinds = batch
             .iter()
@@ -78,13 +82,20 @@ impl Window {
                 PinResource::Object(_) => "object",
                 PinResource::Catalog(_) => "catalog",
                 PinResource::MetadataObject(_) => "metadata",
-                PinResource::StorageObject(path) => path
-                    .rsplit_once("/b3/")
-                    .and_then(|(prefix, _)| prefix.rsplit('/').next())
-                    .unwrap_or("storage"),
+                PinResource::StorageObject(path) => {
+                    // The two-digit digest shard can itself be "b3".
+                    let mut parts = path.rsplit('/').skip(2);
+                    match (parts.next(), parts.next()) {
+                        (Some("b3"), Some(kind)) => kind,
+                        _ => "storage",
+                    }
+                }
             })
             .collect::<BTreeSet<_>>();
         self.edit(&kinds.into_iter().collect::<Vec<_>>().join("+"));
+    }
+
+    pub(super) fn record(&self, batch: &BTreeSet<PinResource>) {
         let chunks = batch.iter().filter(|r| is_chunk(r)).count() as u64;
         if chunks != 0 {
             // Mixed batches would still have to admit the other resources.
@@ -164,13 +175,47 @@ async fn late_chunk_joins_before_durable_admission_and_cancelled_waiter_is_omitt
     assert_eq!(window.chunk_only_batches(), 2);
     crate::metadata::flush_repository_leases().await.unwrap();
     assert!(store.inventory().await.unwrap().pins.is_empty());
+}
+
+#[tokio::test]
+async fn ledger_edits_include_background_pins_and_b3_digest_shards() {
+    use super::{DataPin, ObjectPinStore, PinStore};
+    let window = Window::new(Duration::ZERO);
+    let store = window
+        .run(async {
+            ObjectPinStore::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                "pins".into(),
+            )
+        })
+        .await;
+    tokio::spawn(async move {
+        let token = store
+            .register(DataPin {
+                scope: PinScope::Staging,
+                catalog: None,
+                resources: BTreeSet::new(),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let resources = BTreeSet::from([
+            PinResource::Chunk(crate::ChunkId::new(crate::Digest::hash(b"payload"))),
+            PinResource::StorageObject("payloads/bao/b3/b3/b300".into()),
+        ]);
+        assert!(store.protect(&token, resources.clone()).await.unwrap());
+        assert!(store.protect(&token, resources).await.unwrap());
+        store.release(&token).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(
-        window.edits(),
+        window.take_edits(),
         BTreeMap::from([
-            ("register".to_string(), 1),
+            ("register.staging".to_string(), 1),
             ("release".to_string(), 1),
-            ("chunk".to_string(), 2),
-            ("chunk+storage".to_string(), 1),
+            ("bao+chunk".to_string(), 1),
         ])
     );
+    assert!(window.take_edits().is_empty());
 }

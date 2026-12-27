@@ -39,7 +39,10 @@ async fn benchmark_pin_window() {
         None
     };
     let http = Arc::new(rustfs_http::Probe::default());
-    let repo = rustfs_repository(http.client(&bucket), "window", "writer").await;
+    let window = Window::new(Duration::from_millis(delay_ms));
+    let repo = window
+        .run(rustfs_repository(http.client(&bucket), "window", "writer"))
+        .await;
     let pins = repo.metadata().pin_store().await.unwrap();
     let name = RootName::try_from("bench/current").unwrap();
     let import = crate::import::FilesystemImport::new(source, name.clone())
@@ -47,8 +50,8 @@ async fn benchmark_pin_window() {
         .reread(reuse);
     crate::flush_repository_leases().await.unwrap();
     http.take_pin_counts();
+    window.take_edits();
     http.pack_puts.store(0, Ordering::Relaxed);
-    let window = Window::new(Duration::from_millis(delay_ms));
     let started = Instant::now();
     let ingest = window.run(repo.import(import));
     let (result, readers, eof_waits) = if grouped {
@@ -61,6 +64,7 @@ async fn benchmark_pin_window() {
     let (waits, batches, chunks) = window.counts();
     let nanos = started.elapsed().as_nanos();
     let (gets, puts) = http.take_pin_counts();
+    let ledger_edits = window.take_edits();
     let pack_puts = http.pack_puts.load(Ordering::Relaxed);
     if let Some(seeded) = seeded {
         assert_eq!(seeded, root);
@@ -104,7 +108,8 @@ async fn benchmark_pin_window() {
         "pin_window {}",
         serde_json::json!({
             "root":root.to_string(), "window_ms":delay_ms, "file_concurrency":concurrency.get(),
-            "opening":opening, "staging_edits":window.edits(), "grouped":grouped, "small_readers":readers, "eof_waits":eof_waits,
+            "opening":opening, "ledger_edits":ledger_edits,
+            "grouped":grouped, "small_readers":readers, "eof_waits":eof_waits,
             "reuse":reuse, "pack_puts":pack_puts, "chunk_only_batches":window.chunk_only_batches(),
             "waits":waits, "chunk_batches":batches, "chunks":chunks,
             "pin_gets":gets, "pin_puts":puts, "import_nanos":nanos,

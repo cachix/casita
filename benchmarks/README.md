@@ -221,12 +221,13 @@ reuse, while import time and the HTTP counters exclude it.
 See the [pack pin results](reports/2026-12-27-s3-pack-pins/README.md)
 for the vacuum check and the fresh and reuse request counts.
 
-`staging_edits` counts registrations, releases and confirmed staging
-updates by resource kind. Each update counts once. For example,
+`ledger_edits` counts successful conditional writes at the ledger. It
+groups registrations by scope and protection updates by resource kind.
+Releases count separately. Each update counts once. For example,
 `bao+blob+chunk` protects the Bao path, blob and chunk in the same edit.
 The 15, 16 and 17 KiB inputs cover the first Bao outboard boundary. The
 runner reconciles chunk edits with the existing batch counters and checks
-that staging edits never exceed total ledger PUT attempts.
+that confirmed edits never exceed total ledger PUT attempts.
 
 The probe counts HTTP GET and PUT attempts on `state/online-pins-v1` from
 import through lease cleanup. It also records successful batches containing

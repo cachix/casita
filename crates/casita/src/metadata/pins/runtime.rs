@@ -63,14 +63,8 @@ impl Drop for OwnedPin {
     fn drop(&mut self) {
         let store = self.store.clone();
         let token = self.token.clone();
-        #[cfg(all(test, feature = "s3"))]
-        let window = self.window.clone();
         queue_release(async move {
             store.release(&token).await?;
-            #[cfg(all(test, feature = "s3"))]
-            if let Some(window) = window {
-                window.edit("release");
-            }
             tracing::debug!(token = %token, process_id = std::process::id(), "online pin released");
             Ok(())
         }.instrument(tracing::debug_span!("pin.release")));
@@ -289,10 +283,6 @@ impl DataPinLease {
                     };
                     tracing::debug!(token = %token, process_id = std::process::id(), scope,
                         "online pin acquired");
-                    #[cfg(all(test, feature = "s3"))]
-                    if let Some(window) = &window {
-                        window.edit("register");
-                    }
                     Ok(Some(Self(Arc::new(OwnedPin {
                         #[cfg(all(test, feature = "s3"))]
                         window,
