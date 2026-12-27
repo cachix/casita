@@ -139,11 +139,57 @@ struct Fixture<'a> {
     size: usize,
     width: usize,
     order: Vec<usize>,
+    mode: &'a str,
     samples: Vec<Value>,
 }
 
 impl Fixture<'_> {
     async fn write(&mut self, repo: &Repository, operation: &str, version: u8, step: usize) {
+        if matches!(
+            (self.mode, operation),
+            ("planned" | "planned-all", "insert") | ("planned-all", "unchanged" | "changed")
+        ) {
+            let entries = (0..self.count)
+                .map(|i| {
+                    (
+                        casita::MetadataRecord {
+                            key: key(i),
+                            value: value(i, self.size, version),
+                        },
+                        Some(name(i)),
+                    )
+                })
+                .collect();
+            // The planner counts keys too. Reserve 3x expansion for mixed values.
+            let budget = 4 * 1024 * 1024 / if self.size == 0 { 3 } else { 1 };
+            let timer = Timer::start();
+            let batches =
+                casita::experimental::cache_population_batches(entries, self.width, budget)
+                    .unwrap();
+            self.samples
+                .push(timer.finish(self.path, "plan", self.count));
+            let mut last = None;
+            for input in batches {
+                for pair in input.chunks(2) {
+                    let [
+                        MetadataChange::Set { key, .. },
+                        MetadataChange::RemoveRoot { .. },
+                    ] = pair
+                    else {
+                        panic!("expected one root removal per record");
+                    };
+                    assert!(last.as_ref().is_none_or(|previous| previous < key));
+                    last = Some(key.clone());
+                }
+                let records = input.len() / 2;
+                let timer = Timer::start();
+                let result = repo.commit_cache(vec![], input).await.unwrap();
+                self.samples
+                    .push(timer.finish(self.path, operation, records));
+                assert!(matches!(result, MetadataCommitResult::Committed { .. }));
+            }
+            return;
+        }
         let mut next = 0;
         while next < self.count {
             let mut input = Vec::new();
@@ -475,7 +521,7 @@ async fn main() {
         "child" | "threads" | "processes" => contention::run(path, n, &args[1]).await,
         "controls" => controls(path, n).await,
         "transition" => transition(path, n).await,
-        "cache" | "held" | "sorted" => {
+        "cache" | "held" | "sorted" | "planned" | "planned-all" => {
             let mut samples = Vec::new();
             let mut order = Vec::new();
             if args[1] == "sorted" {
@@ -490,6 +536,7 @@ async fn main() {
                 size,
                 width,
                 order,
+                mode: &args[1],
                 samples,
             }
             .run(args[1] == "held")

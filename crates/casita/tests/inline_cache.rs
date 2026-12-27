@@ -498,3 +498,183 @@ async fn local_batch_clears_a_stale_policy_even_with_no_named_roots() {
         [None, Some("other".into())]
     );
 }
+
+#[cfg(feature = "experimental")]
+mod population {
+    use super::*;
+    use casita::{MetadataRecord, RootName, experimental::cache_population_batches as plan};
+
+    fn entry(i: u32) -> (MetadataRecord, Option<RootName>) {
+        (
+            MetadataRecord {
+                key: key(&i.to_be_bytes()),
+                value: "x".into(),
+            },
+            Some(format!("old/{i}").parse().unwrap()),
+        )
+    }
+
+    #[test]
+    fn checks_entire_input_before_publishing() {
+        for (count, bytes) in [(0, 5), (4097, 5), (1, 0), (1, 4), (1, 16 * 1024 * 1024 + 1)] {
+            assert!(plan(vec![entry(0)], count, bytes).is_err());
+        }
+        assert_eq!(plan(vec![], 1, 5).unwrap().count(), 0);
+        let mut bad = entry(2);
+        bad.1 = entry(0).1;
+        assert!(plan(vec![entry(0), entry(1), bad], 1, 5).is_err());
+        assert!(plan(vec![entry(0), entry(1), (entry(0).0, None)], 1, 5).is_err());
+        let mut reserved = entry(3);
+        reserved.0.key.namespace = "casita.root-retention.v1".parse().unwrap();
+        assert!(plan(vec![entry(0), reserved], 1, 5).is_err());
+        let mut large = entry(3);
+        large.0.value = vec![0; 1024 * 1024 + 1].into();
+        assert!(plan(vec![entry(0), large], 1, 2 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn sorts_namespaces_and_binary_keys_without_copying_values() {
+        let mut a = entry(0).0;
+        a.key = key(&[0, 255]);
+        a.value = vec![3; 1024 * 1024].into();
+        let pointer = a.value.as_ptr();
+        let mut b = entry(1).0;
+        b.key = MetadataKey::new("other.eval.v1".parse().unwrap(), vec![0, 255]);
+        let mut empty = entry(2).0;
+        empty.key = key(b"");
+        empty.value = Default::default();
+        let root = entry(3).1.unwrap();
+        let mut batches = plan(
+            vec![
+                (b.clone(), None),
+                (a, Some(root.clone())),
+                (empty.clone(), None),
+            ],
+            4096,
+            1024 * 1024 + 2,
+        )
+        .unwrap();
+        let first = batches.next().unwrap();
+        assert_eq!(first[0], set(&empty.key, b""));
+        let MetadataChange::Set { key: k, value } = &first[1] else {
+            panic!()
+        };
+        assert_eq!(*k, key(&[0, 255]));
+        assert_eq!(value.as_ptr(), pointer);
+        assert_eq!(first[2], MetadataChange::RemoveRoot { name: root });
+        assert_eq!(batches.next().unwrap(), [set(&b.key, b"x")]);
+        assert!(batches.next().is_none());
+    }
+
+    #[test]
+    fn respects_the_encoded_policy_key_limit() {
+        let mut record = entry(0).0;
+        let space = 4096 - record.key.namespace.as_str().len() - 1;
+        record.key.key = vec![0; space].into();
+        assert!(plan(vec![(record.clone(), None)], 1, 4096).is_ok());
+        record.key.key = vec![0; space + 1].into();
+        assert!(plan(vec![entry(0), (record, None)], 1, 4096).is_err());
+    }
+
+    #[test]
+    fn keeps_removals_with_values_at_all_limits() {
+        for (count, bytes, lengths) in [
+            (1, 10, vec![2, 2, 2]),
+            (3, 9, vec![2, 2, 2]),
+            (3, 10, vec![4, 2]),
+        ] {
+            let batches = plan(vec![entry(2), entry(0), entry(1)], count, bytes).unwrap();
+            assert_eq!(batches.map(|b| b.len()).collect::<Vec<_>>(), lengths);
+        }
+        for paired in [false, true] {
+            let mut input: Vec<_> = (0..2049).rev().map(entry).collect();
+            if !paired {
+                input.last_mut().unwrap().1 = None;
+            }
+            let mut batches = plan(input, 4096, 65536).unwrap();
+            let first = batches.next().unwrap();
+            assert_eq!(first.len(), if paired { 4096 } else { 4095 });
+            let (last, root) = entry(2048);
+            assert_eq!(
+                batches.next().unwrap(),
+                vec![
+                    set(&last.key, b"x"),
+                    MetadataChange::RemoveRoot {
+                        name: root.unwrap()
+                    }
+                ]
+            );
+            assert!(batches.next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_root_check_protects_a_replacement_after_planning() {
+        use casita::experimental::{MetadataStore, Repository as Core};
+        let repo = Core::memory().unwrap();
+        let (record, name) = entry(0);
+        let name = name.unwrap();
+        let mut batches = plan(vec![entry(1), entry(0)], 1, 5).unwrap();
+        let session = repo.mutation_session().await.unwrap();
+        let blob = session.stage_blob(b"new root").await.unwrap();
+        let target = blob.record().key().clone();
+        session
+            .publish_rooted(vec![blob], name.clone(), target.clone())
+            .await
+            .unwrap();
+        drop(session);
+
+        let changes = batches.next().unwrap();
+        let check = |expected| {
+            vec![MetadataCheck::Root {
+                name: name.clone(),
+                expected,
+            }]
+        };
+        assert_eq!(
+            repo.commit_cache(check(None), changes.clone())
+                .await
+                .unwrap(),
+            MetadataCommitResult::Conflict { check_index: 0 }
+        );
+        let before = repo.metadata().snapshot().await.unwrap();
+        let keys = [record.key, entry(1).0.key];
+        assert_eq!(before.get(&keys).await.unwrap(), [None, None]);
+        repo.commit_cache(check(Some(target.clone())), changes)
+            .await
+            .unwrap();
+        let after = repo.metadata().snapshot().await.unwrap();
+        assert_eq!(before.root(&name).await.unwrap(), Some(target));
+        assert_eq!(after.root(&name).await.unwrap(), None);
+        assert_eq!(after.get(&keys).await.unwrap(), [Some(record.value), None]);
+    }
+
+    #[tokio::test]
+    async fn each_batch_has_independent_visibility_and_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::local(dir.path()).await.unwrap();
+        let keys = [entry(0).0.key, entry(1).0.key];
+        let mut batches = plan(vec![entry(1), entry(0)], 1, 5).unwrap();
+        repo.commit_cache(vec![], batches.next().unwrap())
+            .await
+            .unwrap();
+        let held = repo.metadata_reader().await.unwrap();
+        let second = batches.next().unwrap();
+        let conflict = repo
+            .commit_cache(
+                vec![MetadataCheck::Record {
+                    key: keys[0].clone(),
+                    expected: None,
+                }],
+                second.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(conflict, MetadataCommitResult::Conflict { check_index: 0 });
+        assert_eq!(repo.get(&keys).await.unwrap(), [Some("x".into()), None]);
+        repo.commit_cache(vec![], second).await.unwrap();
+        assert_eq!(repo.trim_cache(1).await.unwrap(), 1);
+        assert_eq!(repo.get(&keys).await.unwrap(), [None, Some("x".into())]);
+        assert_eq!(held.get(&keys).await.unwrap(), [Some("x".into()), None]);
+    }
+}

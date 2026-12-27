@@ -11,8 +11,8 @@ Cargo.lock, the investigation includes the exact dependency lock used here.
 If the fixture volume has reached 80% usage, use `--recent-trim` to
 isolate publication or contention. This explicitly simulates the existing
 60-second maintenance cooldown by touching the advisory trim marker every
-30 seconds in the private fixture. It applies to cache, sorted,
-held, layout, threads and processes. It does not measure admission under
+30 seconds in the private fixture. It applies to cache, sorted, planned,
+planned-all, held, layout, threads and processes. It does not measure admission under
 disk pressure. Each raw result records whether this control was active.
 For `benchmark all`, set `CASITA_BENCH_LOCAL_CACHE_RECENT_TRIM=1` for the
 same control. It defaults to off.
@@ -50,6 +50,18 @@ physical layouts with an offline SQLite copy of the closed fixture. The
 layout case repeats the cache workload and copies its survivors after trim. The SQL
 case isolates Turso preparation, execution and commit at eight widths, and
 tests checkpoints from 999 through 1002 frames.
+
+The `planned` case uses `experimental::cache_population_batches` for the
+initial population only. The `planned-all` case also plans both full
+replacements, keeping the incremental edit in the original order. Compare
+them with `cache` in the same release binary. The `plan` samples measure
+validation and sorting separately from publication. Include these in
+bulk totals. The planner counts keys and values against its 4 MiB limit.
+For mixed sizes it conservatively allows one third of that budget to
+model the same expansion as `cache`. Verify commit sizes when comparing
+workloads where the byte limit binds. The
+[ordered population report](reports/2026-12-27-ordered-cache/README.md)
+includes a reversed-order comparison and the peak memory cost.
 
 In the JSON, each process has raw samples plus per-operation totals and
 nearest-rank latency percentiles with at least 2, 20 and 100 calls for p50,

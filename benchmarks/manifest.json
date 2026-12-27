@@ -1464,11 +1464,11 @@
     {
       "id": "local-cache",
       "suite_id": "state-and-publication",
-      "title": "Local inline cache publication, point reads, retention and restart",
+      "title": "Local inline cache publication, ordered population, point reads, retention and restart",
       "kind": "module",
       "target": "benchmarks.suites.local_cache",
       "profiles": ["smoke", "standard"],
-      "correctness": ["exact ordered values including misses", "one generation per commit", "old snapshot retained", "atomic root replacement", "single winner across writers", "trim count and checkpoint"]
+      "correctness": ["exact ordered values including misses", "one generation per commit", "old snapshot retained", "atomic root replacement", "single winner across writers", "trim count and checkpoint", "ordered population and refresh batch boundaries"]
     },
     {
       "id": "metadata-batch",

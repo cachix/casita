@@ -147,6 +147,8 @@ pub fn decode_object_record(encoded: &[u8]) -> Result<ObjectRecord, LogicalEncod
     ObjectRecord::decode(encoded)
 }
 
+#[cfg(all(feature = "native", feature = "experimental"))]
+pub use crate::metadata::cache::cache_population_batches;
 #[cfg(feature = "native")]
 pub use crate::metadata::{
     BackendWriteScope, CommitResult, DataPin, DataPinLease, FactsEdit, FilePinStore,

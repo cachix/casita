@@ -15,6 +15,10 @@ import time
 from benchmarks.suites import repository as common
 
 
+POPULATION_MODES = {"planned", "planned-all"}
+CACHE_MODES = {"cache", "held", "layout", "sorted", *POPULATION_MODES}
+
+
 def cases(profile):
     # A size of zero selects the deterministic mixed payload distribution.
     yield "cache", 2150, 0, 1536
@@ -23,9 +27,22 @@ def cases(profile):
     for mode in ("threads", "processes"):
         yield mode, 32 if profile == "smoke" else 256, 256, 1
     yield "sql", 2048, 768, 1
+    for mode in ("cache", "planned", "planned-all"):
+        yield mode, 2150, 256, 1536
     yield "held", 2150 if profile == "smoke" else 10000, 0, 256
     if profile == "standard":
         yield "layout", 100000, 256, 1536
+        for mode in ("planned", "planned-all"):
+            yield mode, 2150, 0, 1536
+            for n in (10000, 100000):
+                yield mode, n, 256, 1536
+            # 4096 changes allow 2048 paired records. The 4 MiB budget
+            # permits 1016 records with a 32-byte key and a 4096-byte value.
+            for n in (2047, 2048, 2049):
+                yield mode, n, 256, 2048
+            for n in (1015, 1016, 1017):
+                yield mode, n, 4096, 1536
+        yield "sorted", 10000, 256, 1536
         yield "sorted", 100000, 256, 1536
         yield "sorted", 2150, 0, 1536
         for n in (100, 1000, 2000, 10000, 100000):
@@ -39,7 +56,7 @@ def check(mode, n, result):
     if result.get("correctness") != "passed" or not result.get("samples"):
         raise common.BenchmarkError("local cache probe did not complete its checks")
     samples = result["samples"]
-    if mode in ("cache", "held", "layout", "sorted"):
+    if mode in CACHE_MODES:
         for op in ("insert", "unchanged", "changed", "edit", "verify", "trim"):
             expected = {"edit": (n + 99) // 100, "trim": min(n, 256)}.get(op, n)
             if sum(s["records"] for s in samples if s["operation"] == op) != expected:
@@ -49,6 +66,10 @@ def check(mode, n, result):
                 raise common.BenchmarkError(f"incomplete {op} widths")
         if not any(s["operation"] == "flush" and s["wal_bytes"] == 0 for s in samples):
             raise common.BenchmarkError("checkpoint did not truncate the WAL")
+    if mode in POPULATION_MODES:
+        expected = 1 if mode == "planned" else 3
+        if [s["records"] for s in samples if s["operation"] == "plan"] != [n] * expected:
+            raise common.BenchmarkError("missing population planning")
     if mode == "sorted" and sum(s["records"] for s in samples if s["operation"] == "sort-input") != n:
         raise common.BenchmarkError("missing sort timing")
     if mode == "sql":
@@ -249,7 +270,7 @@ def run_one(binary, case, repetition, args):
         # Multiple passes over the largest disk-backed fixtures can exceed
         # fifteen minutes on a busy volume even when every commit succeeds.
         timeout = 3600 if n >= 100000 else 900
-        cooldown = args.recent_trim and mode in {"cache", "sorted", "held", "layout", "threads", "processes"}
+        cooldown = args.recent_trim and mode in {*CACHE_MODES, "threads", "processes"}
         with recent_trim(work, cooldown), pressure(work, args.pressure):
             start = time.monotonic()
             if args.allocations:
@@ -264,6 +285,13 @@ def run_one(binary, case, repetition, args):
             result["process_wall_seconds"] = time.monotonic() - start
         result["recent_trim"] = cooldown
         check(mode, n, result)
+        if mode in POPULATION_MODES and size:
+            capacity = min(width, 2048, (4 * 1024 * 1024) // (32 + size))
+            expected = [min(capacity, n - i) for i in range(0, n, capacity)]
+            phases = ("insert",) if mode == "planned" else ("insert", "unchanged", "changed")
+            for phase in phases:
+                if [r["records"] for r in result["samples"] if r["operation"] == phase] != expected:
+                    raise common.BenchmarkError("unexpected population boundaries")
         if mode in ("controls", "layout"):
             # The cache fixture ends with one bounded trim.
             result["layout"] = layout(work, n if mode == "controls" else max(n - 256, 0))
@@ -314,13 +342,13 @@ def main(argv=None):
         for raw in args.case:
             mode, n, size, width = raw.split(",")
             n, size, width = int(n), int(size), int(width)
-            if mode not in {"cache", "held", "layout", "sorted", "controls", "threads", "processes", "transition", "sql"}:
+            if mode not in {*CACHE_MODES, "controls", "threads", "processes", "transition", "sql"}:
                 parser.error("unknown workload mode")
             if n < 1 or not 1 <= width <= 2048 or not 0 <= size <= 16384:
                 parser.error("expected a positive count, 0 to 16384 bytes and a width of 1 to 2048")
             if mode == "sql" and (n, size, width) != (2048, 768, 1):
                 parser.error("the SQL sweep requires sql,2048,768,1")
-            if mode not in {"cache", "held", "layout", "sorted", "sql"} and n > 2048:
+            if mode not in {*CACHE_MODES, "sql"} and n > 2048:
                 parser.error("a single commit can contain at most 2048 pairs")
             plans.append((mode, n, size, width))
     binaries = [("candidate", args.probe_binary.resolve())]
