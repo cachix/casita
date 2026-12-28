@@ -3,6 +3,7 @@
 #[ignore = "benchmark run s3-pin-window"]
 async fn benchmark_pin_window() {
     use crate::metadata::pins::window::Window;
+    use crate::repository::pin_batch::{self, Mode};
     let source = std::env::var_os("CASITA_PIN_WINDOW_SOURCE").unwrap();
     let delay_ms: u64 = std::env::var("CASITA_PIN_WINDOW_MS")
         .unwrap()
@@ -12,6 +13,8 @@ async fn benchmark_pin_window() {
     let opening = std::env::var("CASITA_PIN_WINDOW_OPENING").as_deref() == Ok("1");
     let batch = std::env::var("CASITA_PIN_WINDOW_BATCH").as_deref() == Ok("1");
     let uniform = std::env::var("CASITA_PIN_WINDOW_UNIFORM").as_deref() == Ok("1");
+    let bounded = std::env::var("CASITA_PIN_WINDOW_BOUNDED").as_deref() == Ok("1");
+    assert!(!bounded || uniform);
     assert!(!uniform || batch);
     assert!(!batch || (!grouped && delay_ms == 0));
     assert!(!opening || grouped);
@@ -65,12 +68,15 @@ async fn benchmark_pin_window() {
         concurrency.get(),
         window.run(repo.import(import)),
     );
-    let ((result, slow), readers, group_waits) = if batch {
-        crate::repository::pin_batch::run(uniform, ingest).await
+    let ((result, slow), readers, eof_waits, queue) = if batch {
+        let mode = if bounded { Mode::Bounded } else if uniform { Mode::Uniform } else { Mode::Batch };
+        let (result, counts) = pin_batch::run(mode, ingest).await;
+        (result, counts.queued, 0, counts)
     } else if grouped {
-        crate::repository::read_group::run(opening, ingest).await
+        let (result, readers, waits) = crate::repository::read_group::run(opening, ingest).await;
+        (result, readers, waits, Default::default())
     } else {
-        (ingest.await, 0, 0)
+        (ingest.await, 0, 0, Default::default())
     };
     let root = result.unwrap();
     crate::flush_repository_leases().await.unwrap();
@@ -123,8 +129,9 @@ async fn benchmark_pin_window() {
             "root":root.to_string(), "window_ms":delay_ms, "file_concurrency":concurrency.get(),
             "opening":opening, "ledger_edits":ledger_edits,
             "grouped":grouped, "small_readers":readers,
-            "eof_waits":if grouped { group_waits } else { 0 },
-            "batch":batch, "uniform":uniform, "queue_waits":if batch { group_waits } else { 0 },
+            "eof_waits":eof_waits, "batch":batch, "uniform":uniform,
+            "queue_waits":queue.waits, "queue_timeouts":queue.timeouts,
+            "queue_bypasses":queue.bypasses, "queue_bound_ms":if bounded { pin_batch::BOUND_MS } else { 0 },
             "reuse":reuse, "pack_puts":pack_puts, "chunk_only_batches":window.chunk_only_batches(),
             "waits":waits, "chunk_batches":batches, "chunks":chunks,
             "pin_gets":gets, "pin_puts":puts, "import_nanos":nanos,

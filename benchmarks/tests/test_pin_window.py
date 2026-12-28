@@ -27,7 +27,9 @@ class PinWindowTests(unittest.TestCase):
             self.assertTrue(all(16 in c[2] and set(suite.COMPARISONS["uniform"]) <= set(c[3]) for c in edge))
             slow = [case for case in suite.cases(args) if case[0] in suite.SLOW_READS]
             self.assertEqual(list(suite.SLOW_READS.values()), boundaries["slow_reader_ms"])
-            self.assertCountEqual(slow, [(shape, n, [16], ("0ms", "uniform"))
+            self.assertEqual(suite.BOUND_MS, boundaries["queue_bound_ms"])
+            self.assertTrue(all("bounded" in c[3] for c in edge))
+            self.assertCountEqual(slow, [(shape, n, [16], ("0ms", "uniform", "bounded"))
                                          for shape in suite.SLOW_READS for n in {files, 15, 16, 17}])
             self.assertEqual(list(suite.OUTLIERS.values()), boundaries["outliers_kib"])
             self.assertEqual(args.file_kib, [*boundaries["file_kib"], "mixed", *suite.OUTLIERS])
@@ -72,7 +74,7 @@ class PinWindowTests(unittest.TestCase):
         args = suite.build_parser().parse_args(["--file-kib", "slow", "--files", "16",
                                                  "--file-concurrency", "16", "--batch-boundaries",
                                                  "--output", "results.json"])
-        self.assertEqual(len(list(suite.cases(args))), 9)
+        self.assertEqual(len(list(suite.cases(args))), 18)
         with tempfile.TemporaryDirectory() as work:
             for shape in [8, *suite.SLOW_READS]:
                 source = pathlib.Path(work) / str(shape)
@@ -84,7 +86,8 @@ class PinWindowTests(unittest.TestCase):
     def test_slow_reader_checks_counts_and_paired_times(self):
         slow = dict(delay_ms=10, pause_nanos=10_000_000, staged=4, peers_before_resume=2,
                     staged_before_resume=3, peer_wait_nanos=[0, 0], peer_stage_nanos=[8, 12])
-        sample = dict(import_nanos=20_000_000, uniform=False, small_readers=0, queue_waits=0)
+        sample = dict(import_nanos=20_000_000, uniform=False, small_readers=0, queue_waits=0,
+                      queue_timeouts=0, queue_bypasses=0)
         suite.check_slow(sample, None, 4, 3)
         data = dict(sample, slow=slow.copy())
         suite.check_slow(data, 10, 4, 3)
@@ -99,6 +102,7 @@ class PinWindowTests(unittest.TestCase):
                                              peer_wait_nanos=[9, 0])):
             with self.assertRaises(suite.bench.BenchmarkError):
                 suite.check_slow(dict(batched, slow=bad), 10, 4, 3)
+        suite.check_slow(dict(batched, queue_timeouts=2, slow=slow.copy()), 10, 4, 3)
         with self.assertRaises(suite.bench.BenchmarkError):
             suite.check_slow(data, None, 4, 3)
 
@@ -106,6 +110,7 @@ class PinWindowTests(unittest.TestCase):
         edits = {"register.staging": 1, "release": 1, "chunk": 2, "blob+chunk": 6, "object": 1}
         counts = dict(ledger_edits=edits, opening=False, window_ms=0, file_concurrency=16,
                       chunks=128, chunk_batches=8, batch=False, uniform=False, queue_waits=0,
+                      queue_bound_ms=0, queue_bypasses=0, queue_timeouts=0,
                       pin_gets=1, pin_puts=16, waits=0, grouped=False, small_readers=0, eof_waits=0,
                       root="root", import_nanos=100, chunk_only_batches=2, pack_puts=1, reuse=False)
         def output(**changes):
@@ -133,6 +138,17 @@ class PinWindowTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):
                 suite.parse_sample(output(**(uniform | changes)), 16, "uniform", expected, 127,
                                    (112, 105))
+        bounded = uniform | dict(queue_bound_ms=4, queue_waits=102, queue_bypasses=3, queue_timeouts=12)
+        suite.parse_sample(output(**bounded), 16, "bounded", expected, 127, (112, 105))
+        for change in (dict(queue_bound_ms=0), dict(queue_timeouts=103), dict(queue_timeouts=-1),
+                       dict(queue_bypasses=2), dict(queue_bypasses=-1, queue_waits=106),
+                       dict(queue_bypasses=99, queue_waits=6, queue_timeouts=0)):
+            with self.subTest(change=change), self.assertRaises(suite.bench.BenchmarkError):
+                suite.parse_sample(output(**(bounded | change)), 16, "bounded", expected, 127,
+                                   (112, 105))
+        with self.assertRaises(suite.bench.BenchmarkError):
+            suite.parse_sample(output(**uniform, queue_timeouts=1), 16, "uniform", expected, 127,
+                               (112, 105))
         grouped = dict(grouped=True, small_readers=128, eof_waits=120)
         suite.parse_sample(output(**grouped), 16, "grouped", expected, 128)
         suite.parse_sample(output(**grouped, opening=True), 16, "opening", expected, 128)
