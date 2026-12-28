@@ -251,6 +251,8 @@ reading and staging after open. `peer_wait_nanos` covers just the wait
 for group members at the pin queue. Later groups contribute only to
 the whole-import counters. The runner compares roots and chunk counts
 across delays and rejects inconsistent completion and timing samples.
+See the [slow-reader results](reports/2026-12-28-s3-pin-slow/README.md)
+for the effect on peer staging and whole-import time.
 
 The default fixture list includes `--file-kib mixed`, which cycles through
 8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
