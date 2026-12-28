@@ -89,11 +89,11 @@ above for timing comparisons.
 
 ## Method
 
-The baseline is Casita `6ac4ce2e`. Both release binaries use the same
-local-cache example, Rust 1.96.0, Turso 0.9.0-pre.9, multiprocess WAL and
-FULL sync. The environment field records the shell toolchain, which was
-Rust 1.97.1 during the initial runs. The compiler used for both binaries
-was pinned separately.
+The baseline is Casita `6ac4ce2e` and the candidate is `af1d2bfc`.
+Both release binaries use the same local-cache example, Rust 1.96.0,
+Turso 0.9.0-pre.9, multiprocess WAL and FULL sync. The environment field
+records the shell toolchain, which was Rust 1.97.1 during the initial
+runs. The compiler used for both binaries was pinned separately.
 
 The candidate changes two read paths. For 16 or more keys in one
 namespace, the query uses the requested keys as the outer loop and seeks
@@ -135,7 +135,7 @@ work=$(mktemp -d)
 mkdir "$work/base"
 git archive 6ac4ce2e | tar -xf - -C "$work/base"
 gzip -dc benchmarks/reports/2026-12-27-local-cache/Cargo.lock.gz > "$work/base/Cargo.lock"
-cp -R crates/casita/examples/local_cache/. "$work/base/crates/casita/examples/local_cache/"
+git archive af1d2bfc crates/casita/examples/local_cache | tar -xf - -C "$work/base"
 export CARGO_TARGET_DIR="$work/target" CARGO_BUILD_BUILD_DIR="$work/target"
 build_probe() {
     (cd "$work/base" && cargo build --locked --release --no-default-features --features native,experimental --example local_cache)
@@ -143,7 +143,7 @@ build_probe() {
 build_probe
 cp "$work/target/release/examples/local_cache" "$work/baseline"
 for file in sqlite.rs metadata/sqlite/batches.rs; do
-    cp "crates/casita/src/$file" "$work/base/crates/casita/src/$file"
+    git show "af1d2bfc:crates/casita/src/$file" > "$work/base/crates/casita/src/$file"
 done
 build_probe
 bash "$report/run.sh" "$work/baseline" "$work/target/release/examples/local_cache" "$work/results"
