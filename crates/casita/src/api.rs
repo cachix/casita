@@ -715,8 +715,8 @@ impl Repository {
     }
 
     /// Remove up to 256 evictable records in oldest-write order. This never
-    /// releases roots or runs object collection. A concurrent commit can cause
-    /// the pass to return zero. Freed database pages are available for reuse.
+    /// releases roots or runs object collection. Entries changed after selection
+    /// are skipped. Freed database pages are available for reuse.
     pub async fn trim_cache(&self, limit: usize) -> Result<usize, Error> {
         self.inner.trim_cache(limit).await.app()
     }

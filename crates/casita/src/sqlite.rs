@@ -132,7 +132,9 @@ CREATE TABLE IF NOT EXISTS ingest_cache (
 /// recreated while Casita remains unreleased.
 /// Only the current schema is supported; older development schemas must be
 /// recreated or re-imported.
-const REPOSITORY_USER_VERSION: i64 = 6;
+/// Version 7 fences writers that can replace an application record without
+/// clearing its eviction policy, even when the new bytes are identical.
+const REPOSITORY_USER_VERSION: i64 = 7;
 
 /// The same absolute UTF-8 name must reach Turso and the file guards.
 /// Resolving the final symlink would silently change the sidecar names.
@@ -961,7 +963,7 @@ mod tests {
     fn existing_nonrelease_schema_versions_are_rejected() {
         let temp = tempfile::tempdir().unwrap();
 
-        for version in [0, 1, 2, 3, 4, 5, 7] {
+        for version in [0, 1, 2, 3, 4, 5, 6, 8] {
             let path = temp.path().join(format!("schema-{version}.sqlite"));
             let database = TursoDb::open(&path).unwrap();
             set_user_version(&database, version);

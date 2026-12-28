@@ -129,7 +129,7 @@ async fn bounded_trim_searches_beyond_the_first_policy_page() {
 }
 
 #[tokio::test]
-async fn trim_splits_reads_at_the_metadata_byte_limit() {
+async fn trim_can_evict_more_than_the_metadata_read_byte_limit() {
     let repo = Repository::memory().unwrap();
     let bytes = bytes::Bytes::from(vec![42; 1024 * 1024]);
     for batch in 0..2 {

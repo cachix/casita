@@ -117,13 +117,10 @@ pub(super) async fn apply_cache(
                 let mut args = Vec::with_capacity(2 * chunk.len() + 1);
                 args.push(Value::Text(namespace.to_owned()));
                 for &(key, value) in chunk {
-                    let value = value.as_ref().expect("cache sets only");
                     let (key, value) = if policy {
-                        (
-                            cache::policy_bytes(key),
-                            cache::stamp(generation, value).to_vec(),
-                        )
+                        (cache::policy_bytes(key), generation.to_be_bytes().to_vec())
                     } else {
+                        let value = value.as_ref().expect("cache sets only");
                         (key.key.to_vec(), value.to_vec())
                     };
                     args.push(Value::Blob(key));

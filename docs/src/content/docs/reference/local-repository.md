@@ -114,8 +114,9 @@ returning a stale answer.
 
 The local state engine uses a multi-process WAL. Casita serializes logical
 writes while independent readers may proceed concurrently. The current
-pre-release database layout is schema version 6, including object creation
-generations for online snapshot retention. Existing
+pre-release database layout is schema version 7. Every writer clears or
+replaces the eviction policy when it changes an inline cache entry. This
+protects permanent replacements even when the value stays the same. Existing
 databases with any other `PRAGMA user_version` are rejected without mutation;
 development-only schemas from before the first release must be recreated or
 re-imported. A future schema change will require an explicit offline migration
