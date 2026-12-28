@@ -518,6 +518,7 @@ async fn main() {
     assert!(n > 0 && size <= 16384 && (1..=2048).contains(&width));
     let mut result = match args[1].as_str() {
         "sql" => sql::run(path, n.is_multiple_of(2)).await,
+        "lookup" => sql::lookup::run(path, n.is_multiple_of(2)).await,
         "child" | "threads" | "processes" => contention::run(path, n, &args[1]).await,
         "controls" => controls(path, n).await,
         "transition" => transition(path, n).await,

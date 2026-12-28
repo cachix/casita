@@ -53,6 +53,18 @@ impl Deref for ReadConnection {
     }
 }
 
+// Each reader exclusively owns a query-only connection. Cache the two SQL
+// programs across borrows, while starting and ending a fresh transaction each
+// time. Writers have separate cleanup for dropped Turso transactions.
+async fn rollback_read(connection: &Connection) -> Result<(), turso::Error> {
+    connection
+        .prepare_cached("ROLLBACK;")
+        .await?
+        .execute(())
+        .await?;
+    Ok(())
+}
+
 impl Drop for ReadConnection {
     fn drop(&mut self) {
         let Some(connection) = self.connection.take() else {
@@ -62,10 +74,8 @@ impl Drop for ReadConnection {
         // nested executor or leave a transaction waiting in the idle pool: if
         // cleanup needs asynchronous work or fails, discard the connection just
         // as an unpooled snapshot would. This also works outside any runtime.
-        if !matches!(
-            connection.execute_batch("ROLLBACK;").now_or_never(),
-            Some(Ok(()))
-        ) || !matches!(connection.is_autocommit(), Ok(true))
+        if !matches!(rollback_read(&connection).now_or_never(), Some(Ok(())))
+            || !matches!(connection.is_autocommit(), Ok(true))
         {
             return;
         }
@@ -321,7 +331,7 @@ impl TursoDb {
                 let result = f(&reader).await;
                 // Take ownership so a failed rollback discards the connection.
                 let connection = reader.connection.take().expect("live read connection");
-                connection.execute_batch("ROLLBACK;").await?;
+                rollback_read(&connection).await?;
                 if connection.is_autocommit()?
                     && let Ok(mut idle) = this.idle_readers.lock()
                     && idle.len() < IDLE_READ_CONNECTIONS
@@ -359,7 +369,9 @@ impl TursoDb {
             _files: self.files.clone(),
         };
         connection
-            .execute_batch("BEGIN DEFERRED TRANSACTION;")
+            .prepare_cached("BEGIN DEFERRED TRANSACTION;")
+            .await?
+            .execute(())
             .await?;
         Ok(connection)
     }

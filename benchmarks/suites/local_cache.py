@@ -27,6 +27,7 @@ def cases(profile):
     for mode in ("threads", "processes"):
         yield mode, 32 if profile == "smoke" else 256, 256, 1
     yield "sql", 2048, 768, 1
+    yield "lookup", 2048, 768, 1
     for mode in ("cache", "planned", "planned-all"):
         yield mode, 2150, 256, 1536
     yield "held", 2150 if profile == "smoke" else 10000, 0, 256
@@ -72,6 +73,19 @@ def check(mode, n, result):
             raise common.BenchmarkError("missing population planning")
     if mode == "sorted" and sum(s["records"] for s in samples if s["operation"] == "sort-input") != n:
         raise common.BenchmarkError("missing sort timing")
+    if mode == "lookup":
+        expected = {
+            (f"{shape}-{workload}", width, n // width, hits, n if shape == "left" else hits)
+            for shape in ("left", "cross", "union")
+            for workload, hits in (("hit", n), ("miss", 0), ("mixed", n // 2))
+            for width in (16, 32, 64)
+        }
+        actual = {(s["operation"], s["width"], s["statements"], s["hits"], s["returned"]) for s in samples}
+        if len(samples) != len(expected) or actual != expected:
+            raise common.BenchmarkError("incomplete indexed lookup comparison")
+        controls = sorted((s["cached"], s["transactions"]) for s in result.get("transactions", []))
+        if controls != [(False, n), (True, n)]:
+            raise common.BenchmarkError("incomplete read transaction comparison")
     if mode == "sql":
         expected = {(op, width, n // width)
                     for width in (1, 4, 8, 16, 32, 64, 128, 256)
@@ -258,7 +272,7 @@ def run_one(binary, case, repetition, args):
         command = [binary, work / "repo", mode, str(n), str(size), str(width)]
         if mode == "layout":
             command[2] = "cache"
-        if mode == "sql":
+        if mode in ("sql", "lookup"):
             command[3] = str(repetition)
         if args.trace_sync:
             # Avoid a ptrace stop on every unrelated read.
@@ -342,13 +356,13 @@ def main(argv=None):
         for raw in args.case:
             mode, n, size, width = raw.split(",")
             n, size, width = int(n), int(size), int(width)
-            if mode not in {*CACHE_MODES, "controls", "threads", "processes", "transition", "sql"}:
+            if mode not in {*CACHE_MODES, "controls", "threads", "processes", "transition", "sql", "lookup"}:
                 parser.error("unknown workload mode")
             if n < 1 or not 1 <= width <= 2048 or not 0 <= size <= 16384:
                 parser.error("expected a positive count, 0 to 16384 bytes and a width of 1 to 2048")
-            if mode == "sql" and (n, size, width) != (2048, 768, 1):
-                parser.error("the SQL sweep requires sql,2048,768,1")
-            if mode not in {*CACHE_MODES, "sql"} and n > 2048:
+            if mode in ("sql", "lookup") and (n, size, width) != (2048, 768, 1):
+                parser.error(f"the SQL sweep requires {mode},2048,768,1")
+            if mode not in {*CACHE_MODES, "sql", "lookup"} and n > 2048:
                 parser.error("a single commit can contain at most 2048 pairs")
             plans.append((mode, n, size, width))
     binaries = [("candidate", args.probe_binary.resolve())]

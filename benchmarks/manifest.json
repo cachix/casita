@@ -1468,7 +1468,7 @@
       "kind": "module",
       "target": "benchmarks.suites.local_cache",
       "profiles": ["smoke", "standard"],
-      "correctness": ["exact ordered values including misses", "one generation per commit", "old snapshot retained", "atomic root replacement", "single winner across writers", "trim count and checkpoint", "ordered population and refresh batch boundaries"]
+      "correctness": ["exact ordered values including misses", "one generation per commit", "old snapshot retained", "atomic root replacement", "single winner across writers", "trim count and checkpoint", "ordered population and refresh batch boundaries", "indexed lookup plans, hit counts and returned rows", "read transaction state before and after each rollback"]
     },
     {
       "id": "metadata-batch",
