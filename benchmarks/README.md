@@ -234,6 +234,167 @@ full; the smoke profile uses exactly that. The suite runs in
 supply an existing `casita-lib-test` executable, which must be built with the
 `s3` feature so the s3wal cases run.
 
+## S3 import pin coalescing
+
+With RustFS and GNU time on PATH, compare timers, grouped reads, explicit
+queue batching or pack reuse. The 16-file smoke case covers all variants.
+
+```sh
+benchmark run s3-pin-window --compare timers --files 128 --file-kib 8,127,128,129,1024 \
+  --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-window.json
+benchmark run s3-pin-window --compare grouped --files 128 --file-concurrency 1,16 \
+  --repetitions 4 --output /tmp/pin-grouped.json
+benchmark run s3-pin-window --compare opening --files 128 --file-kib 8,15,16,17,127,128,129 \
+  --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-opening.json
+benchmark run s3-pin-window --compare batch --batch-boundaries --files 128 --file-kib 8,15,16,17,127,128,129 \
+  --file-concurrency 1,16 --repetitions 4 --output /tmp/pin-batch.json
+benchmark run s3-pin-window --compare uniform --files 128 --file-kib outlier-128 \
+  --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-uniform.json
+benchmark run s3-pin-window --file-kib slow --files 128 --file-concurrency 16 --batch-boundaries \
+  --repetitions 6 --output /tmp/pin-slow.json
+benchmark run s3-pin-window --compare bounded --file-kib mixed --files 128 \
+  --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-bounded-mixed.json
+benchmark run s3-pin-window --compare packs --files 128 --file-concurrency 1,16 \
+  --repetitions 2 --output /tmp/pin-packs.json
+benchmark all --suites s3-pin-window --profile smoke --repetitions 1
+```
+
+Each import uses a fresh library test process and RustFS bucket, the default
+pack target and cache, and the same deterministic input for all variants.
+The 127, 128 and 129 KiB cases straddle the filesystem writer's fast path.
+Serial imports show the cost when no other file can join the batch.
+
+The 0 ms control yields once as in production. In the 1 and 4 ms cases, a
+staging request containing a chunk starts a deadline when queued. If the
+leader still needs protection after acquiring the gate, it waits until
+that deadline before collecting siblings. Time behind an earlier ledger
+write counts towards the window. All writers still need durable protection
+before dependent I/O. Only the test binary contains this experiment.
+
+The `grouped` variant uses the 0 ms pin queue. Open, nonempty files below
+128 KiB join a group until the first reader reaches EOF. Those readers
+finish together so the writers can enqueue their protection requests in
+the same scheduler turn. A lone reader proceeds immediately. A slow member
+can delay its peers. Errors, cancellation and growth to the streaming size
+release membership. The group uses the existing file slots and buffers.
+
+The `opening` variant joins the group just before a file task starts
+opening its file. The first EOF closes the group to new members. A slow
+open can delay the group. Empty and streaming files leave as soon as the
+open reveals their size. A cancelled or failed open releases its slot in
+the group. Only tasks already occupying a file slot participate. Compare
+`0ms`, `grouped` and `opening` with `--compare opening`.
+
+The `batch` variant groups consecutive entries on each walk page up to
+the file concurrency limit. Small files enqueue their blob, chunk and
+optional Bao identities before waiting for the group. The last member
+allows the normal pin queue to admit pending identities together. Other
+writers can still lead an earlier ledger update. No waiter holds an upload
+permit or the ledger lock. Empty files and streams leave when the writer
+sees their actual length. Cancellation drops group membership and the
+pending request. A slow file can delay the group.
+
+Use `--compare batch` for the control and queue batching. The runner
+checks the count of participating files, records `queue_waits` separately
+from EOF waits and rejects waits in serial imports. Both profiles of
+`benchmark all` include `--batch-boundaries` to compare 15, 16 and 17
+files of 8 KiB with 16 file slots, including the final partial group.
+See the [queue batching measurements](reports/2026-12-27-s3-pin-batch/README.md)
+for the small-file savings and the mixed-tree regression.
+
+Use `--compare uniform` to compare the control, `batch` and `uniform`.
+The last variant batches a group only if it has at least two entries and
+every entry is an uncached regular file with a known size from 1 byte to
+just below 128 KiB. A directory, symlink, cache hit, unknown size, empty
+file or stream sends the entire group through the ordinary scheduler.
+The next group starts at its original position. Sizes are scheduling hints.
+The writer checks the actual bytes and leaves the group if the file grows
+to the streaming threshold.
+
+The `outlier-127`, `outlier-128`, `outlier-129` and `outlier-1024` fixtures
+replace the file at zero-based index `files // 2` in an 8 KiB tree with one
+file of the named size in KiB. The runner independently computes expected
+reader and wait counts for selective batching from the flat fixture,
+including the final directory entry and walk page boundaries.
+See the [small-file group results](reports/2026-12-28-s3-pin-uniform/README.md)
+for the effect of one streaming file and the mixed-tree comparison.
+
+Use `--compare bounded` to compare the control, `uniform` and `bounded`.
+The last variant uses the same group selection as `uniform`. The first
+member to enqueue starts a shared 4 ms deadline. Waiting ends when the
+last member leaves or the deadline expires. Late arrivals cannot restart
+the deadline. The normal ledger admission and upload rules still apply.
+The runtime can resume tasks after the deadline, so actual waits can
+exceed 4 ms.
+
+`queue_timeouts` counts waiting files that reached the deadline.
+`queue_bypasses` counts files that would have waited for a sibling but
+arrived after the deadline. The runner checks the sum of waits and
+bypasses against the expected number of participants minus one per
+eligible group.
+See the [deadline results](reports/2026-12-28-s3-pin-bounded/README.md)
+for the effect of one stalled reader on subsequent groups.
+
+Use `--file-kib slow` to compare those three variants on identical 8 KiB
+files. The first file pauses for 0, 3, 4, 5, 10 or 100 ms after opening
+and before reading. The 0 ms case skips the sleep. Both profiles of
+`benchmark all` include these cases at 16 slots and the 15, 16 and 17
+file boundaries.
+
+The probe records the actual pause and how many files finished staging
+before the first file resumed. For each other file in the first group,
+it records paired times in completion order. `peer_stage_nanos` covers
+reading and staging after open. `peer_wait_nanos` covers just the wait
+for group members at the pin queue. Later groups contribute only to
+the whole-import counters. The runner compares roots and chunk counts
+across delays and rejects inconsistent completion and timing samples.
+See the [slow-reader results](reports/2026-12-28-s3-pin-slow/README.md)
+for the effect on peer staging and whole-import time.
+
+The default fixture list includes `--file-kib mixed`, which cycles through
+8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
+eligible readers, rejects any EOF waits at concurrency one, and rejects
+timer waits in both grouped variants. Use `--compare all` (the default) to
+include all nine variants.
+
+The `packs` comparison uses the unmodified queue for a fresh import and
+a forced reread of the same files through another client. The `reuse` case
+seeds a separate root before measurement, then publishes under a new name.
+The runner requires at least one pack PUT on a fresh import and zero on
+reuse. Files at 511, 512 and 513 KiB bracket the default maximum chunk
+size. Content-defined splitting can yield multiple chunks below that size.
+
+`chunk_only_batches` counts staging ledger updates that confirmed only
+chunk identities. Updates also confirming a blob, path or other resource
+would still be required if chunk identities were removed. The count is a
+measure of the opportunity under the observed grouping. It does not show
+that any update can safely be skipped. The pack upload count is separate
+from the ledger PUT count. Process time and peak RSS include seeding on
+reuse, while import time and the HTTP counters exclude it.
+See the [pack pin results](reports/2026-12-27-s3-pack-pins/README.md)
+for the vacuum check and the fresh and reuse request counts.
+
+`ledger_edits` counts successful conditional writes at the ledger. It
+groups registrations by scope and protection updates by resource kind.
+Releases count separately. Each update counts once. For example,
+`bao+blob+chunk` protects the Bao path, blob and chunk in the same edit.
+The 15, 16 and 17 KiB inputs cover the first Bao outboard boundary. The
+runner reconciles chunk edits with the existing batch counters and checks
+that confirmed edits never exceed total ledger PUT attempts.
+See the [small-file results](reports/2026-12-27-s3-pin-opening/README.md)
+for the breakdown and both sweeps comparing pending opens.
+
+The probe counts HTTP GET and PUT attempts on `state/online-pins-v1` from
+import through lease cleanup. It also records successful batches containing
+chunks, chunk identities in those batches, timer waits, import nanoseconds
+and, on Linux, importer peak RSS through cleanup. Process wall time includes
+RustFS startup and verification. Each run must leave no pins, reopen the same
+root with an independent client and pass a full closure check. The runner
+requires matching roots and chunk counts across variants of the same input.
+See the [timer results](reports/2026-12-26-s3-pin-window/README.md) and
+[grouped read results](reports/2026-12-27-s3-pin-grouped/README.md) for
+the tradeoffs on either side of 128 KiB.
+
 ## s3wal staging admission
 
 With RustFS on PATH, run

@@ -434,6 +434,8 @@ where
     PS: BlobStore,
     SS: MetadataStore,
 {
+    #[cfg(all(test, feature = "s3"))]
+    let opening = super::read_group::opening();
     let (file, metadata) = root.open_file(path).await?;
     let executable = crate::filesystem::is_executable(&metadata);
     // Most trees are mostly small files, and a fixed read buffer would allocate
@@ -443,6 +445,11 @@ where
         .unwrap_or(crate::filesystem::FILE_READ_BUFFER_SIZE)
         .clamp(1, crate::filesystem::FILE_READ_BUFFER_SIZE);
     let mut file = tokio::io::BufReader::with_capacity(capacity, file);
-    let object = mutation.stage_blob_reader(&mut file).await?;
+    #[cfg(all(test, feature = "s3"))]
+    let mut file = super::read_group::reader(&mut file, metadata.len(), opening);
+    let stage = mutation.stage_blob_reader(&mut file);
+    #[cfg(all(test, feature = "s3"))]
+    let stage = super::slow_reader::stage(path, stage);
+    let object = stage.await?;
     Ok((object.record().payload_size(), executable, object))
 }

@@ -3489,6 +3489,7 @@ mod tests {
     include!("s3wal/rustfs_http.rs");
     include!("s3wal/recovery_tests.rs");
     include!("s3wal/staging_tests.rs");
+    include!("s3wal/pin_window_benchmark.rs");
     use super::*;
     use futures::TryStreamExt;
     use rustfs_server::Rustfs;

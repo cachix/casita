@@ -14,7 +14,7 @@ from benchmarks import storage
 from benchmarks.suites import repository as common
 from benchmarks.suites.native_probes import PROBES as NATIVE_PROBES
 
-LIBRARY_PROBES = {*NATIVE_PROBES, "s3-catalog-index"}
+LIBRARY_PROBES = {*NATIVE_PROBES, "s3-catalog-index", "s3-pin-window"}
 
 CORE_BENCHES = ("write_path", "hash_inputs", "tar_import", "tar_scaling", "filesystem_import", "dedup", "repairing", "optimization", "metadata_verification", "retention_set", "compression_handoff", "git_fetch_fairness", "verified_io", "overwrite_pages", "manifest_reads", "verified_manifest_reads", "nar_associations", "nar_import", "bao_packing", "cdcs", "sliced_transfer")
 
@@ -152,6 +152,7 @@ SMOKE = {
     "s3wal-checkpoint-memory": [],
     "s3wal-checkpoint-replay": [],
     "s3wal-checkpoint-traversal": [],
+    "s3-pin-window": ["--files", "16"],
     "s3wal-staging": [],
     "s3wal-recovered-append": [],
     "s3wal-publication-checkpoints": ["--checkpoint-corpora", "512,8192"],
@@ -263,6 +264,8 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
     if identifier in {"obrador-reads", "filesystem-transports", "erofs-transports", "pack-read-planning", "native-fskit", "native-fskit-portable", "native-fskit-repository", "native-fskit-launch", "native-fskit-launch-uncached", "native-fskit-launch-eager", "native-fskit-launch-enumeration-uncached", "native-fskit-launch-density-enumeration-uncached", "native-fskit-launch-density", "native-fskit-launch-density-phases", "native-fskit-launch-capabilities", "native-fskit-launch-zero-times", "native-fskit-first-launch", "native-fskit-workloads", "native-fskit-workloads-readers-16", "native-fskit-workloads-uncached", "native-fskit-workloads-read-trace", "native-fskit-first-launch-uncached", "native-fskit-launch-density-filename-bytes", "native-fskit-launch-profile", "native-fskit-launch-explicit-xattrs", "native-fskit-launch-density-explicit-xattrs"}:
         return ["--profile", profile, "--repetitions", str(repetitions)]
     arguments = list(SMOKE.get(identifier, [])) if profile == "smoke" else []
+    if identifier == "s3-pin-window":
+        arguments += ["--batch-boundaries"]
     if identifier == "s3-fragmentation" and profile == "standard":
         arguments += ["--include-small-buffer-control"]
     if identifier == "fsck":
