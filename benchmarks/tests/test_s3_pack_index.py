@@ -1,9 +1,53 @@
 import unittest
 
+from benchmarks import cli
 from benchmarks.suites.pack import s3_index as s3_pack_index
 
 
 class S3PackIndexTests(unittest.TestCase):
+    def test_whole_bucket_includes_misses_and_retries_and_checks_pin_calls(self):
+        suite, = [e for e in cli.entrypoints() if e["id"] == "s3-pack-index"]
+        self.assertEqual(list(s3_pack_index.PHASES), suite["boundaries"]["request_phases"])
+        text = """bucket create PUT bucket sdk 1
+bucket seed-open PUT state/online-pins-v1 200 1
+bucket import GET state/online-pins-v1 404 1
+bucket import PUT state/online-pins-v1 503 1
+bucket import PUT state/online-pins-v1 200 3
+bucket checkpoint PUT state/log 200 2
+bucket maintenance LIST inventory 200 1
+bucket maintenance DELETE payloads/pack-index-current 204 1
+bucket cold-open PUT state/online-pins-v1 200 2
+bucket cold-verify GET payloads/packs 206 4
+bucket warm-open PUT state/online-pins-v1 200 2
+bucket warm-verify GET payloads/packs 206 4
+"""
+        metrics = dict(bucket_attempts=23, import_pin_gets=1, import_pin_puts=3)
+        rows = s3_pack_index.bucket_requests(text, metrics)
+        self.assertEqual(sum(r["count"] for r in rows if r["phase"] == "import"), 5)
+        for bad in (text.replace("503 1", "200 1"), text.replace(" 404 ", " nope "),
+                    text.replace("cold-open", "unknown"), text.replace("206 4", "206 3"),
+                    text.replace("seed-open PUT", "seed-open HEAD"),
+                    text.replace("import GET state/online-pins-v1", "import GET payloads/packs"),
+                    text.replace("LIST inventory", "GET inventory").replace("checkpoint", "import")):
+            with self.assertRaises(s3_pack_index.bench.BenchmarkError):
+                s3_pack_index.bucket_requests(bad, metrics)
+
+    def test_dashboard_distinguishes_file_sizes_and_reports_attempts(self):
+        from pathlib import Path
+        from benchmarks import dashboard
+
+        sample = {"files": 128, "target_mib": 1, "metrics": {"import_attempts": 31, "bucket_attempts": 373}}
+        result = {"result_schema": "casita.s3-pack-index.v8", "samples": [sample]}
+        workloads = set()
+        for kib in (127, 128, 129):
+            result["configuration"] = {"file_kib": kib}
+            observation, = dashboard.normalize_s3_pack_index_result(Path(__file__), result)["observations"]
+            workloads.add(observation["workload"])
+            self.assertEqual(observation["scale"]["file_bytes"], kib * 1024)
+            self.assertEqual(observation["metrics"]["import_attempts"], 31)
+            self.assertEqual(observation["metrics"]["bucket_attempts"], 373)
+        self.assertEqual(len(workloads), 3)
+
     def test_metrics_require_state_seeded_cold_and_warm_hits(self):
         text = (
             "pack-count 3\nimport-pin-gets 1\nimport-pin-puts 12\n"
@@ -161,6 +205,7 @@ class S3PackIndexTests(unittest.TestCase):
                 "files": 32,
                 "target_mib": 16,
                 "metrics": metrics,
+                "bucket_requests": [{"phase": "import", "method": "PUT", "count": 14}],
                 "budget_checks": checks,
             }
         ]
@@ -180,6 +225,7 @@ class S3PackIndexTests(unittest.TestCase):
             report,
         )
         self.assertIn("| 32 | 16 MiB | 2 | 14 |", report)
+        self.assertIn("| 32 | 16 MiB | import | 0 | 0 | 14 | 0 | 0 | 0 | 14 |", report)
         self.assertIn("Overall status: **passed**", report)
         self.assertIn("| 32 | 16 MiB | 3 | 0 | 1 | 2 | 1 | 1 |", report)
 

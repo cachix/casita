@@ -24,6 +24,46 @@ from benchmarks.suites.pack.s3_gc import Rustfs
 MIB = 1024 * 1024
 
 
+PHASES = ("create", "seed-open", "import", "checkpoint", "maintenance",
+          "cold-open", "cold-verify", "warm-open", "warm-verify")
+METHODS = ("GET", "HEAD", "PUT", "LIST", "DELETE", "POST")
+
+
+def bucket_requests(stdout: str, metrics: dict[str, int]) -> list[dict[str, Any]]:
+    """Reconcile completed HTTP attempts with dispatch and logical pin counts."""
+    rows = []
+    seen = set()
+    for line in stdout.splitlines():
+        if not line.startswith("bucket "):
+            continue
+        try:
+            _, phase, method, family, status, raw = line.split()
+            count = int(raw)
+            code = None if status == "sdk" else int(status)
+        except ValueError as error:
+            raise bench.BenchmarkError(f"malformed bucket count: {line}") from error
+        key = phase, method, family, code
+        if (phase not in PHASES or method not in METHODS or key in seen or count < 1
+                or (phase == "create" and (method, family, code, count) != ("PUT", "bucket", None, 1))
+                or (phase != "create" and (code is None or not (code == 0 or 100 <= code < 600)))):
+            raise bench.BenchmarkError(f"invalid bucket count: {line}")
+        seen.add(key)
+        rows.append(dict(phase=phase, method=method, family=family, status=code, count=count))
+    if ({r["phase"] for r in rows} != set(PHASES)
+            or sum(r["count"] for r in rows) != metrics.get("bucket_attempts")):
+        raise bench.BenchmarkError("incomplete bucket request accounting")
+    for phase in ("seed-open", "cold-open", "warm-open"):
+        if not any(r["phase"] == phase and r["method"] == "PUT"
+                   and r["family"] == "state/online-pins-v1" and r["status"] == 200 for r in rows):
+            raise bench.BenchmarkError(f"missing pin admission during {phase}")
+    for method in ("GET", "PUT"):
+        attempts = sum(r["count"] for r in rows if r["phase"] == "import"
+                       and r["method"] == method and r["family"] == "state/online-pins-v1")
+        if attempts < metrics[f"import_pin_{method.lower()}s"]:
+            raise bench.BenchmarkError(f"missing import pin {method} attempts")
+    return rows
+
+
 def request_ledger(metrics: dict[str, int]) -> dict[str, dict[str, int]]:
     def wal_phase(prefix: str, *, include_writer_open: bool = False) -> dict[str, int]:
         requests = {
@@ -329,6 +369,25 @@ def render_report(result: dict[str, object]) -> str:
         puts = statistics.median(sample["import_pin_puts"] for sample in samples)
         lines.append(f"| {files} | {target} MiB | {gets:g} | {puts:g} |")
 
+    if all("bucket_requests" in sample for sample in result["samples"]):
+        lines.extend([
+            "", "## Bucket requests by phase", "",
+            "Median attempts including retries. LIST is separate from GET. Open includes two snapshots. "
+            "Checkpoint preparation and both full closure checks belong to the benchmark fixture. "
+            "The JSON splits each phase by key family and response status.", "",
+            "| Files | Target | Phase | " + " | ".join(METHODS) + " | Total |",
+            "|---:|---:|---|" + "---:|" * (len(METHODS) + 1),
+        ])
+        for (files, target), samples in sorted(process_grouped.items()):
+            for phase in (*PHASES, "all"):
+                groups = [[row for row in sample["bucket_requests"]
+                           if phase == "all" or row["phase"] == phase] for sample in samples]
+                totals = [statistics.median(sum(row["count"] for row in group
+                                                if method == "all" or row["method"] == method)
+                                            for group in groups) for method in (*METHODS, "all")]
+                lines.append(f"| {files} | {target} MiB | {phase} | "
+                             + " | ".join(f"{n:g}" for n in totals) + " |")
+
     lines.extend(
         [
             "",
@@ -381,9 +440,9 @@ def render_report(result: dict[str, object]) -> str:
     lines.append("")
     lines.extend(
         [
-            "## Complete warm request ledger",
+            "## Logical warm recovery requests",
             "",
-            "Counts include the payload catalog and s3wal. Writer open's initial manifest GET is explicit. Each unchanged snapshot uses one manifest HEAD.",
+            "These budgets cover WAL recovery, payload catalog lookup and two unchanged snapshots. The bucket table also counts admission, log probes, retries and cleanup. Warm payload time includes bootstrap admission.",
             "",
             "| Files | Target | Warm open | Payload | s3wal manifest | s3wal fragment | First snapshot | Cached snapshot |",
             "|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -533,7 +592,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         stdout,
                         stderr,
                     )
-                    metrics = parse_metrics(stdout.read_text(errors="replace"))
+                    output_text = stdout.read_text(errors="replace")
+                    metrics = parse_metrics(output_text)
+                    requests = bucket_requests(output_text, metrics)
+                    metrics["import_attempts"] = sum(row["count"] for row in requests
+                                                     if row["phase"] == "import")
                     samples.append(
                         {
                             "files": files,
@@ -545,11 +608,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                             "max_rss_bytes": process_metrics["max_rss_bytes"],
                             "metrics": metrics,
                             "request_ledger": request_ledger(metrics),
+                            "bucket_requests": requests,
                             "budget_checks": request_budget_checks(metrics, budgets),
                         }
                     )
         result: dict[str, object] = {
-            "result_schema": "casita.s3-pack-index.v7",
+            "result_schema": "casita.s3-pack-index.v8",
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "configuration": {
                 "endpoint": rustfs.endpoint,
