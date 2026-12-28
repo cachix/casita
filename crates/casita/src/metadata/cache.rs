@@ -105,25 +105,102 @@ impl MetadataMutation {
 /// The 4096-change limit counts each root removal separately. Checks added
 /// at commit time share the commit byte limit. Sorting retains the whole
 /// input in memory. Payloads are moved without copying. No I/O is performed.
+/// For values available on demand, use [`cache_population_batches_with`].
 #[cfg(feature = "experimental")]
 pub fn cache_population_batches(
-    mut entries: Vec<(super::MetadataRecord, Option<crate::RootName>)>,
+    entries: Vec<(super::MetadataRecord, Option<crate::RootName>)>,
     max_records: usize,
     max_bytes: usize,
 ) -> Result<impl Iterator<Item = Vec<MetadataChange>>, MetadataError> {
+    // Existing records never need a second allocation or a fallible load.
+    let batches = population_batches(
+        entries,
+        max_records,
+        max_bytes,
+        |(record, root)| (&record.key, record.value.len(), root.as_ref()),
+        Ok::<_, std::convert::Infallible>,
+    )?;
+    Ok(batches.map(Result::unwrap))
+}
+
+/// An independent cache record whose value can be produced on demand.
+///
+/// Keep `source` small, for example a file offset or a row number. The planner
+/// retains the sources, keys and root names until it reaches their batches.
+#[cfg(feature = "experimental")]
+#[derive(Debug, Clone)]
+pub struct CachePopulationSource<T> {
+    /// Application key to publish.
+    pub key: MetadataKey,
+    /// Exact number of stored value bytes, after any application compression.
+    pub value_len: usize,
+    /// Optional old blob root to remove atomically with the set.
+    pub old_root: Option<crate::RootName>,
+    /// Passed to the loader once, in key order.
+    pub source: T,
+}
+
+/// Plan the same ordered commits as [`cache_population_batches`], loading
+/// only the values in the requested batch.
+///
+/// The same limits and independent publication rules apply. Keys, declared
+/// lengths and root names are checked before any call to `load`. Consume and
+/// commit one batch at a time to bound the live value bytes by `max_bytes`.
+/// The keys, root names and sources for the whole population must fit in memory.
+///
+/// The synchronous loader receives the key and its source. Use a stable
+/// source for the duration of iteration. A loader error or a length mismatch
+/// discards the incomplete batch and ends iteration after returning the error.
+/// Earlier commits remain visible. Add checks to [`crate::Repository::commit_cache`]
+/// when a concurrent replacement should prevent publication or root removal.
+#[cfg(feature = "experimental")]
+pub fn cache_population_batches_with<T, E: From<MetadataError>>(
+    entries: Vec<CachePopulationSource<T>>,
+    max_records: usize,
+    max_bytes: usize,
+    mut load: impl FnMut(&MetadataKey, T) -> Result<Bytes, E>,
+) -> Result<impl Iterator<Item = Result<Vec<MetadataChange>, E>>, MetadataError> {
+    population_batches(
+        entries,
+        max_records,
+        max_bytes,
+        |entry| (&entry.key, entry.value_len, entry.old_root.as_ref()),
+        move |entry| {
+            let value = load(&entry.key, entry.source)?;
+            if value.len() != entry.value_len {
+                return Err(records::invalid("cache value length differs from plan").into());
+            }
+            Ok((
+                super::MetadataRecord {
+                    key: entry.key,
+                    value,
+                },
+                entry.old_root,
+            ))
+        },
+    )
+}
+
+#[cfg(feature = "experimental")]
+fn population_batches<T, E>(
+    mut entries: Vec<T>,
+    max_records: usize,
+    max_bytes: usize,
+    describe: impl Fn(&T) -> (&MetadataKey, usize, Option<&crate::RootName>),
+    mut materialize: impl FnMut(T) -> Result<(super::MetadataRecord, Option<crate::RootName>), E>,
+) -> Result<impl Iterator<Item = Result<Vec<MetadataChange>, E>>, MetadataError> {
     if !(1..=records::MAX_BATCH).contains(&max_records)
         || !(1..=records::MAX_BATCH_BYTES).contains(&max_bytes)
     {
         return Err(records::invalid("invalid cache population batch limits"));
     }
     let mut names = std::collections::BTreeSet::new();
-    for (record, root) in &entries {
-        if !eligible(&record.key) {
+    for entry in &entries {
+        let (key, value_len, root) = describe(entry);
+        if !eligible(key) {
             return Err(records::invalid("invalid inline cache key"));
         }
-        if record.value.len() > records::MAX_VALUE_BYTES
-            || record.key.key.len() + record.value.len() > max_bytes
-        {
+        if value_len > records::MAX_VALUE_BYTES || key.key.len() + value_len > max_bytes {
             return Err(records::invalid(
                 "cache record exceeds the batch or value limit",
             ));
@@ -135,30 +212,38 @@ pub fn cache_population_batches(
         }
     }
     drop(names);
-    entries.sort_unstable_by(|(a, _), (b, _)| a.key.cmp(&b.key));
+    entries.sort_unstable_by(|a, b| describe(a).0.cmp(describe(b).0));
     if entries
         .windows(2)
-        .any(|pair| pair[0].0.key == pair[1].0.key)
+        .any(|pair| describe(&pair[0]).0 == describe(&pair[1]).0)
     {
         return Err(records::invalid("duplicate metadata change"));
     }
 
-    let mut entries = entries.into_iter().peekable();
+    let mut remaining = Some(entries.into_iter().peekable());
     Ok(std::iter::from_fn(move || {
+        let entries = remaining.as_mut()?;
         entries.peek()?;
         let mut batch = Vec::new();
         let mut bytes = 0;
         for _ in 0..max_records {
-            let Some((record, root)) = entries.peek() else {
+            let Some(entry) = entries.peek() else {
                 break;
             };
-            bytes += record.key.key.len() + record.value.len();
+            let (key, value_len, root) = describe(entry);
+            bytes += key.key.len() + value_len;
             if bytes > max_bytes
                 || batch.len() + 1 + usize::from(root.is_some()) > records::MAX_BATCH
             {
                 break;
             }
-            let (record, root) = entries.next().expect("peeked record");
+            let (record, root) = match materialize(entries.next().expect("peeked record")) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    remaining = None;
+                    return Some(Err(error));
+                }
+            };
             batch.push(MetadataChange::Set {
                 key: record.key,
                 value: record.value,
@@ -167,7 +252,7 @@ pub fn cache_population_batches(
                 batch.push(MetadataChange::RemoveRoot { name });
             }
         }
-        Some(batch)
+        Some(Ok(batch))
     }))
 }
 

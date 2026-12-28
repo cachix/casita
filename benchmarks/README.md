@@ -12,8 +12,8 @@ If the fixture volume has reached 80% usage, use `--recent-trim` to
 isolate publication or contention. This explicitly simulates the existing
 60-second maintenance cooldown by touching the advisory trim marker every
 30 seconds in the private fixture. It applies to cache, sorted, planned,
-planned-all, held, layout, threads and processes. It does not measure admission under
-disk pressure. Each raw result records whether this control was active.
+planned-all, lazy, held, layout, threads and processes. It does not measure
+admission under disk pressure. Each raw result records whether this control was active.
 For `benchmark all`, set `CASITA_BENCH_LOCAL_CACHE_RECENT_TRIM=1` for the
 same control. It defaults to off.
 
@@ -82,6 +82,15 @@ model the same expansion as `cache`. Verify commit sizes when comparing
 workloads where the byte limit binds. The
 [ordered population report](reports/2026-12-27-ordered-cache/README.md)
 includes a reversed-order comparison and the peak memory cost.
+
+Compare `lazy` with `planned-all` to measure loading values one batch at a
+time. Both plan all three bulk phases. Each `population` entry covers a
+whole phase, including input creation, value generation, order checks and
+publication. These totals already include the `plan` and commit timings
+under `samples`. On Linux, compare `rss_before_kib` with `rss_planned_kib`
+to isolate memory growth up to the start of iteration. The
+[on-demand population report](reports/2026-12-28-lazy-cache/README.md)
+includes paired runs and separate heap measurements.
 
 In the JSON, each process has raw samples plus per-operation totals and
 nearest-rank latency percentiles with at least 2, 20 and 100 calls for p50,

@@ -84,11 +84,14 @@ class LocalCacheTests(unittest.TestCase):
     def test_ordered_population_matrix(self):
         smoke = list(suite.cases("smoke"))
         standard = list(suite.cases("standard"))
-        for mode in ("cache", "planned", "planned-all"):
+        for mode in ("cache", "planned", "planned-all", "lazy"):
             self.assertIn((mode, 2150, 256, 1536), smoke)
             for count in (10000, 100000):
                 self.assertIn((mode, count, 256, 1536), standard)
-        for mode in ("planned", "planned-all"):
+        for mode in ("planned-all", "lazy"):
+            for count, size in ((2150, 0), (100000, 1024), (10000, 4096)):
+                self.assertIn((mode, count, size, 1536), standard)
+        for mode in ("planned", "planned-all", "lazy"):
             for n in (2047, 2048, 2049):
                 self.assertIn((mode, n, 256, 2048), standard)
             for n in (1015, 1016, 1017):
@@ -107,6 +110,13 @@ class LocalCacheTests(unittest.TestCase):
             suite.check("planned-all", 1, result)
         samples.extend([{"operation": "plan", "records": 1}] * 2)
         suite.check("planned-all", 1, result)
+        with self.assertRaises(BenchmarkError):
+            suite.check("lazy", 1, result)
+        result["population"] = [dict(operation=op, records=1) for op in ("insert", "unchanged", "changed")]
+        suite.check("lazy", 1, result)
+        result["population"][1]["records"] = 0
+        with self.assertRaises(BenchmarkError):
+            suite.check("lazy", 1, result)
 
     def test_missing_work_and_double_winners_fail(self):
         with self.assertRaises(BenchmarkError):

@@ -15,7 +15,7 @@ import time
 from benchmarks.suites import repository as common
 
 
-POPULATION_MODES = {"planned", "planned-all"}
+POPULATION_MODES = {"planned", "planned-all", "lazy"}
 CACHE_MODES = {"cache", "held", "layout", "sorted", *POPULATION_MODES}
 
 
@@ -29,7 +29,7 @@ def cases(profile):
         yield mode, 32 if profile == "smoke" else 256, 256, 1
     yield "sql", 2048, 768, 1
     yield "lookup", 2048, 768, 1
-    for mode in ("cache", "planned", "planned-all"):
+    for mode in ("cache", "planned", "planned-all", "lazy"):
         yield mode, 2150, 256, 1536
     yield "held", 2150 if profile == "smoke" else 10000, 0, 256
     if profile == "standard":
@@ -39,7 +39,7 @@ def cases(profile):
             yield "refresh", 100 if width < 7 else 2150, 0, width
         yield "refresh", 2150, 4096, 22
         yield "layout", 100000, 256, 1536
-        for mode in ("planned", "planned-all"):
+        for mode in ("planned", "planned-all", "lazy"):
             yield mode, 2150, 0, 1536
             for n in (10000, 100000):
                 yield mode, n, 256, 1536
@@ -49,6 +49,10 @@ def cases(profile):
                 yield mode, n, 256, 2048
             for n in (1015, 1016, 1017):
                 yield mode, n, 4096, 1536
+        # Compare whole-population and on-demand values at higher payload sizes.
+        for mode in ("planned-all", "lazy"):
+            yield mode, 100000, 1024, 1536
+            yield mode, 10000, 4096, 1536
         yield "sorted", 10000, 256, 1536
         yield "sorted", 100000, 256, 1536
         yield "sorted", 2150, 0, 1536
@@ -111,6 +115,12 @@ def check(mode, n, result):
         expected = 1 if mode == "planned" else 3
         if [s["records"] for s in samples if s["operation"] == "plan"] != [n] * expected:
             raise common.BenchmarkError("missing population planning")
+        # Eager binaries built before the on-demand planner lack inclusive timers.
+        if mode == "lazy" or "population" in result:
+            phases = ["insert", "unchanged", "changed"][:expected]
+            if [(s["operation"], s["records"]) for s in result.get("population", [])] != [
+                    (phase, n) for phase in phases]:
+                raise common.BenchmarkError("missing inclusive population measurements")
     if mode == "sorted" and sum(s["records"] for s in samples if s["operation"] == "sort-input") != n:
         raise common.BenchmarkError("missing sort timing")
     if mode == "lookup":
