@@ -81,7 +81,7 @@ pub(crate) async fn queued() {
     if wait {
         let mut closed = sender.subscribe();
         drop(sender);
-        let _ = closed.changed().await;
+        let _ = super::slow_reader::wait(closed.changed()).await;
     }
 }
 

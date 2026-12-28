@@ -56,9 +56,16 @@ async fn benchmark_pin_window() {
     http.take_pin_counts();
     window.take_edits();
     http.pack_puts.store(0, Ordering::Relaxed);
+    let slow_ms = std::env::var("CASITA_PIN_WINDOW_SLOW_MS")
+        .ok()
+        .map(|value| value.parse::<u64>().unwrap());
     let started = Instant::now();
-    let ingest = window.run(repo.import(import));
-    let (result, readers, group_waits) = if batch {
+    let ingest = crate::repository::slow_reader::run(
+        slow_ms,
+        concurrency.get(),
+        window.run(repo.import(import)),
+    );
+    let ((result, slow), readers, group_waits) = if batch {
         crate::repository::pin_batch::run(uniform, ingest).await
     } else if grouped {
         crate::repository::read_group::run(opening, ingest).await
@@ -121,7 +128,7 @@ async fn benchmark_pin_window() {
             "reuse":reuse, "pack_puts":pack_puts, "chunk_only_batches":window.chunk_only_batches(),
             "waits":waits, "chunk_batches":batches, "chunks":chunks,
             "pin_gets":gets, "pin_puts":puts, "import_nanos":nanos,
-            "peak_rss_kib":peak_kib,
+            "peak_rss_kib":peak_kib, "slow":slow,
         })
     );
 }

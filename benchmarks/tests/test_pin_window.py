@@ -25,6 +25,10 @@ class PinWindowTests(unittest.TestCase):
             edge = [case for case in suite.cases(args) if case[0] == 8]
             self.assertEqual(sorted(c[1] for c in edge), sorted(set([files, *suite.BATCH_FILES])))
             self.assertTrue(all(16 in c[2] and set(suite.COMPARISONS["uniform"]) <= set(c[3]) for c in edge))
+            slow = [case for case in suite.cases(args) if case[0] in suite.SLOW_READS]
+            self.assertEqual(list(suite.SLOW_READS.values()), boundaries["slow_reader_ms"])
+            self.assertCountEqual(slow, [(shape, n, [16], ("0ms", "uniform"))
+                                         for shape in suite.SLOW_READS for n in {files, 15, 16, 17}])
             self.assertEqual(list(suite.OUTLIERS.values()), boundaries["outliers_kib"])
             self.assertEqual(args.file_kib, [*boundaries["file_kib"], "mixed", *suite.OUTLIERS])
             self.assertEqual(list(suite.COMPARISONS[args.compare]), boundaries["variants"])
@@ -63,6 +67,40 @@ class PinWindowTests(unittest.TestCase):
             self.assertEqual(suite.uniform_counts(8, 15, 16), (0, 0))
             self.assertEqual(suite.uniform_counts(8, 17, 16), (16, 15))
             self.assertEqual(suite.uniform_counts(8, 1025, 15), (1024, 955))
+
+    def test_slow_reader_controls_share_bytes_and_cover_partial_groups(self):
+        args = suite.build_parser().parse_args(["--file-kib", "slow", "--files", "16",
+                                                 "--file-concurrency", "16", "--batch-boundaries",
+                                                 "--output", "results.json"])
+        self.assertEqual(len(list(suite.cases(args))), 9)
+        with tempfile.TemporaryDirectory() as work:
+            for shape in [8, *suite.SLOW_READS]:
+                source = pathlib.Path(work) / str(shape)
+                self.assertEqual(suite.fixture(source, 16, shape), 16)
+                self.assertEqual(suite.uniform_counts(shape, 16, 16), suite.uniform_counts(8, 16, 16))
+                for path in source.iterdir():
+                    self.assertEqual(path.read_bytes(), (source.parent / "8" / path.name).read_bytes())
+
+    def test_slow_reader_checks_counts_and_paired_times(self):
+        slow = dict(delay_ms=10, pause_nanos=10_000_000, staged=4, peers_before_resume=2,
+                    staged_before_resume=3, peer_wait_nanos=[0, 0], peer_stage_nanos=[8, 12])
+        sample = dict(import_nanos=20_000_000, uniform=False, small_readers=0, queue_waits=0)
+        suite.check_slow(sample, None, 4, 3)
+        data = dict(sample, slow=slow.copy())
+        suite.check_slow(data, 10, 4, 3)
+        self.assertEqual(data["slow"]["median_peer_stage_nanos"], 10)
+        for change in (dict(staged=3), dict(delay_ms=0), dict(pause_nanos=0),
+                       dict(peer_stage_nanos=[1]), dict(peer_wait_nanos=[1, 0]),
+                       dict(peers_before_resume=3), dict(staged_before_resume=1)):
+            with self.subTest(change=change), self.assertRaises(suite.bench.BenchmarkError):
+                suite.check_slow(dict(sample, slow=slow | change), 10, 4, 3)
+        batched = dict(sample, uniform=True, small_readers=3, queue_waits=2)
+        for bad in (None, slow, slow | dict(peers_before_resume=0, staged_before_resume=0,
+                                             peer_wait_nanos=[9, 0])):
+            with self.assertRaises(suite.bench.BenchmarkError):
+                suite.check_slow(dict(batched, slow=bad), 10, 4, 3)
+        with self.assertRaises(suite.bench.BenchmarkError):
+            suite.check_slow(data, None, 4, 3)
 
     def test_probe_rejects_mismatched_imports_and_inconsistent_counts(self):
         edits = {"register.staging": 1, "release": 1, "chunk": 2, "blob+chunk": 6, "object": 1}

@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import pathlib
+import statistics
 import tempfile
 
 from benchmarks.suites import repository as bench
@@ -28,14 +29,18 @@ SIZES = (8, 15, 16, 17, 127, 128, 129, 511, 512, 513, 1024)
 BATCH_FILES = (15, 16, 17)
 MIXED_KIB = (8, 127, 128, 129, 1024)
 OUTLIERS = {f"outlier-{size}": size for size in (127, 128, 129, 1024)}
+SLOW_VARIANTS = ("0ms", "uniform")
+SLOW_READS = {f"slow-{ms}ms": ms for ms in (0, 10, 100)}
 WALK_PAGE_ENTRIES = 1024
 
 
 def file_sizes(value):
-    return [value] if value == "mixed" or value in OUTLIERS else unique_positive_csv(value)
+    return [value] if value in ("mixed", "slow") or value in OUTLIERS else unique_positive_csv(value)
 
 
 def file_size(kib, files, index):
+    if kib in SLOW_READS:
+        return 8
     if kib == "mixed":
         return MIXED_KIB[index % len(MIXED_KIB)]
     if kib in OUTLIERS:
@@ -62,6 +67,8 @@ def uniform_counts(kib, files, width):
 
 
 def fixture(source, files, kib):
+    if kib in SLOW_READS:
+        kib = 8
     if isinstance(kib, int):
         generate_files(source, files, kib * 1024)
         return files if kib < 128 else 0
@@ -153,13 +160,40 @@ def parse_sample(output, concurrency, variant, expected, small, expected_uniform
     return data
 
 
+def check_slow(data, delay_ms, files, concurrency):
+    slow = data.get("slow")
+    if delay_ms is None:
+        if slow is not None:
+            raise bench.BenchmarkError("unexpected slow reader")
+        return
+    peers = min(files, concurrency) - 1
+    fields = ("delay_ms", "pause_nanos", "staged", "staged_before_resume", "peers_before_resume")
+    if not isinstance(slow, dict) or any(type(slow.get(k)) is not int for k in fields):
+        raise bench.BenchmarkError("missing slow reader counters")
+    times = slow.get("peer_stage_nanos")
+    waits = slow.get("peer_wait_nanos")
+    if (slow["delay_ms"] != delay_ms or slow["staged"] != files
+            or not delay_ms * 1_000_000 <= slow["pause_nanos"] <= data["import_nanos"]
+            or not 0 <= slow["peers_before_resume"] <= peers
+            or not 0 <= slow["staged_before_resume"] - slow["peers_before_resume"] <= files - peers - 1
+            or any(not isinstance(a, list) or len(a) != peers
+                   or any(type(t) is not int for t in a) for a in (times, waits))
+            or any(not 0 <= w <= t <= data["import_nanos"] for w, t in zip(waits, times))
+            or (not data["queue_waits"] and any(waits))
+            or (data["uniform"] and data["small_readers"] and slow["staged_before_resume"])):
+        raise bench.BenchmarkError(f"inconsistent slow reader counters: {slow}")
+    if peers:
+        slow["median_peer_stage_nanos"] = statistics.median(times)
+        slow["median_peer_wait_nanos"] = statistics.median(waits)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch-boundaries", action="store_true",
                         help="also compare 15, 16 and 17 files at 8 KiB and 16 file slots")
     parser.add_argument("--files", type=int, default=128)
     parser.add_argument("--file-kib", type=file_sizes, default=[*SIZES, "mixed", *OUTLIERS],
-                        help="comma-separated positive KiB sizes, mixed, or " + ", ".join(OUTLIERS))
+                        help="comma-separated positive KiB sizes, mixed, slow, or " + ", ".join(OUTLIERS))
     parser.add_argument("--compare", choices=COMPARISONS, default="all")
     parser.add_argument("--file-concurrency", type=unique_positive_csv, default=[1, 16])
     parser.add_argument("--repetitions", type=int, default=3)
@@ -170,6 +204,16 @@ def build_parser():
 
 def cases(args):
     variants = COMPARISONS[args.compare]
+    if args.file_kib == ["slow"] or (args.compare == "all" and args.batch_boundaries and 8 in args.file_kib):
+        limits = args.file_concurrency if args.file_kib == ["slow"] else [16]
+        for shape in SLOW_READS:
+            yield shape, args.files, limits, SLOW_VARIANTS
+            if args.batch_boundaries:
+                for files in BATCH_FILES:
+                    if files != args.files or 16 not in limits:
+                        yield shape, files, [16], SLOW_VARIANTS
+    if args.file_kib == ["slow"]:
+        return
     for kib in args.file_kib:
         yield kib, args.files, args.file_concurrency, variants
     if args.batch_boundaries:
@@ -187,16 +231,21 @@ def main(argv=None):
         parser.error("positive files and repetitions required")
     if args.batch_boundaries and args.compare not in ("all", "batch", "uniform"):
         parser.error("--batch-boundaries requires --compare batch, uniform or all")
+    if args.file_kib == ["slow"] and args.compare != "all":
+        parser.error("--file-kib slow compares the control and uniform batching only")
     binary = (args.probe_binary or build_probe_binary()).resolve()
-    variants = COMPARISONS[args.compare]
+    variants = SLOW_VARIANTS if args.file_kib == ["slow"] else COMPARISONS[args.compare]
     samples = []
     with tempfile.TemporaryDirectory(prefix="casita-pin-window-") as temp:
         work = pathlib.Path(temp)
         environment = bench.environment_metadata(work)
+        identities = {}
         for kib, files, limits, compared in cases(args):
-            source = work / f"source-{kib}-{files}"
+            source = work / f"source-{kib}-{files}-{limits[0]}"
             small = fixture(source, files, kib)
-            expected = None
+            identity = (8 if kib in SLOW_READS else kib, files)
+            expected = identities.get(identity)
+            slow_ms = SLOW_READS.get(kib)
             for concurrency in limits:
                 eligible = uniform_counts(kib, files, concurrency)
                 for repetition in range(1, args.repetitions + 1):
@@ -211,18 +260,22 @@ def main(argv=None):
                                    CASITA_PIN_WINDOW_UNIFORM="1" if variant == "uniform" else "0",
                                    CASITA_PIN_WINDOW_OPENING="1" if variant == "opening" else "0",
                                    CASITA_PIN_WINDOW_GROUP="1" if variant in GROUPS else "0")
+                        env.pop("CASITA_PIN_WINDOW_SLOW_MS", None)
+                        if slow_ms is not None:
+                            env["CASITA_PIN_WINDOW_SLOW_MS"] = str(slow_ms)
                         command = [str(binary), PROBE, "--exact", "--ignored", "--nocapture"]
                         timing = bench.measured_command(
                             bench.CommandSpec([command], work, env), work / "stdout", work / "stderr")
                         data = parse_sample((work / "stdout").read_text(), concurrency,
                                             variant, expected, small, eligible)
+                        check_slow(data, slow_ms, files, concurrency)
                         # For a single walk page, at most one file per group
                         # can be last. Larger imports reset groups at page breaks.
                         if variant == "batch" and small == files and files < WALK_PAGE_ENTRIES:
                             groups = (files + concurrency - 1) // concurrency
                             if data["queue_waits"] < files - groups:
                                 raise bench.BenchmarkError("small files bypassed queue batching")
-                        expected = data["root"], data["chunks"]
+                        identities[identity] = expected = data["root"], data["chunks"]
                         # GNU time can include RustFS. Read the importer HWM from the probe instead.
                         rss = data.pop("peak_rss_kib", None)
                         timing.pop("max_rss_bytes", None)
@@ -240,6 +293,7 @@ def main(argv=None):
         "suite_id": "state-and-publication", "environment": environment,
         "configuration": {"files": args.files, "file_kib": args.file_kib,
                           "file_concurrency": args.file_concurrency, "variants": variants,
+                          "slow_reader_ms": SLOW_READS,
                           "outliers_kib": OUTLIERS,
                           "batch_files": BATCH_FILES if args.batch_boundaries else [],
                           "window_ms": sorted(set(map(delay, variants))), "mixed_kib": MIXED_KIB,

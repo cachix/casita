@@ -51,6 +51,8 @@ mod read;
 pub(crate) mod read_group;
 mod retention;
 pub(crate) mod root_policy;
+#[cfg(all(test, feature = "s3"))]
+pub(crate) mod slow_reader;
 mod traversal;
 
 pub(crate) use closure::ClosureAudit;

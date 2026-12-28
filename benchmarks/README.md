@@ -171,6 +171,8 @@ benchmark run s3-pin-window --compare batch --batch-boundaries --files 128 --fil
   --file-concurrency 1,16 --repetitions 4 --output /tmp/pin-batch.json
 benchmark run s3-pin-window --compare uniform --files 128 --file-kib outlier-128 \
   --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-uniform.json
+benchmark run s3-pin-window --file-kib slow --files 128 --file-concurrency 16 --batch-boundaries \
+  --repetitions 6 --output /tmp/pin-slow.json
 benchmark run s3-pin-window --compare packs --files 128 --file-concurrency 1,16 \
   --repetitions 2 --output /tmp/pin-packs.json
 benchmark all --suites s3-pin-window --profile smoke --repetitions 1
@@ -235,6 +237,20 @@ file of the named size in KiB. The runner independently computes expected
 directory entry and walk page boundaries.
 See the [small-file group results](reports/2026-12-28-s3-pin-uniform/README.md)
 for the effect of one streaming file and the mixed-tree comparison.
+
+Use `--file-kib slow` to compare the control and `uniform` on identical
+8 KiB files. The first file pauses for 0, 10 or 100 ms after opening and
+before reading. The 0 ms case skips the sleep. Both profiles of
+`benchmark all` include these cases at 16 slots and the 15, 16 and 17
+file boundaries.
+
+The probe records the actual pause and how many files finished staging
+before the first file resumed. For each other file in the first group,
+it records paired times in completion order. `peer_stage_nanos` covers
+reading and staging after open. `peer_wait_nanos` covers just the wait
+for group members at the pin queue. Later groups contribute only to
+the whole-import counters. The runner compares roots and chunk counts
+across delays and rejects inconsistent completion and timing samples.
 
 The default fixture list includes `--file-kib mixed`, which cycles through
 8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
