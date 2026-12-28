@@ -41,15 +41,6 @@ pub(super) fn policy_bytes(key: &MetadataKey) -> Vec<u8> {
     bytes
 }
 
-pub(super) fn stamp(generation: u64, value: &[u8]) -> [u8; 40] {
-    let mut stamp = [0; 40];
-    stamp[..8].copy_from_slice(&generation.to_be_bytes());
-    // An older writer can replace a record without clearing its marker.
-    // Never authorize deletion of different bytes.
-    stamp[8..].copy_from_slice(blake3::hash(value).as_bytes());
-    stamp
-}
-
 impl MetadataMutation {
     pub(crate) fn cache(
         checks: Vec<MetadataCheck>,
@@ -76,16 +67,16 @@ impl MetadataMutation {
     // Replacing a value through the normal API makes it permanent, including
     // an identical replacement. Deletes cannot leave an active policy behind.
     pub(super) fn prepare_cache_policies(&mut self, generation: u64) {
+        let stamp = self
+            .cache
+            .then(|| Bytes::copy_from_slice(&generation.to_be_bytes()));
         let policies: Vec<_> = self
             .records
             .iter()
             .filter(|(key, _)| eligible(key))
             .map(|(key, value)| {
-                let stamp = value
-                    .as_ref()
-                    .filter(|_| self.cache)
-                    .map(|value| Bytes::copy_from_slice(&stamp(generation, value)));
-                (policy_key(key), stamp)
+                let policy = value.as_ref().and(stamp.as_ref()).cloned();
+                (policy_key(key), policy)
             })
             .collect();
         self.records.extend(policies);
@@ -184,7 +175,6 @@ pub fn cache_population_batches(
 struct Candidate {
     generation: u64,
     key: MetadataKey,
-    digest: [u8; 32],
 }
 
 fn candidate(index: &MetadataKey, stamp: &[u8]) -> Option<Candidate> {
@@ -197,17 +187,15 @@ fn candidate(index: &MetadataKey, stamp: &[u8]) -> Option<Candidate> {
     if !eligible(&key) {
         return None;
     }
-    let (generation, digest) = stamp.split_at_checked(8)?;
     Some(Candidate {
-        generation: u64::from_be_bytes(generation.try_into().ok()?),
+        generation: u64::from_be_bytes(stamp.try_into().ok()?),
         key,
-        digest: digest.try_into().ok()?,
     })
 }
 
-// Bound selection independently of repository size. Only read value bytes
-// for selected records. A revision check covers both the value and the
-// policy, including replacement with identical bytes or a permanent write.
+// Schema 7 writers clear or replace the policy in the same commit as the
+// value. Checking the write generation protects identical replacements
+// without reading payloads or conflicting with unrelated writes.
 pub(crate) async fn trim(store: &impl MetadataStore, limit: usize) -> Result<usize, MetadataError> {
     if !store.supports_record_retention() {
         return Err(MetadataError::UnsupportedMetadata);
@@ -244,34 +232,31 @@ async fn trim_snapshot(
             }
         }
     }
-    let mut mutation = MetadataMutation::new();
-    let mut removed = 0;
-    for group in oldest
-        .as_slice()
-        .chunks(records::MAX_BATCH_BYTES / records::MAX_VALUE_BYTES)
-    {
-        let keys: Vec<_> = group.iter().map(|item| item.key.clone()).collect();
-        let values = snapshot.get(&keys).await?;
-        for (item, value) in group.iter().zip(values) {
-            if value.is_some_and(|bytes| blake3::hash(&bytes).as_bytes() == &item.digest) {
-                mutation.records.insert(item.key.clone(), None);
-                removed += 1;
-            } else {
-                // A legacy overwrite or delete only invalidates the hint.
-                mutation.records.insert(policy_key(&item.key), None);
+    drop(snapshot);
+    let mut selected = oldest.into_vec();
+    while !selected.is_empty() {
+        let mut checks = Vec::with_capacity(selected.len());
+        let mut changes = Vec::with_capacity(selected.len());
+        for item in &selected {
+            checks.push(MetadataCheck::Record {
+                key: policy_key(&item.key),
+                expected: Some(Bytes::copy_from_slice(&item.generation.to_be_bytes())),
+            });
+            changes.push(MetadataChange::Delete {
+                key: item.key.clone(),
+            });
+        }
+        let mutation = MetadataMutation::with_metadata(checks, changes)?;
+        match store.commit_checked(mutation).await {
+            Ok(_) => return Ok(selected.len()),
+            Err(MetadataError::CheckFailed { index }) => {
+                // Every conflict removes one candidate, bounding retries.
+                selected.swap_remove(index);
             }
+            Err(error) => return Err(error),
         }
     }
-    if mutation.records.is_empty() {
-        return Ok(0);
-    }
-    let revision = snapshot.revision();
-    drop(snapshot);
-    match store.commit(&revision, mutation).await {
-        Ok(_) => Ok(removed),
-        Err(MetadataError::StaleRevision { .. }) => Ok(0),
-        Err(error) => Err(error),
-    }
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -303,29 +288,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_overwrite_invalidates_only_the_marker() {
-        let store = MemoryMetadataStore::new().unwrap();
-        let key = MetadataKey::new("example.eval.v1".parse().unwrap(), "slot");
-        let marker = policy_key(&key);
-        let write = MetadataMutation::cache(vec![], vec![set(&key, "old")]).unwrap();
-        store.commit_checked(write).await.unwrap();
-        let stamp = store
-            .get_records(std::slice::from_ref(&marker))
+    async fn trim_skips_changed_entries_and_ignores_unrelated_writes() {
+        async fn check(store: &impl MetadataStore) {
+            let key = |n: u8| MetadataKey::new("example.eval.v1".parse().unwrap(), vec![n]);
+            let cache = |range: std::ops::Range<u8>| {
+                let changes = range.map(|n| set(&key(n), "same")).collect();
+                MetadataMutation::cache(vec![], changes).unwrap()
+            };
+            // Exercise the batched local path and the single-record path.
+            store.commit_checked(cache(0..64)).await.unwrap();
+            let old = store.snapshot().await.unwrap();
+            store.commit_checked(cache(0..1)).await.unwrap();
+            let permanent =
+                MetadataMutation::with_metadata(vec![], vec![set(&key(1), "same")]).unwrap();
+            store.commit_checked(permanent).await.unwrap();
+            store.commit_checked(cache(64..65)).await.unwrap();
+            assert_eq!(trim_snapshot(store, old, 64).await.unwrap(), 62);
+            let keys = [key(0), key(1), key(2), key(64)];
+            let same = Some(Bytes::from_static(b"same"));
+            assert_eq!(
+                store.get_records(&keys).await.unwrap(),
+                [same.clone(), same.clone(), None, same.clone()]
+            );
+
+            let old = store.snapshot().await.unwrap();
+            store.commit_checked(cache(65..66)).await.unwrap();
+            assert_eq!(trim_snapshot(store, old, 2).await.unwrap(), 2);
+            assert_eq!(
+                store.get_records(&keys).await.unwrap(),
+                [None, same, None, None]
+            );
+        }
+        check(&MemoryMetadataStore::new().unwrap()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let local = crate::metadata::TursoMetadataStore::open(dir.path().join("repo.sqlite"))
             .await
-            .unwrap()
-            .pop()
-            .unwrap()
             .unwrap();
-        // Simulate a writer predating retention that left the old marker.
-        let replace = MetadataMutation::with_metadata(vec![], vec![set(&key, "new")]).unwrap();
-        store.commit_checked(replace).await.unwrap();
-        let mut restore = MetadataMutation::new();
-        restore.records.insert(marker.clone(), Some(stamp));
-        store.commit_checked(restore).await.unwrap();
-        assert_eq!(trim(&store, 1).await.unwrap(), 0);
-        assert_eq!(
-            store.get_records(&[key, marker]).await.unwrap(),
-            [Some("new".into()), None]
-        );
+        check(&local).await;
     }
 }

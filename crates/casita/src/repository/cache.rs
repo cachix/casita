@@ -40,7 +40,7 @@ impl<PS, SS: MetadataStore> Repository<PS, SS> {
 
     /// Remove up to `limit` cached records, oldest write first (at most
     /// 256). Equal generations use key order. Reads never write a touch.
-    /// Returns zero if another commit won the race with selection.
+    /// Skips entries changed after selection and trims the remaining entries.
     pub async fn trim_cache(&self, limit: usize) -> Result<usize, RepositoryError> {
         Ok(cache::trim(&self.state, limit).await?)
     }
