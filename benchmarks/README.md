@@ -233,6 +233,8 @@ replace the file at zero-based index `files // 2` in an 8 KiB tree with one
 file of the named size in KiB. The runner independently computes expected
 `uniform` reader and wait counts from the flat fixture, including the final
 directory entry and walk page boundaries.
+See the [small-file group results](reports/2026-12-28-s3-pin-uniform/README.md)
+for the effect of one streaming file and the mixed-tree comparison.
 
 The default fixture list includes `--file-kib mixed`, which cycles through
 8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
