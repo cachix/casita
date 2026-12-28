@@ -16,30 +16,59 @@ WINDOWS = (0, 1, 4)
 TIMERS = tuple(f"{ms}ms" for ms in WINDOWS)
 GROUPS = ("grouped", "opening")
 COMPARISONS = {
-    "all": (*TIMERS, *GROUPS, "batch", "reuse"),
+    "all": (*TIMERS, *GROUPS, "batch", "uniform", "reuse"),
     "timers": TIMERS,
     "grouped": ("0ms", "grouped"),
     "opening": ("0ms", *GROUPS),
     "batch": ("0ms", "batch"),
+    "uniform": ("0ms", "batch", "uniform"),
     "packs": ("0ms", "reuse"),
 }
 SIZES = (8, 15, 16, 17, 127, 128, 129, 511, 512, 513, 1024)
 BATCH_FILES = (15, 16, 17)
 MIXED_KIB = (8, 127, 128, 129, 1024)
+OUTLIERS = {f"outlier-{size}": size for size in (127, 128, 129, 1024)}
+WALK_PAGE_ENTRIES = 1024
 
 
 def file_sizes(value):
-    return ["mixed"] if value == "mixed" else unique_positive_csv(value)
+    return [value] if value == "mixed" or value in OUTLIERS else unique_positive_csv(value)
+
+
+def file_size(kib, files, index):
+    if kib == "mixed":
+        return MIXED_KIB[index % len(MIXED_KIB)]
+    if kib in OUTLIERS:
+        return OUTLIERS[kib] if index == files // 2 else 8
+    return kib
+
+
+def uniform_counts(kib, files, width):
+    """Count eligible readers and waits from the sorted flat fixture, including its root."""
+    if width == 1 or os.name != "posix":
+        return 0, 0
+    readers = waits = 0
+    for page in range(0, files + 1, WALK_PAGE_ENTRIES):
+        end = min(page + WALK_PAGE_ENTRIES, files + 1)
+        for start in range(page, end, width):
+            stop = min(start + width, end)
+            # A directory, singleton or streaming entry disqualifies this group.
+            if stop > files or stop - start < 2:
+                continue
+            if all(file_size(kib, files, i) < 128 for i in range(start, stop)):
+                readers += stop - start
+                waits += stop - start - 1
+    return readers, waits
 
 
 def fixture(source, files, kib):
-    if kib != "mixed":
+    if isinstance(kib, int):
         generate_files(source, files, kib * 1024)
         return files if kib < 128 else 0
     source.mkdir()
     small = 0
     for i in range(files):
-        size = MIXED_KIB[i % len(MIXED_KIB)]
+        size = file_size(kib, files, i)
         small += size < 128
         path = source / f"file-{i:06d}.bin"
         path.write_bytes(bench.deterministic_bytes(f"pack-gc-{i}", size * 1024))
@@ -57,11 +86,12 @@ def delay(variant):
     return int(variant.removesuffix("ms")) if variant in TIMERS else 0
 
 
-def parse_sample(output, concurrency, variant, expected, small):
+def parse_sample(output, concurrency, variant, expected, small, expected_uniform=None):
     window = delay(variant)
     grouped = variant in GROUPS
     opening = variant == "opening"
-    batch = variant == "batch"
+    uniform = variant == "uniform"
+    batch = variant in ("batch", "uniform")
     reuse = variant == "reuse"
     lines = [line.removeprefix("pin_window ") for line in output.splitlines()
              if line.startswith("pin_window ")]
@@ -81,13 +111,20 @@ def parse_sample(output, concurrency, variant, expected, small):
     valid_packs = data["pack_puts"] == 0 if reuse else data["pack_puts"] > 0
     if data.get("reuse") is not reuse or not valid_packs:
         raise bench.BenchmarkError("unexpected pack upload count or reuse mode")
+    if data.get("uniform") is not uniform:
+        raise bench.BenchmarkError("unexpected uniform batching mode")
+    if uniform and (data["small_readers"], data["queue_waits"]) != expected_uniform:
+        raise bench.BenchmarkError(
+            f"unexpected uniform batching counts: expected {expected_uniform}, "
+            f"got {(data['small_readers'], data['queue_waits'])}")
     readers = small if grouped or batch else 0
     # The last open can turn out to be a streaming file and release every small reader.
     max_waits = readers if opening else max(0, readers - 1)
     if not grouped:
         max_waits = 0
     if (data.get("grouped") is not grouped or data.get("opening") is not opening
-            or data["small_readers"] != readers or not 0 <= data["eof_waits"] <= max_waits
+            or (not uniform and data["small_readers"] != readers)
+            or not 0 <= data["eof_waits"] <= max_waits
             or data.get("batch") is not batch
             or not 0 <= data["queue_waits"] <= (readers if batch else 0)
             or (concurrency == 1 and (data["eof_waits"] or data["queue_waits"]))):
@@ -121,8 +158,8 @@ def build_parser():
     parser.add_argument("--batch-boundaries", action="store_true",
                         help="also compare 15, 16 and 17 files at 8 KiB and 16 file slots")
     parser.add_argument("--files", type=int, default=128)
-    parser.add_argument("--file-kib", type=file_sizes, default=[*SIZES, "mixed"],
-                        help="positive KiB sizes, comma-separated, or mixed for a repeating size mix")
+    parser.add_argument("--file-kib", type=file_sizes, default=[*SIZES, "mixed", *OUTLIERS],
+                        help="comma-separated positive KiB sizes, mixed, or " + ", ".join(OUTLIERS))
     parser.add_argument("--compare", choices=COMPARISONS, default="all")
     parser.add_argument("--file-concurrency", type=unique_positive_csv, default=[1, 16])
     parser.add_argument("--repetitions", type=int, default=3)
@@ -139,7 +176,8 @@ def cases(args):
         for files in BATCH_FILES:
             if files == args.files and 8 in args.file_kib and 16 in args.file_concurrency:
                 continue
-            yield 8, files, [16], COMPARISONS["batch"]
+            edge = "batch" if args.compare == "batch" else "uniform"
+            yield 8, files, [16], COMPARISONS[edge]
 
 
 def main(argv=None):
@@ -147,8 +185,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if min(args.files, args.repetitions) < 1:
         parser.error("positive files and repetitions required")
-    if args.batch_boundaries and args.compare not in ("all", "batch"):
-        parser.error("--batch-boundaries requires --compare batch or all")
+    if args.batch_boundaries and args.compare not in ("all", "batch", "uniform"):
+        parser.error("--batch-boundaries requires --compare batch, uniform or all")
     binary = (args.probe_binary or build_probe_binary()).resolve()
     variants = COMPARISONS[args.compare]
     samples = []
@@ -160,6 +198,7 @@ def main(argv=None):
             small = fixture(source, files, kib)
             expected = None
             for concurrency in limits:
+                eligible = uniform_counts(kib, files, concurrency)
                 for repetition in range(1, args.repetitions + 1):
                     for variant in order(repetition, compared):
                         print(f"{files} files {kib} KiB concurrency={concurrency} repetition={repetition} "
@@ -168,17 +207,18 @@ def main(argv=None):
                                    CASITA_PIN_WINDOW_FILES=str(concurrency),
                                    CASITA_PIN_WINDOW_MS=str(delay(variant)),
                                    CASITA_PIN_WINDOW_REUSE="1" if variant == "reuse" else "0",
-                                   CASITA_PIN_WINDOW_BATCH="1" if variant == "batch" else "0",
+                                   CASITA_PIN_WINDOW_BATCH="1" if variant in ("batch", "uniform") else "0",
+                                   CASITA_PIN_WINDOW_UNIFORM="1" if variant == "uniform" else "0",
                                    CASITA_PIN_WINDOW_OPENING="1" if variant == "opening" else "0",
                                    CASITA_PIN_WINDOW_GROUP="1" if variant in GROUPS else "0")
                         command = [str(binary), PROBE, "--exact", "--ignored", "--nocapture"]
                         timing = bench.measured_command(
                             bench.CommandSpec([command], work, env), work / "stdout", work / "stderr")
                         data = parse_sample((work / "stdout").read_text(), concurrency,
-                                            variant, expected, small)
+                                            variant, expected, small, eligible)
                         # For a single walk page, at most one file per group
                         # can be last. Larger imports reset groups at page breaks.
-                        if variant == "batch" and small == files and files < 1024:
+                        if variant == "batch" and small == files and files < WALK_PAGE_ENTRIES:
                             groups = (files + concurrency - 1) // concurrency
                             if data["queue_waits"] < files - groups:
                                 raise bench.BenchmarkError("small files bypassed queue batching")
@@ -188,7 +228,7 @@ def main(argv=None):
                         timing.pop("max_rss_bytes", None)
                         if rss is not None:
                             timing["max_rss_bytes"] = rss * 1024
-                        scale = {"shape": "mixed"} if kib == "mixed" else {"file_bytes": kib * 1024}
+                        scale = {"shape": kib} if isinstance(kib, str) else {"file_bytes": kib * 1024}
                         samples.append({
                             "operation": "s3-pin-window", "status": "ok", "implementation": "casita",
                             "repetition": repetition, "entries": files, **scale,
@@ -200,6 +240,7 @@ def main(argv=None):
         "suite_id": "state-and-publication", "environment": environment,
         "configuration": {"files": args.files, "file_kib": args.file_kib,
                           "file_concurrency": args.file_concurrency, "variants": variants,
+                          "outliers_kib": OUTLIERS,
                           "batch_files": BATCH_FILES if args.batch_boundaries else [],
                           "window_ms": sorted(set(map(delay, variants))), "mixed_kib": MIXED_KIB,
                           "repetitions": args.repetitions},

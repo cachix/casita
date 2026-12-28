@@ -169,6 +169,8 @@ benchmark run s3-pin-window --compare opening --files 128 --file-kib 8,15,16,17,
   --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-opening.json
 benchmark run s3-pin-window --compare batch --batch-boundaries --files 128 --file-kib 8,15,16,17,127,128,129 \
   --file-concurrency 1,16 --repetitions 4 --output /tmp/pin-batch.json
+benchmark run s3-pin-window --compare uniform --files 128 --file-kib outlier-128 \
+  --file-concurrency 1,16 --repetitions 3 --output /tmp/pin-uniform.json
 benchmark run s3-pin-window --compare packs --files 128 --file-concurrency 1,16 \
   --repetitions 2 --output /tmp/pin-packs.json
 benchmark all --suites s3-pin-window --profile smoke --repetitions 1
@@ -217,11 +219,26 @@ files of 8 KiB with 16 file slots, including the final partial group.
 See the [queue batching measurements](reports/2026-12-27-s3-pin-batch/README.md)
 for the small-file savings and the mixed-tree regression.
 
+Use `--compare uniform` to compare the control, `batch` and `uniform`.
+The last variant batches a group only if it has at least two entries and
+every entry is an uncached regular file with a known size from 1 byte to
+just below 128 KiB. A directory, symlink, cache hit, unknown size, empty
+file or stream sends the entire group through the ordinary scheduler.
+The next group starts at its original position. Sizes are scheduling hints.
+The writer checks the actual bytes and leaves the group if the file grows
+to the streaming threshold.
+
+The `outlier-127`, `outlier-128`, `outlier-129` and `outlier-1024` fixtures
+replace the file at zero-based index `files // 2` in an 8 KiB tree with one
+file of the named size in KiB. The runner independently computes expected
+`uniform` reader and wait counts from the flat fixture, including the final
+directory entry and walk page boundaries.
+
 The default fixture list includes `--file-kib mixed`, which cycles through
 8, 127, 128, 129 and 1024 KiB files. The runner checks the exact number of
 eligible readers, rejects any EOF waits at concurrency one, and rejects
 timer waits in both grouped variants. Use `--compare all` (the default) to
-include all seven variants.
+include all eight variants.
 
 The `packs` comparison uses the unmodified queue for a fresh import and
 a forced reread of the same files through another client. The `reuse` case

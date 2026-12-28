@@ -24,13 +24,15 @@ class PinWindowTests(unittest.TestCase):
             self.assertEqual(list(suite.BATCH_FILES), boundaries["batch_files"])
             edge = [case for case in suite.cases(args) if case[0] == 8]
             self.assertEqual(sorted(c[1] for c in edge), sorted(set([files, *suite.BATCH_FILES])))
-            self.assertTrue(all(16 in c[2] and "batch" in c[3] and "0ms" in c[3] for c in edge))
-            self.assertEqual(args.file_kib, [*boundaries["file_kib"], "mixed"])
+            self.assertTrue(all(16 in c[2] and set(suite.COMPARISONS["uniform"]) <= set(c[3]) for c in edge))
+            self.assertEqual(list(suite.OUTLIERS.values()), boundaries["outliers_kib"])
+            self.assertEqual(args.file_kib, [*boundaries["file_kib"], "mixed", *suite.OUTLIERS])
             self.assertEqual(list(suite.COMPARISONS[args.compare]), boundaries["variants"])
             self.assertEqual(list(suite.MIXED_KIB), boundaries["mixed_kib"])
             self.assertEqual(args.file_concurrency, boundaries["file_concurrency"])
             self.assertEqual(args.repetitions, 1)
         self.assertEqual(list(suite.WINDOWS), boundaries["window_ms"])
+        self.assertEqual(suite.COMPARISONS["uniform"], ("0ms", "batch", "uniform"))
         self.assertEqual(suite.COMPARISONS["batch"], ("0ms", "batch"))
         self.assertEqual(suite.COMPARISONS["packs"], ("0ms", "reuse"))
         self.assertEqual(suite.COMPARISONS["opening"], ("0ms", "grouped", "opening"))
@@ -46,10 +48,26 @@ class PinWindowTests(unittest.TestCase):
             self.assertEqual([p.stat().st_size // 1024 for p in sorted(source.iterdir())],
                              [8, 127, 128, 129, 1024, 8, 127])
 
+    def test_uniform_selection_skips_only_the_group_with_an_outlier(self):
+        with tempfile.TemporaryDirectory() as work:
+            source = pathlib.Path(work) / "outlier"
+            self.assertEqual(suite.fixture(source, 16, "outlier-128"), 15)
+            self.assertEqual([p.stat().st_size // 1024 for p in sorted(source.iterdir())],
+                             [8] * 8 + [128] + [8] * 7)
+        if suite.os.name == "posix":
+            self.assertEqual(suite.uniform_counts("outlier-127", 128, 16), (128, 120))
+            for kib in ("outlier-128", "outlier-129", "outlier-1024"):
+                self.assertEqual(suite.uniform_counts(kib, 128, 16), (112, 105))
+            self.assertEqual(suite.uniform_counts("mixed", 128, 16), (0, 0))
+            self.assertEqual(suite.uniform_counts(8, 128, 1), (0, 0))
+            self.assertEqual(suite.uniform_counts(8, 15, 16), (0, 0))
+            self.assertEqual(suite.uniform_counts(8, 17, 16), (16, 15))
+            self.assertEqual(suite.uniform_counts(8, 1025, 15), (1024, 955))
+
     def test_probe_rejects_mismatched_imports_and_inconsistent_counts(self):
         edits = {"register.staging": 1, "release": 1, "chunk": 2, "blob+chunk": 6, "object": 1}
         counts = dict(ledger_edits=edits, opening=False, window_ms=0, file_concurrency=16,
-                      chunks=128, chunk_batches=8, batch=False, queue_waits=0,
+                      chunks=128, chunk_batches=8, batch=False, uniform=False, queue_waits=0,
                       pin_gets=1, pin_puts=16, waits=0, grouped=False, small_readers=0, eof_waits=0,
                       root="root", import_nanos=100, chunk_only_batches=2, pack_puts=1, reuse=False)
         def output(**changes):
@@ -70,6 +88,13 @@ class PinWindowTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):
                 suite.parse_sample(output(**(batch | changes)), changes.get("file_concurrency", 16),
                                    "batch", expected, 128)
+        uniform = dict(batch=True, uniform=True, small_readers=112, queue_waits=105)
+        suite.parse_sample(output(**uniform), 16, "uniform", expected, 127, (112, 105))
+        for changes in (dict(uniform=False), dict(batch=False), dict(small_readers=127),
+                        dict(queue_waits=104), dict(eof_waits=1)):
+            with self.subTest(changes=changes), self.assertRaises(suite.bench.BenchmarkError):
+                suite.parse_sample(output(**(uniform | changes)), 16, "uniform", expected, 127,
+                                   (112, 105))
         grouped = dict(grouped=True, small_readers=128, eof_waits=120)
         suite.parse_sample(output(**grouped), 16, "grouped", expected, 128)
         suite.parse_sample(output(**grouped, opening=True), 16, "opening", expected, 128)

@@ -215,7 +215,12 @@ where
                 .collect();
             let ingest_file = &ingest_file;
             #[cfg(all(test, feature = "s3"))]
-            let mut slots = crate::repository::pin_batch::slots(walked_entries, concurrency.get());
+            let mut slots = crate::repository::pin_batch::slots(
+                &prepared, concurrency.get(), |(_, entry, known)| match (entry, known) {
+                    (RootedEntry::File { identity: Some(id), .. }, None) => Some(id.size),
+                    _ => None,
+                },
+            );
             let ingests = stream::iter(prepared)
                 .enumerate()
                 .map(move |(index, (root_index, entry, known))| {
@@ -251,7 +256,7 @@ where
                         Ok((index, (root_index, entry)))
                     };
                     #[cfg(all(test, feature = "s3"))]
-                    let ingest = crate::repository::pin_batch::file(slots.next(), ingest);
+                    let ingest = crate::repository::pin_batch::file(slots.next().flatten(), ingest);
                     ingest
                 });
             // A completed file frees a slot immediately, even when an earlier

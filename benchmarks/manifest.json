@@ -2128,7 +2128,8 @@
       "title": "RustFS staging pin coalescing at fixed file concurrency",
       "boundaries": {
         "window_ms": [0, 1, 4],
-        "variants": ["0ms", "1ms", "4ms", "grouped", "opening", "batch", "reuse"],
+        "variants": ["0ms", "1ms", "4ms", "grouped", "opening", "batch", "uniform", "reuse"],
+        "outliers_kib": [127, 128, 129, 1024],
         "batch_files": [15, 16, 17],
         "mixed_kib": [8, 127, 128, 129, 1024],
         "file_concurrency": [1, 16],
