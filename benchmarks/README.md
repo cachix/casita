@@ -253,6 +253,8 @@ exceed 4 ms.
 arrived after the deadline. The runner checks the sum of waits and
 bypasses against the expected number of participants minus one per
 eligible group.
+See the [deadline results](reports/2026-12-28-s3-pin-bounded/README.md)
+for the effect of one stalled reader on subsequent groups.
 
 Use `--file-kib slow` to compare those three variants on identical 8 KiB
 files. The first file pauses for 0, 3, 4, 5, 10 or 100 ms after opening
