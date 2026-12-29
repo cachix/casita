@@ -151,7 +151,7 @@ impl PackedChunks {
         let marker = self.base.clone().join(INDEX_RECLAIM_MARKER_NAME);
         let bytes = Bytes::from_static(b"catalog garbage may be present\n");
         if let Some(local) = &self.local_durability {
-            local.put(&marker, bytes).await?;
+            local.ensure_reclaim_marker(&marker, bytes).await?;
         } else {
             self.object_store
                 .put(&marker, bytes.into())

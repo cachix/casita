@@ -141,6 +141,7 @@ native = [
   "dep:tar-codec",
   "dep:libc",
   "dep:rustix",
+  "rustix?/process",
   "dep:nix",
   "dep:winapi-util",
   "dep:getrandom",
@@ -164,7 +165,6 @@ cli = [
   "dep:serde_json",
   "tokio/net",
   "tokio/process",
-  "rustix?/process",
 ]
 # Native-object Git import from local working trees and bare repositories.
 git = ["native", "dep:gix", "dep:crossbeam-channel"]

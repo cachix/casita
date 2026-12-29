@@ -1,12 +1,16 @@
 //! Immutable, independently authenticated Bao root packs and a copy-on-write index.
 use super::*;
 
+#[cfg(test)]
+mod bulk_compaction;
+
 const PACK_MAGIC: &[u8; 8] = b"casitab1";
 const LEAF_MAGIC: &[u8; 8] = b"casitabl";
 const BRANCH_MAGIC: &[u8; 8] = b"casitabb";
 const PACK_LIMIT: usize = 64 * 1024;
 const ROOT_LIMIT: usize = 4096;
 const LEAF_LIMIT: usize = 128;
+const INDEX_CONCURRENCY: usize = 16;
 const ROW: usize = 72;
 const PACK_ROW: usize = 40;
 
@@ -21,6 +25,12 @@ pub(super) struct Location {
 pub(super) struct Storage {
     objects: Arc<dyn ObjectStore>,
     base: Path,
+}
+
+#[derive(Default)]
+struct IndexPlan {
+    nodes: Vec<Bytes>,
+    affected: HashSet<Digest>,
 }
 
 impl Storage {
@@ -54,6 +64,12 @@ impl Storage {
     }
     async fn write(&self, kind: &str, bytes: Bytes) -> io::Result<Digest> {
         let digest = Digest::from(blake3::hash(&bytes));
+        #[cfg(test)]
+        let _timer = crate::repository::time_payload_phase(match kind {
+            "bao-packs" => "bao_pack_put",
+            "bao-indexes" => "bao_index_put",
+            _ => unreachable!(),
+        });
         put_object(&self.objects, &self.path(kind, &digest), bytes, false)
             .await
             .map_err(io::Error::other)?;
@@ -88,12 +104,16 @@ impl Storage {
         Ok(bytes.slice(location.offset as usize..(location.offset + location.length) as usize))
     }
     async fn node(&self, root: Digest, depth: usize) -> io::Result<Node> {
-        decode_node(
-            &self
-                .read("bao-indexes", root, 16 + LEAF_LIMIT * ROW)
-                .await?,
-            depth,
-        )
+        #[cfg(test)]
+        let mut timer = crate::repository::time_payload_phase("bao_index_read");
+        let bytes = self
+            .read("bao-indexes", root, 16 + LEAF_LIMIT * ROW)
+            .await?;
+        #[cfg(test)]
+        if let Some(timer) = &mut timer {
+            timer.record_bytes(bytes.len());
+        }
+        decode_node(&bytes, depth)
     }
     pub(super) async fn lookup(
         &self,
@@ -118,41 +138,58 @@ impl Storage {
         }
         Err(invalid())
     }
-    pub(super) async fn update(
+    #[cfg(test)]
+    async fn update(
         &self,
         root: Option<Digest>,
         changes: BTreeMap<BlobId, Option<Location>>,
         depth: usize,
     ) -> io::Result<Option<Digest>> {
-        // Resolve child identities before uploading. All changed immutable
-        // nodes can then share pin admission and bounded concurrent I/O; the
-        // caller publishes the catalog only after every write is durable.
-        let mut writes = Vec::new();
-        let updated = self.plan_update(root, changes, depth, &mut writes).await?;
-        if updated != root {
-            futures::stream::iter(writes)
-                .map(|bytes| self.write("bao-indexes", bytes))
-                .buffer_unordered(16)
-                .try_collect::<Vec<_>>()
-                .await?;
-        }
+        let (updated, plan) = self.prepare_update(root, changes, depth).await?;
+        self.write_indexes(plan.nodes).await?;
         Ok(updated)
     }
-    fn plan_update<'a>(
-        &'a self,
+    async fn prepare_update(
+        &self,
         root: Option<Digest>,
         changes: BTreeMap<BlobId, Option<Location>>,
         depth: usize,
-        writes: &'a mut Vec<Bytes>,
+    ) -> io::Result<(Option<Digest>, IndexPlan)> {
+        // Child identities depend only on the immutable bytes. The parent
+        // can be encoded before the nodes are durable, but not published.
+        let mut plan = IndexPlan::default();
+        if changes.is_empty() {
+            return Ok((root, plan));
+        }
+        let node = self.update_node(root, depth).await?;
+        let updated = self.plan_update(node, changes, depth, &mut plan).await?;
+        if updated == root {
+            plan.nodes.clear();
+        }
+        Ok((updated, plan))
+    }
+    async fn update_node(&self, root: Option<Digest>, depth: usize) -> io::Result<Node> {
+        match root {
+            Some(root) => self.node(root, depth).await,
+            None => Ok(Node::Leaf(BTreeMap::new())),
+        }
+    }
+    async fn write_indexes(&self, nodes: Vec<Bytes>) -> io::Result<()> {
+        futures::stream::iter(nodes)
+            .map(|bytes| self.write("bao-indexes", bytes))
+            .buffer_unordered(INDEX_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(())
+    }
+    fn plan_update<'a>(
+        &'a self,
+        node: Node,
+        changes: BTreeMap<BlobId, Option<Location>>,
+        depth: usize,
+        plan: &'a mut IndexPlan,
     ) -> futures::future::BoxFuture<'a, io::Result<Option<Digest>>> {
         Box::pin(async move {
-            if changes.is_empty() {
-                return Ok(root);
-            }
-            let node = match root {
-                Some(root) => self.node(root, depth).await?,
-                None => Node::Leaf(BTreeMap::new()),
-            };
             let (mut children, changes) = match node {
                 Node::Leaf(mut entries) => {
                     let query = *changes.first_key_value().ok_or_else(invalid)?.0;
@@ -164,13 +201,16 @@ impl Storage {
                         }
                     }
                     for (blob, location) in changes {
-                        match location {
-                            Some(location) => {
-                                entries.insert(blob, location);
-                            }
-                            None => {
-                                entries.remove(&blob);
-                            }
+                        // This authenticated leaf already answers the old
+                        // location lookup needed for pack compaction.
+                        let old = match location {
+                            Some(location) => entries.insert(blob, location),
+                            None => entries.remove(&blob),
+                        };
+                        if let Some(old) = old
+                            && Some(old) != location
+                        {
+                            plan.affected.insert(old.pack);
                         }
                     }
                     if entries.is_empty() {
@@ -179,7 +219,7 @@ impl Storage {
                     if entries.len() <= LEAF_LIMIT {
                         return Ok(Some(queue_node(
                             encode_node(&Node::Leaf(entries), depth)?,
-                            writes,
+                            &mut plan.nodes,
                         )));
                     }
                     (
@@ -193,19 +233,31 @@ impl Storage {
             for (blob, location) in changes {
                 partitions[nibble(blob, depth)?].insert(blob, location);
             }
-            for (at, changes) in partitions.into_iter().enumerate() {
-                if !changes.is_empty() {
-                    children[at] = self
-                        .plan_update(children[at], changes, depth + 1, writes)
-                        .await?;
-                }
+            // Read only changed siblings. Finish the group before descending
+            // so concurrency never multiplies with depth. Consume leaves
+            // first so only branch descriptors survive a deeper read.
+            let changed = partitions
+                .into_iter()
+                .enumerate()
+                .filter(|(_, changes)| !changes.is_empty());
+            let mut updates = futures::stream::iter(changed)
+                .map(|(at, changes)| {
+                    let read = self.update_node(children[at], depth + 1);
+                    async move { Ok::<_, io::Error>((at, read.await?, changes)) }
+                })
+                .buffered(INDEX_CONCURRENCY)
+                .try_collect::<Vec<_>>()
+                .await?;
+            updates.sort_by_key(|(_, node, _)| matches!(node, Node::Branch(_)));
+            for (at, node, changes) in updates {
+                children[at] = self.plan_update(node, changes, depth + 1, plan).await?;
             }
             if children.iter().all(Option::is_none) {
                 return Ok(None);
             }
             Ok(Some(queue_node(
                 encode_node(&Node::Branch(Box::new(children)), depth)?,
-                writes,
+                &mut plan.nodes,
             )))
         })
     }
@@ -213,46 +265,86 @@ impl Storage {
         &self,
         root: Option<Digest>,
     ) -> io::Result<(BTreeMap<BlobId, Location>, HashSet<Path>)> {
-        let mut pending: Vec<_> = root
-            .into_iter()
-            .map(|root| (root, Vec::<usize>::new()))
-            .collect();
         let mut entries = BTreeMap::new();
-        let mut paths = HashSet::new();
-        while let Some((root, prefix)) = pending.pop() {
-            let depth = prefix.len();
-            if !paths.insert(self.path("bao-indexes", &root)) {
-                return Err(invalid());
+        let mut packs = HashSet::new();
+        let indexes = self
+            .visit_index(root, |blob, location| {
+                packs.insert(location.pack);
+                if entries.insert(blob, location).is_some() {
+                    return Err(invalid());
+                }
+                Ok(())
+            })
+            .await?;
+        let paths = indexes
+            .into_iter()
+            .map(|d| self.path("bao-indexes", &d))
+            .chain(packs.into_iter().map(|d| self.path("bao-packs", &d)))
+            .collect();
+        Ok((entries, paths))
+    }
+
+    /// Visit every authenticated row, including packs the caller will ignore.
+    /// Only siblings are read together. Keep branches on a depth-first stack
+    /// and consume the leaves before moving to the next sibling group.
+    async fn visit_index(
+        &self,
+        root: Option<Digest>,
+        mut visit: impl FnMut(BlobId, Location) -> io::Result<()>,
+    ) -> io::Result<HashSet<Digest>> {
+        let concurrency = INDEX_CONCURRENCY;
+        #[cfg(test)]
+        let concurrency = bulk_compaction::inventory_limit(concurrency);
+        #[cfg(test)]
+        let _timer = crate::repository::time_payload_phase("bao_inventory");
+        let mut visited = HashSet::new();
+        let Some(root) = root else { return Ok(visited) };
+        let mut pending = Vec::new();
+        let mut siblings = vec![(root, Vec::new())];
+        loop {
+            for (digest, _) in &siblings {
+                if !visited.insert(*digest) {
+                    return Err(invalid());
+                }
             }
-            match self.node(root, depth).await? {
-                Node::Leaf(rows) => {
-                    for (blob, location) in rows {
-                        for (depth, expected) in prefix.iter().enumerate() {
-                            if nibble(blob, depth)? != *expected {
-                                return Err(invalid());
+            let mut reads = futures::stream::iter(siblings)
+                .map(|(digest, prefix)| async move {
+                    let node = self.node(digest, prefix.len()).await?;
+                    Ok::<_, io::Error>((node, prefix))
+                })
+                .buffer_unordered(concurrency);
+            while let Some((node, prefix)) = reads.try_next().await? {
+                match node {
+                    Node::Leaf(rows) => {
+                        // Decoding enforces strictly ordered, unique IDs.
+                        // Checking the entire prefix makes leaves disjoint.
+                        for (blob, location) in rows {
+                            for (depth, expected) in prefix.iter().enumerate() {
+                                if nibble(blob, depth)? != *expected {
+                                    return Err(invalid());
+                                }
                             }
-                        }
-                        paths.insert(self.path("bao-packs", &location.pack));
-                        if entries.insert(blob, location).is_some() {
-                            return Err(invalid());
+                            visit(blob, location)?;
                         }
                     }
+                    Node::Branch(children) => pending.push((children, prefix)),
                 }
-                Node::Branch(children) => pending.extend(
-                    (*children)
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(at, child)| {
-                            child.map(|child| {
-                                let mut path = prefix.clone();
-                                path.push(at);
-                                (child, path)
-                            })
-                        }),
-                ),
             }
+            let Some((children, prefix)) = pending.pop() else {
+                break;
+            };
+            siblings = (*children)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(at, child)| {
+                    let child = child?;
+                    let mut path = prefix.clone();
+                    path.push(at);
+                    Some((child, path))
+                })
+                .collect();
         }
-        Ok((entries, paths))
+        Ok(visited)
     }
 }
 
@@ -468,6 +560,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn index_plan_reports_only_displaced_packs_across_a_split() {
+        let (store, _) = storage();
+        let location = |i: usize| Location {
+            pack: Digest::from([i as u8; 32]),
+            offset: 0,
+            length: 64,
+        };
+        let initial = (0..LEAF_LIMIT)
+            .map(|i| (blob(i), Some(location(i))))
+            .collect();
+        let root = store.update(None, initial, 0).await.unwrap();
+        let changes = BTreeMap::from([
+            (blob(0), None),
+            (blob(1), Some(location(200))),
+            (blob(2), Some(location(2))),
+            (blob(128), Some(location(128))),
+            (blob(129), Some(location(129))),
+            (blob(130), None),
+        ]);
+        let (next, plan) = store
+            .prepare_update(root, changes.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.affected,
+            HashSet::from([location(0).pack, location(1).pack])
+        );
+        assert!(plan.nodes.len() > 1);
+        store.write_indexes(plan.nodes).await.unwrap();
+        let (same, repeated) = store.prepare_update(next, changes, 0).await.unwrap();
+        assert_eq!(same, next);
+        assert!(repeated.affected.is_empty());
+        assert!(repeated.nodes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mixed_depth_update_checks_changed_siblings_and_preserves_old_root() {
+        use object_store::ObjectStoreExt;
+        let (store, objects) = storage();
+        let key = |prefix: u8, suffix: u8| {
+            let mut digest = [0; 32];
+            digest[0] = prefix;
+            digest[1] = suffix;
+            BlobId::new(digest.into())
+        };
+        let old = Location {
+            pack: [1; 32].into(),
+            offset: 0,
+            length: 1,
+        };
+        let new = Location {
+            pack: [2; 32].into(),
+            ..old
+        };
+        // Prefix 0 branches again. Its siblings at 1 and 2 are leaves.
+        let initial = (0..LEAF_LIMIT)
+            .map(|i| key(0, i as u8))
+            .chain([key(1, 0), key(0x10, 0), key(0x20, 0)])
+            .map(|blob| (blob, Some(old)))
+            .collect();
+        let root = store.update(None, initial, 0).await.unwrap().unwrap();
+        let Node::Branch(children) = store.node(root, 0).await.unwrap() else {
+            panic!("expected split")
+        };
+        let path = store.path("bao-indexes", &children[1].unwrap());
+        let bytes = objects.get(&path).await.unwrap().bytes().await.unwrap();
+        let changes = BTreeMap::from([
+            (key(0, 0), Some(new)),
+            (key(1, 0), None),
+            (key(0x10, 0), Some(new)),
+            (key(0x30, 0), Some(new)),
+        ]);
+        objects.delete(&path).await.unwrap();
+        assert!(
+            store
+                .prepare_update(Some(root), changes.clone(), 0)
+                .await
+                .is_err()
+        );
+        objects.put(&path, b"wrong".to_vec().into()).await.unwrap();
+        assert!(
+            store
+                .prepare_update(Some(root), changes.clone(), 0)
+                .await
+                .is_err()
+        );
+        objects.put(&path, bytes.into()).await.unwrap();
+        let (next, plan) = store
+            .prepare_update(Some(root), changes.clone(), 0)
+            .await
+            .unwrap();
+        assert_eq!(plan.affected, HashSet::from([old.pack]));
+        store.write_indexes(plan.nodes).await.unwrap();
+        let (mut expected, _) = store.inventory(Some(root)).await.unwrap();
+        assert_eq!(expected.len(), LEAF_LIMIT + 3);
+        for (blob, value) in changes {
+            if let Some(value) = value {
+                expected.insert(blob, value);
+            } else {
+                expected.remove(&blob);
+            }
+        }
+        assert_eq!(store.inventory(next).await.unwrap().0, expected);
+    }
+
+    #[tokio::test]
     async fn root_updates_preserve_old_snapshots_and_remove_only_selected_entries() {
         let (store, _) = storage();
         for count in [1, 127, 128, 129, 257] {
@@ -651,11 +849,13 @@ mod tests {
     }
 }
 
+type Pending = BTreeMap<BlobId, (u64, Option<Location>)>;
+
 #[derive(Default)]
 pub(super) struct Staging {
     serial: u64,
     roots: BTreeMap<BlobId, (u64, Bytes)>,
-    pending: BTreeMap<BlobId, (u64, Option<Location>)>,
+    pending: Pending,
 }
 
 impl Staging {
@@ -670,6 +870,12 @@ impl Staging {
             .map(|(_, data)| PACK_ROW + data.len())
             .sum::<usize>()
     }
+}
+
+pub(super) struct PreparedSidecars {
+    pub(super) root: Option<Digest>,
+    pub(super) captured: BTreeMap<BlobId, u64>,
+    pub(super) nodes: Vec<Bytes>,
 }
 
 impl PackedChunks {
@@ -775,27 +981,69 @@ impl PackedChunks {
     pub(super) async fn prepare_sidecars(
         &self,
         previous: Option<Digest>,
-    ) -> io::Result<(Option<Digest>, BTreeMap<BlobId, u64>)> {
-        self.compact_sidecars(previous).await?;
-        let changes = self.sidecars.lock().unwrap().pending.clone();
-        let root = self
-            .sidecar_storage()
-            .update(
-                previous,
-                changes
-                    .iter()
-                    .map(|(blob, (_, location))| (*blob, *location))
-                    .collect(),
-                0,
-            )
+    ) -> io::Result<PreparedSidecars> {
+        let storage = self.sidecar_storage();
+        let changes = |pending: &Pending| {
+            pending
+                .iter()
+                .map(|(blob, (_, location))| (*blob, *location))
+                .collect()
+        };
+        let mut pending = self.sidecars.lock().unwrap().pending.clone();
+        let (mut root, mut plan) = storage
+            .prepare_update(previous, changes(&pending), 0)
             .await?;
-        Ok((
+        if !plan.affected.is_empty() {
+            #[cfg(test)]
+            let _timer = crate::repository::time_payload_phase("bao_compact");
+            self.compact_sidecars(previous, &pending, plan.affected)
+                .await?;
+        }
+        // Repacking can move other live blobs. A concurrent removal can
+        // also change a serial. Never capture either with a stale plan.
+        let changed = {
+            let staging = self.sidecars.lock().unwrap();
+            (staging.pending != pending).then(|| staging.pending.clone())
+        };
+        if let Some(latest) = changed {
+            drop(plan.nodes);
+            pending = latest;
+            (root, plan) = storage
+                .prepare_update(previous, changes(&pending), 0)
+                .await?;
+        }
+        Ok(PreparedSidecars {
             root,
-            changes
+            nodes: plan.nodes,
+            captured: pending
                 .into_iter()
                 .map(|(blob, (serial, _))| (blob, serial))
                 .collect(),
-        ))
+        })
+    }
+    pub(super) async fn write_sidecar_indexes(&self, nodes: Vec<Bytes>) -> io::Result<()> {
+        if nodes.is_empty() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let _timer = crate::repository::time_payload_phase("bao_index_flush");
+        let storage = self.sidecar_storage();
+        if let Some(local) = &self.local_durability
+            && nodes.len() > 1
+        {
+            let entries = nodes.into_iter().map(|bytes| {
+                let digest = Digest::from(blake3::hash(&bytes));
+                (storage.path("bao-indexes", &digest), bytes)
+            });
+            return local
+                .put_shards(
+                    &kind_prefix(&self.base, "bao-indexes"),
+                    entries,
+                    INDEX_CONCURRENCY,
+                )
+                .await;
+        }
+        storage.write_indexes(nodes).await
     }
     pub(super) fn finish_sidecars(&self, captured: BTreeMap<BlobId, u64>) {
         let mut staging = self.sidecars.lock().unwrap();
@@ -936,82 +1184,90 @@ impl PackedChunks {
         }
         Ok(())
     }
-    pub(super) async fn compact_sidecars(&self, previous: Option<Digest>) -> io::Result<()> {
-        let pending = self.sidecars.lock().unwrap().pending.clone();
-        let mut affected = HashSet::new();
+    async fn compact_sidecars(
+        &self,
+        previous: Option<Digest>,
+        pending: &Pending,
+        affected: HashSet<Digest>,
+    ) -> io::Result<()> {
         let storage = self.sidecar_storage();
-        let changes: Vec<_> = pending
-            .iter()
-            .map(|(blob, (_, location))| (*blob, *location))
+        // Read packs in digest order. Sibling reads may finish in any order,
+        // so sort their surviving rows before choosing output boundaries.
+        let mut by_pack: BTreeMap<_, Vec<_>> = affected
+            .into_iter()
+            .map(|pack| (pack, Vec::new()))
             .collect();
-        let mut changes = futures::stream::iter(changes)
-            .map(|(blob, location)| {
-                let storage = storage.clone();
-                async move {
-                    Ok::<_, io::Error>(
-                        storage
-                            .lookup(previous, blob)
-                            .await?
-                            .filter(|old| Some(*old) != location)
-                            .map(|old| old.pack),
-                    )
+        storage
+            .visit_index(previous, |blob, location| {
+                if let Some(live) = by_pack.get_mut(&location.pack)
+                    && pending
+                        .get(&blob)
+                        .is_none_or(|(_, next)| *next == Some(location))
+                {
+                    live.push((blob, location));
                 }
+                Ok(())
             })
-            .buffer_unordered(16);
-        while let Some(pack) = changes.try_next().await? {
-            if let Some(pack) = pack {
-                affected.insert(pack);
-            }
-        }
-        if affected.is_empty() {
-            return Ok(());
-        }
-        let (entries, _) = self.sidecar_storage().inventory(previous).await?;
-        for pack in affected {
-            let all: Vec<_> = entries
-                .iter()
-                .filter(|(_, location)| location.pack == pack)
-                .collect();
-            let live: Vec<_> = all
-                .iter()
-                .copied()
-                .filter(|(blob, location)| {
-                    pending
-                        .get(blob)
-                        .is_none_or(|(_, next)| *next == Some(**location))
-                })
-                .collect();
+            .await?;
+        let mut roots = BTreeMap::new();
+        let mut size = 12; // Count and pack magic.
+        for (pack, mut live) in by_pack {
             if live.is_empty() {
                 continue;
             }
+            #[cfg(test)]
+            let timer = crate::repository::time_payload_phase("bao_pack_read");
             let bytes = storage.read("bao-packs", pack, PACK_LIMIT).await?;
             let original = decode_pack(&bytes)?;
+            #[cfg(test)]
+            if let Some(mut timer) = timer {
+                timer.record_bytes(bytes.len());
+            }
             // Compare against the physical pack, not the progressively shrinking
             // index. Otherwise one-at-a-time removals never reach the threshold.
             if live.len() * 2 > original.len() {
                 continue;
             }
-            let mut roots = BTreeMap::new();
+            live.sort_unstable_by_key(|(blob, _)| *blob);
             for (blob, location) in live {
-                if original.get(blob) != Some(&(location.offset, location.length)) {
+                if original.get(&blob) != Some(&(location.offset, location.length)) {
                     return Err(invalid());
                 }
-                roots.insert(
-                    *blob,
-                    bytes.slice(
-                        location.offset as usize..(location.offset + location.length) as usize,
-                    ),
-                );
-            }
-            let locations = self.sidecar_storage().pack(&roots).await?;
-            let mut staging = self.sidecars.lock().unwrap();
-            for (blob, location) in locations {
-                if staging.pending.get(&blob) == pending.get(&blob)
-                    && !staging.roots.contains_key(&blob)
-                {
-                    let serial = staging.next()?;
-                    staging.pending.insert(blob, (serial, Some(location)));
+                let row = PACK_ROW + location.length as usize;
+                if size + row > PACK_LIMIT {
+                    self.stage_compacted_pack(&roots, pending).await?;
+                    roots.clear();
+                    size = 12;
                 }
+                // A slice would keep every source pack alive until the
+                // output fills. Copy just the authenticated live bytes.
+                let start = location.offset as usize;
+                roots.insert(
+                    blob,
+                    Bytes::copy_from_slice(&bytes[start..start + location.length as usize]),
+                );
+                size += row;
+            }
+        }
+        if !roots.is_empty() {
+            self.stage_compacted_pack(&roots, pending).await?;
+        }
+        Ok(())
+    }
+
+    async fn stage_compacted_pack(
+        &self,
+        roots: &BTreeMap<BlobId, Bytes>,
+        pending: &Pending,
+    ) -> io::Result<()> {
+        let locations = self.sidecar_storage().pack(roots).await?;
+        let mut staging = self.sidecars.lock().unwrap();
+        for (blob, location) in locations {
+            if staging.pending.get(&blob) == pending.get(&blob)
+                && !staging.roots.contains_key(&blob)
+            {
+                let serial = staging.next()?;
+                staging.pending.insert(blob, (serial, Some(location)));
             }
         }
         Ok(())
@@ -1021,6 +1277,166 @@ impl PackedChunks {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn compaction_rejects_an_unrelated_bad_leaf_before_repacking() {
+        use object_store::ObjectStoreExt;
+        let objects = Arc::new(object_store::memory::InMemory::new());
+        let empty = PackedChunks::empty_state_catalog().unwrap();
+        let store = PackedChunks::open_with_state_catalog(
+            objects.clone(),
+            Path::default(),
+            u64::MAX,
+            0,
+            &empty,
+        )
+        .await
+        .unwrap();
+        // The first pack occupies prefix 0. Only the inventory scan needs
+        // prefix 1 when removing half of that first pack.
+        let blob = |i: u8| {
+            let mut digest = [0; 32];
+            digest[0] = if i < 16 { 0 } else { 0x10 };
+            digest[1] = i;
+            BlobId::new(digest.into())
+        };
+        for i in 0..=128 {
+            store
+                .put_sidecar(blob(i), Bytes::from(vec![i]))
+                .await
+                .unwrap();
+            if i == 15 {
+                store.flush_sidecars().await.unwrap();
+            }
+        }
+        let prepared = store.prepare_catalog().await.unwrap();
+        let old = prepared.catalog().unwrap().to_vec();
+        prepared.commit().unwrap();
+        let root = store.sidecar_root().unwrap();
+        let storage = store.sidecar_storage();
+        let Node::Branch(children) = storage.node(root, 0).await.unwrap() else {
+            panic!("expected split")
+        };
+        let other = children[1].unwrap();
+        let path = storage.path("bao-indexes", &other);
+        let original = storage
+            .read("bao-indexes", other, 16 + LEAF_LIMIT * ROW)
+            .await
+            .unwrap();
+        store.remove_sidecars((0..8).map(blob)).unwrap();
+        let pending = store.sidecars.lock().unwrap().pending.clone();
+        objects
+            .put(&path, b"corrupt".to_vec().into())
+            .await
+            .unwrap();
+        assert!(store.prepare_catalog().await.is_err());
+        assert_eq!(store.sidecars.lock().unwrap().pending, pending);
+        objects.delete(&path).await.unwrap();
+        assert!(store.prepare_catalog().await.is_err());
+        assert_eq!(store.sidecars.lock().unwrap().pending, pending);
+        assert_eq!(store.sidecar_root(), Some(root));
+        objects.put(&path, original.into()).await.unwrap();
+        store.prepare_catalog().await.unwrap().commit().unwrap();
+        assert!(store.sidecar(blob(0), None).await.unwrap().is_none());
+        assert!(store.sidecar(blob(0), Some(&old)).await.unwrap().is_some());
+        assert_eq!(
+            store.sidecar(blob(8), None).await.unwrap().unwrap(),
+            [8][..]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_local_index_split_keeps_the_old_catalog_and_retries_with_pins() {
+        use crate::metadata::{
+            DataPin, DataPinLease, MemoryPinStore, PinBindings, PinResource, PinScope, PinStore,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let fs = object_store::local::LocalFileSystem::new_with_prefix(directory.path())
+            .unwrap()
+            .with_fsync(true);
+        let ledger = Arc::new(MemoryPinStore::default());
+        let pin = DataPinLease::acquire(
+            ledger.clone(),
+            DataPin {
+                scope: PinScope::Staging,
+                catalog: None,
+                resources: BTreeSet::new(),
+            },
+        )
+        .await
+        .unwrap();
+        let bindings = PinBindings::default();
+        bindings.attach(&pin);
+        let local = LocalDurability::new(fs.clone(), directory.path())
+            .unwrap()
+            .with_pins(bindings);
+        let empty = PackedChunks::empty_state_catalog().unwrap();
+        let store = PackedChunks::open_with_initial_catalog(
+            Arc::new(fs.clone()),
+            Path::default(),
+            u64::MAX,
+            0,
+            Some(&empty),
+            Some(local),
+        )
+        .await
+        .unwrap();
+        let mut blobs = Vec::new();
+        for i in 0..=LEAF_LIMIT {
+            let mut digest = [0; 32];
+            digest[0] = (i % 16) as u8 * 16;
+            digest[1] = i as u8;
+            let blob = BlobId::new(digest.into());
+            store
+                .put_sidecar(blob, Bytes::from_static(b"outboard"))
+                .await
+                .unwrap();
+            blobs.push(blob);
+        }
+        store.flush().await.unwrap();
+        let plan = store.prepare_sidecars(None).await.unwrap();
+        assert_eq!(plan.nodes.len(), 17);
+        let storage = store.sidecar_storage();
+        // A directory at the exact destination allows temporary creation
+        // and file sync to succeed, then forces the branch rename to fail.
+        let branch = storage.path("bao-indexes", &plan.root.unwrap());
+        let obstacle = fs.path_to_filesystem(&branch).unwrap();
+        std::fs::create_dir_all(&obstacle).unwrap();
+        assert!(store.prepare_catalog().await.is_err());
+        assert!(
+            store
+                .sidecar(blobs[0], Some(&empty))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            fs.list(Some(&Path::from(INDEXES_KIND)))
+                .try_next()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_dir(obstacle).unwrap();
+        let prepared = store.prepare_catalog().await.unwrap();
+        let inventory = ledger.inventory().await.unwrap();
+        for node in plan.nodes {
+            let path = storage.path("bao-indexes", &blake3::hash(&node).into());
+            assert!(
+                inventory.pins[pin.token()]
+                    .resources
+                    .contains(&PinResource::StorageObject(path.to_string()))
+            );
+        }
+        prepared.commit().unwrap();
+        for blob in blobs {
+            assert_eq!(
+                store.sidecar(blob, None).await.unwrap().unwrap(),
+                b"outboard"[..]
+            );
+        }
+    }
+
     #[tokio::test]
     async fn prepared_roots_abort_retry_and_preserve_pinned_catalog_view() {
         let objects = Arc::new(object_store::memory::InMemory::new());

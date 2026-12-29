@@ -390,7 +390,12 @@ impl DataPinLease {
                 })
                 .collect()
         };
-        if self.0.store.protect(&self.0.token, batch.clone()).await? {
+        #[cfg(test)]
+        let timer = crate::repository::time_payload_phase("pin_protect");
+        let protected = self.0.store.protect(&self.0.token, batch.clone()).await?;
+        #[cfg(test)]
+        drop(timer);
+        if protected {
             self.confirm(&batch);
             return Ok(true);
         }

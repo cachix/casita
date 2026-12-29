@@ -171,6 +171,12 @@ impl ObjectStore for PinnedObjectStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        #[cfg(test)]
+        let admission = location
+            .parts()
+            .any(|part| part.as_ref() == "bao-indexes")
+            .then(|| crate::repository::time_payload_phase("bao_index_admission"))
+            .flatten();
         let protected = resources(&[location]);
         let location = location.clone();
         let inner = self.inner.clone();
@@ -178,7 +184,14 @@ impl ObjectStore for PinnedObjectStore {
             .capture()
             .run(
                 protected,
-                async move { inner.put_opts(&location, payload, options).await },
+                async move {
+                    #[cfg(test)]
+                    let _timer = admission.map(|timer| {
+                        drop(timer);
+                        crate::repository::time_payload_phase("bao_index_io")
+                    });
+                    inner.put_opts(&location, payload, options).await
+                },
                 error,
             )
             .await

@@ -4,18 +4,21 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path;
+use tokio::sync::Semaphore;
 
 #[cfg(test)]
 thread_local! {
     static SYNCED_DIRECTORIES: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
 }
 
+const LARGE_BATCH_WRITES: usize = 32;
+static BTRFS_WRITES: OnceLock<(usize, Semaphore)> = OnceLock::new();
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The concrete filesystem handle retained alongside the erased object store.
@@ -29,6 +32,7 @@ static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct LocalDurability {
     filesystem: LocalFileSystem,
     root: Arc<PathBuf>,
+    btrfs: bool,
     pins: crate::metadata::PinBindings,
     deletions: super::deletion_barrier::DeletionBarrier,
 }
@@ -174,8 +178,16 @@ impl LocalDurability {
                 "durability root differs from object-store root",
             ));
         }
+        // This is a scheduling hint only. A failed filesystem query must
+        // never prevent opening the repository or change durability.
+        #[cfg(target_os = "linux")]
+        let btrfs = rustix::fs::statfs(&backend_root)
+            .is_ok_and(|fs| fs.f_type as u32 == libc::BTRFS_SUPER_MAGIC as u32);
+        #[cfg(not(target_os = "linux"))]
+        let btrfs = false;
         Ok(Self {
             filesystem,
+            btrfs,
             root: Arc::new(backend_root),
             pins: Default::default(),
             deletions: Default::default(),
@@ -189,6 +201,139 @@ impl LocalDurability {
         fields(bytes = bytes.len())
     )]
     pub(crate) async fn put(&self, location: &Path, bytes: Bytes) -> io::Result<()> {
+        self.put_with_pins(location, bytes, self.pins.capture())
+            .await
+    }
+
+    /// Publish immutable objects one shard below a common prefix. For large
+    /// batches, sync each shard once after all its renames. In either case
+    /// sync the shared ancestors last, still under the same pins.
+    pub(super) async fn put_shards(
+        &self,
+        prefix: &Path,
+        entries: impl Iterator<Item = (Path, Bytes)>,
+        concurrency: usize,
+    ) -> io::Result<()> {
+        use futures::{StreamExt, TryStreamExt};
+
+        let prefix = self
+            .filesystem
+            .path_to_filesystem(prefix)
+            .map_err(io::Error::other)?;
+        let pins = self.pins.capture();
+        // A single window can sync all its directories in the write workers.
+        // On Windows durable_rename flushes each replacement itself.
+        let files = entries.size_hint().0;
+        let defer = cfg!(unix) && files > concurrency;
+        let budget = if large_btrfs_batch(self.btrfs, files, concurrency) {
+            shard_write_budget(&BTRFS_WRITES, descriptor_limit())
+        } else {
+            None
+        };
+        let file_concurrency = if budget.is_some() {
+            LARGE_BATCH_WRITES
+        } else {
+            concurrency
+        };
+        #[cfg(test)]
+        let (file_concurrency, budget) = tests::benchmark_file_limit(file_concurrency, budget);
+        let shards = futures::stream::iter(entries)
+            .map(|(path, bytes)| {
+                let destination = self.filesystem.path_to_filesystem(&path);
+                let pins = pins.clone();
+                let prefix = &prefix;
+                async move {
+                    #[cfg(test)]
+                    let _timer = crate::repository::time_payload_phase("bao_index_put");
+                    let destination = destination.map_err(io::Error::other)?;
+                    if destination.parent().and_then(FsPath::parent) != Some(prefix.as_path()) {
+                        return Err(io::Error::other("unexpected shard directory"));
+                    }
+                    pins.write(pin_path(&path), async move {
+                        let permit = match budget {
+                            Some(pool) => {
+                                Some(pool.acquire().await.expect("static semaphore stays open"))
+                            }
+                            None => None,
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            // A cancelled caller can leave a blocking write running.
+                            let _permit = permit;
+                            if defer {
+                                rename_prepared(&prepare_put(destination, &bytes)?).map(Some)
+                            } else {
+                                let shard = destination.parent().expect("checked shard");
+                                durable_put(shard, &destination, &bytes)?;
+                                Ok(None)
+                            }
+                        })
+                        .await
+                        .map_err(io::Error::other)?
+                    })
+                    .await
+                }
+            })
+            .buffer_unordered(file_concurrency)
+            .try_filter_map(|parent| std::future::ready(Ok(parent)))
+            .try_collect::<std::collections::BTreeSet<_>>()
+            .await?;
+        // Distribute at most 256 directories across the original worker budget.
+        let chunk = shards.len().div_ceil(concurrency).max(1);
+        futures::stream::iter(shards)
+            .chunks(chunk)
+            .map(|group| {
+                let pins = pins.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        let _pins = pins;
+                        group
+                            .into_iter()
+                            .try_for_each(|shard| sync_directory_chain(&shard, &shard))
+                    })
+                    .await
+                    .map_err(io::Error::other)?
+                }
+            })
+            .buffer_unordered(concurrency)
+            .try_for_each(|()| std::future::ready(Ok(())))
+            .await?;
+        let root = self.root.clone();
+        #[cfg(test)]
+        let _timer = crate::repository::time_payload_phase("bao_index_ancestors");
+        tokio::task::spawn_blocking(move || {
+            let _pins = pins;
+            sync_directory_chain(&root, &prefix)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// The reclaim marker has one meaning for its entire lifetime. Only
+    /// reuse our own completed durable write while its exact path is still
+    /// protected against deletion. Empty or new pin sets must write it.
+    pub(crate) async fn ensure_reclaim_marker(
+        &self,
+        location: &Path,
+        bytes: Bytes,
+    ) -> io::Result<()> {
+        let pins = self.pins.capture();
+        let marker = crate::metadata::PinResource::StorageObject(location.to_string());
+        if pins.known_present(&marker) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        let _timer = crate::repository::time_payload_phase("catalog_marker");
+        self.put_with_pins(location, bytes, pins.clone()).await?;
+        pins.remember_present(marker);
+        Ok(())
+    }
+
+    async fn put_with_pins(
+        &self,
+        location: &Path,
+        bytes: Bytes,
+        pins: crate::metadata::WritePins,
+    ) -> io::Result<()> {
         let destination = self
             .filesystem
             .path_to_filesystem(location)
@@ -196,14 +341,12 @@ impl LocalDurability {
         let root = Arc::clone(&self.root);
         // Durable filesystem operations have no portable non-blocking API.
         // Keep their write and fsync latency off Tokio's async worker threads.
-        self.pins
-            .capture()
-            .write(pin_path(location), async move {
-                tokio::task::spawn_blocking(move || durable_put(&root, &destination, &bytes))
-                    .await
-                    .map_err(io::Error::other)?
-            })
-            .await
+        pins.write(pin_path(location), async move {
+            tokio::task::spawn_blocking(move || durable_put(&root, &destination, &bytes))
+                .await
+                .map_err(io::Error::other)?
+        })
+        .await
     }
 
     /// Durably publish a potentially large object without first materializing
@@ -302,6 +445,36 @@ impl LocalDurability {
     }
 }
 
+fn large_btrfs_batch(btrfs: bool, files: usize, concurrency: usize) -> bool {
+    btrfs && files >= 128 && concurrency == 16
+}
+
+// Allow large Btrfs batches to overlap more file syncs, but budget at
+// most half the process soft limit for their temporary files. Use one
+// pool across handles and runtimes. If the limit is subsequently lowered
+// below the pool's requirement, stay at the original per-batch limit.
+fn shard_write_budget(
+    pool: &OnceLock<(usize, Semaphore)>,
+    nofile: Option<u64>,
+) -> Option<&Semaphore> {
+    let capacity = (nofile.unwrap_or(u64::MAX) / 2).min(Semaphore::MAX_PERMITS as u64) as usize;
+    if capacity < LARGE_BATCH_WRITES {
+        return None;
+    }
+    let (initial, permits) = pool.get_or_init(|| (capacity, Semaphore::new(capacity)));
+    (*initial <= capacity).then_some(permits)
+}
+
+fn descriptor_limit() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Resource, getrlimit};
+        getrlimit(Resource::Nofile).current
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 fn durable_put(root: &FsPath, destination: &FsPath, bytes: &[u8]) -> io::Result<()> {
     let prepared = prepare_put(destination.to_path_buf(), bytes)?;
     commit_prepared(root, vec![prepared])
@@ -350,17 +523,44 @@ fn durable_put_file(root: &FsPath, destination: &FsPath, source: File) -> io::Re
     )
 }
 
+#[cfg(test)]
+fn is_index_shard(directory: &FsPath) -> bool {
+    directory
+        .parent()
+        .is_some_and(|parent| parent.ends_with("bao-indexes/b3"))
+}
+
 fn prepare_put(destination: PathBuf, bytes: &[u8]) -> io::Result<PreparedLocalPut> {
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("durable object path has no parent"))?;
+    #[cfg(test)]
+    let shard = is_index_shard(parent);
+    #[cfg(test)]
+    let create = shard.then(|| crate::repository::time_payload_phase("bao_shard_create"));
     std::fs::create_dir_all(parent)?;
     let (temporary, mut file) = create_temporary(&destination)?;
     #[cfg(test)]
+    drop(create);
+    #[cfg(test)]
     super::crash_tests::file_checkpoint("temporary-created", &destination);
+    #[cfg(test)]
+    let write = shard.then(|| {
+        let mut timer = crate::repository::time_payload_phase("bao_shard_write");
+        if let Some(timer) = &mut timer {
+            timer.record_bytes(bytes.len());
+        }
+        timer
+    });
     if let Err(error) = file.write_all(bytes).and_then(|()| {
         #[cfg(test)]
+        drop(write);
+        #[cfg(test)]
         super::crash_tests::file_checkpoint("before-file-sync", &destination);
+        #[cfg(test)]
+        let _timer = crate::repository::time_payload_phase("catalog_file_sync");
+        #[cfg(test)]
+        let _shard = shard.then(|| crate::repository::time_payload_phase("bao_shard_file_sync"));
         file.sync_all()
     }) {
         drop(file);
@@ -383,20 +583,27 @@ fn pin_path(location: &Path) -> std::collections::BTreeSet<crate::metadata::PinR
     )])
 }
 
+fn rename_prepared(object: &PreparedLocalPut) -> io::Result<PathBuf> {
+    let parent = object
+        .destination
+        .parent()
+        .ok_or_else(|| io::Error::other("durable object path has no parent"))?;
+    #[cfg(test)]
+    super::crash_tests::file_checkpoint("before-rename", &object.destination);
+    #[cfg(test)]
+    let _rename =
+        is_index_shard(parent).then(|| crate::repository::time_payload_phase("bao_shard_rename"));
+    crate::durable_rename::replace(&object.temporary, &object.destination)?;
+    #[cfg(test)]
+    super::crash_tests::file_checkpoint("after-rename", &object.destination);
+    Ok(parent.to_path_buf())
+}
+
 fn commit_prepared(root: &FsPath, prepared: Vec<PreparedLocalPut>) -> io::Result<()> {
-    let mut parents = Vec::with_capacity(prepared.len());
-    for object in &prepared {
-        let parent = object
-            .destination
-            .parent()
-            .ok_or_else(|| io::Error::other("durable object path has no parent"))?;
-        #[cfg(test)]
-        super::crash_tests::file_checkpoint("before-rename", &object.destination);
-        crate::durable_rename::replace(&object.temporary, &object.destination)?;
-        #[cfg(test)]
-        super::crash_tests::file_checkpoint("after-rename", &object.destination);
-        parents.push(parent.to_path_buf());
-    }
+    let parents = prepared
+        .iter()
+        .map(rename_prepared)
+        .collect::<io::Result<Vec<_>>>()?;
     #[cfg(test)]
     super::crash_tests::checkpoint("before-directory-sync");
     sync_directory_chains(root, parents)?;
@@ -499,7 +706,16 @@ fn sync_directory_chains(
     for directory in directories {
         #[cfg(test)]
         super::crash_tests::checkpoint("before-directory-component-sync");
-        crate::directory_sync::DirectorySync::open(&directory)?.sync()?;
+        #[cfg(test)]
+        let timer = crate::repository::time_payload_phase("catalog_directory_sync");
+        #[cfg(test)]
+        let shard = is_index_shard(&directory)
+            .then(|| crate::repository::time_payload_phase("bao_shard_directory_sync"));
+        File::open(&directory)?.sync_all()?;
+        #[cfg(test)]
+        drop(shard);
+        #[cfg(test)]
+        drop(timer);
         #[cfg(test)]
         SYNCED_DIRECTORIES.with_borrow_mut(|record| {
             if let Some(paths) = record {
@@ -538,6 +754,116 @@ fn sync_directory_chains(
 mod tests {
     use super::*;
 
+    #[test]
+    fn large_btrfs_batches_only_expand_file_admission() {
+        for files in [0, 16, 17, 127, 128, 129, 512] {
+            assert!(!large_btrfs_batch(false, files, 16));
+            assert_eq!(large_btrfs_batch(true, files, 16), files >= 128);
+            assert!(!large_btrfs_batch(true, files, 1));
+        }
+    }
+
+    #[test]
+    fn file_budget_is_shared_and_respects_a_lower_soft_limit() {
+        let pool = OnceLock::new();
+        assert!(shard_write_budget(&pool, Some(63)).is_none());
+        let first = shard_write_budget(&pool, Some(96)).unwrap();
+        assert_eq!(first.available_permits(), 48);
+        let batch = first.try_acquire_many(32).unwrap();
+        let other = shard_write_budget(&pool, None).unwrap();
+        assert_eq!(other.available_permits(), 16);
+        assert!(shard_write_budget(&pool, Some(95)).is_none());
+        drop(batch);
+        assert_eq!(other.available_permits(), 48);
+        for limit in [64, 65] {
+            let pool = OnceLock::new();
+            assert_eq!(
+                shard_write_budget(&pool, Some(limit))
+                    .unwrap()
+                    .available_permits(),
+                32
+            );
+        }
+    }
+
+    pub(super) fn benchmark_file_limit(
+        default: usize,
+        budget: Option<&Semaphore>,
+    ) -> (usize, Option<&Semaphore>) {
+        if std::env::var_os("CASITA_BULK_CASE").is_none() {
+            return (default, budget);
+        }
+        let (limit, budget) = match std::env::var("CASITA_BULK_FILE_WORKERS") {
+            Ok(value) => (value.parse().unwrap(), None),
+            Err(_) => {
+                drop(crate::repository::time_payload_phase(
+                    "bao_shard_workers_default",
+                ));
+                (default, budget)
+            }
+        };
+        let label = match limit {
+            1 => "bao_shard_workers_1",
+            4 => "bao_shard_workers_4",
+            8 => "bao_shard_workers_8",
+            16 => "bao_shard_workers_16",
+            32 => "bao_shard_workers_32",
+            _ => panic!("unsupported file worker count"),
+        };
+        drop(crate::repository::time_payload_phase(label));
+        (limit, budget)
+    }
+
+    // Isolate file publication from index planning. Cycle through the shard
+    // directories to exercise repeats both within and across worker windows.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "run through benchmark run bulk-closure"]
+    async fn benchmark_index_shards() {
+        let (writers, case) = crate::repository::writer_case();
+        let mut fields = case.strip_prefix("shards-").unwrap().split('-');
+        let files = fields.next().unwrap().parse::<usize>().unwrap();
+        let shards = fields.next().unwrap().parse::<usize>().unwrap();
+        let length = fields.next().map(|n| n.parse::<usize>().unwrap());
+        assert!(fields.next().is_none() && length.is_none_or(|n| (1..=16384).contains(&n)));
+        assert!((1..=256).contains(&shards) && (shards..=512).contains(&files));
+        let directory = tempfile::tempdir().unwrap();
+        let fs = LocalFileSystem::new_with_prefix(directory.path()).unwrap();
+        let local = LocalDurability::new(fs.clone(), directory.path()).unwrap();
+        let prefix = Path::from("bao-indexes/b3");
+        let entries: Vec<_> = (0..files * writers)
+            .map(|i| {
+                let path = prefix
+                    .clone()
+                    .join(format!("{:02x}", (i % files) % shards))
+                    .join(format!("{i:064x}"));
+                let seed = (i as u64).to_le_bytes();
+                let data = if let Some(length) = length {
+                    // Exercise different write sizes without relying on filesystem compression.
+                    let mut data = vec![0; length];
+                    blake3::Hasher::new()
+                        .update(&seed)
+                        .finalize_xof()
+                        .fill(&mut data);
+                    Bytes::from(data)
+                } else {
+                    Bytes::from(seed.repeat(128))
+                };
+                (path, data)
+            })
+            .collect();
+        let jobs = entries
+            .chunks_exact(files)
+            .map(|batch| local.put_shards(&prefix, batch.iter().cloned(), 16));
+        for result in crate::repository::measure_writers(jobs).await {
+            result.unwrap();
+        }
+        for (path, bytes) in entries {
+            let file = fs.path_to_filesystem(&path).unwrap();
+            assert_eq!(std::fs::read(file).unwrap(), bytes);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn deletion_retry_syncs_previously_removed_files_and_missing_parents() {
@@ -570,21 +896,97 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepared_publication_owns_its_pin_until_commit_finishes() {
+    async fn only_successful_reclaim_writes_are_reusable_by_their_pins() {
         use crate::metadata::{
-            DataPin, DataPinLease, MemoryPinStore, PinBindings, PinScope, PinStore,
+            DataPin, DataPinLease, MemoryPinStore, PinBindings, PinResource, PinScope, PinStore,
             flush_repository_leases,
         };
-        use std::collections::BTreeSet;
 
         let directory = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(MemoryPinStore::default());
+        let bindings = PinBindings::default();
+        let durability = LocalDurability::new(
+            LocalFileSystem::new_with_prefix(directory.path()).unwrap(),
+            directory.path(),
+        )
+        .unwrap()
+        .with_pins(bindings.clone());
+        let acquire = async || {
+            DataPinLease::acquire(
+                ledger.clone(),
+                DataPin {
+                    scope: PinScope::Staging,
+                    catalog: None,
+                    resources: Default::default(),
+                },
+            )
+            .await
+            .unwrap()
+        };
+        let path = Path::from("pack-index-reclaim-needed");
+        let resource = PinResource::StorageObject(path.to_string());
+        let marker = directory.path().join(path.as_ref());
+        let write = || durability.ensure_reclaim_marker(&path, Bytes::from_static(b"pending"));
+
+        let first = acquire().await;
+        bindings.attach(&first);
+        // Admission succeeds, but renaming the file over a directory fails.
+        std::fs::create_dir(&marker).unwrap();
+        assert!(write().await.is_err());
+        assert!(!bindings.capture().known_present(&resource));
+        std::fs::remove_dir(&marker).unwrap();
+        write().await.unwrap();
+        assert!(bindings.capture().known_present(&resource));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"pending");
+        let protected = ledger.inventory().await.unwrap();
+        assert!(
+            ledger
+                .claim_deletions(protected.revision, pin_path(&path))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A newly attached owner cannot inherit the first owner's proof.
+        let second = acquire().await;
+        bindings.attach(&second);
+        assert!(!bindings.capture().known_present(&resource));
+        write().await.unwrap();
+        drop(first);
+        assert!(bindings.capture().known_present(&resource));
+        assert!(
+            ledger.inventory().await.unwrap().pins[second.token()]
+                .resources
+                .contains(&resource)
+        );
+        drop(second);
+        flush_repository_leases().await.unwrap();
+        assert!(ledger.inventory().await.unwrap().pins.is_empty());
+        assert!(!bindings.capture().known_present(&resource));
+
+        // Unpinned maintenance cannot reuse a proof from a released owner.
+        durability.delete(&path).await.unwrap();
+        write().await.unwrap();
+        assert_eq!(std::fs::read(&marker).unwrap(), b"pending");
+        assert!(!bindings.capture().known_present(&resource));
+    }
+
+    async fn pinned_local(
+        directory: &tempfile::TempDir,
+    ) -> (
+        LocalDurability,
+        Arc<crate::metadata::MemoryPinStore>,
+        crate::metadata::DataPinLease,
+    ) {
+        use crate::metadata::{DataPin, DataPinLease, MemoryPinStore, PinBindings, PinScope};
+
         let ledger = Arc::new(MemoryPinStore::default());
         let pin = DataPinLease::acquire(
             ledger.clone(),
             DataPin {
                 scope: PinScope::Staging,
                 catalog: None,
-                resources: BTreeSet::new(),
+                resources: Default::default(),
             },
         )
         .await
@@ -597,6 +999,106 @@ mod tests {
         )
         .unwrap()
         .with_pins(bindings);
+        (durability, ledger, pin)
+    }
+
+    #[tokio::test]
+    async fn retry_after_a_late_rename_failure_in_the_same_shard() {
+        use crate::metadata::{PinStore, flush_repository_leases};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (local, ledger, pin) = pinned_local(&directory).await;
+        let prefix = Path::from("index/b3");
+        let entries = [
+            (
+                Path::from("index/b3/aa/first"),
+                Bytes::from_static(b"first"),
+            ),
+            (Path::from("index/b3/aa/last"), Bytes::from_static(b"last")),
+        ];
+        let obstacle = directory.path().join(entries[1].0.as_ref());
+        std::fs::create_dir_all(&obstacle).unwrap();
+        // Force the first rename to complete before the second fails.
+        local
+            .put_shards(&prefix, entries.iter().cloned(), 1)
+            .await
+            .unwrap_err();
+        assert!(directory.path().join(entries[0].0.as_ref()).is_file());
+        std::fs::remove_dir(obstacle).unwrap();
+        local
+            .put_shards(&prefix, entries.iter().cloned(), 2)
+            .await
+            .unwrap();
+        for (path, expected) in entries {
+            let revision = ledger.inventory().await.unwrap().revision;
+            assert!(
+                ledger
+                    .claim_deletions(revision, pin_path(&path))
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                std::fs::read(directory.path().join(path.as_ref())).unwrap(),
+                expected
+            );
+        }
+        drop(pin);
+        flush_repository_leases().await.unwrap();
+        assert!(ledger.inventory().await.unwrap().pins.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_shards_waiting_on_a_deletion_keeps_their_pins() {
+        use crate::metadata::{PinStore, flush_repository_leases};
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (local, ledger, pin) = pinned_local(&directory).await;
+        let prefix = Path::from("index/b3");
+        let blocked = Path::from("index/b3/aa/first");
+        let sibling = Path::from("index/b3/bb/second");
+        let revision = ledger.inventory().await.unwrap().revision;
+        let claim = ledger
+            .claim_deletions(revision, pin_path(&blocked))
+            .await
+            .unwrap()
+            .unwrap();
+        let entries = [blocked.clone(), sibling.clone()]
+            .into_iter()
+            .map(|path| (path, Bytes::from_static(b"content")));
+        let mut write = Box::pin(local.put_shards(&prefix, entries, 2));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                result = &mut write => panic!("write bypassed deletion: {result:?}"),
+                () = async {
+                    while !directory.path().join(sibling.as_ref()).exists() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .unwrap();
+        drop(write);
+        drop(pin);
+        assert!(!directory.path().join(blocked.as_ref()).exists());
+        assert_eq!(ledger.inventory().await.unwrap().pins.len(), 1);
+        ledger.finish_deletions(&claim).await.unwrap();
+        flush_repository_leases().await.unwrap();
+        assert!(ledger.inventory().await.unwrap().pins.is_empty());
+        assert_eq!(
+            std::fs::read(directory.path().join(blocked.as_ref())).unwrap(),
+            b"content"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_publication_owns_its_pin_until_commit_finishes() {
+        use crate::metadata::{PinStore, flush_repository_leases};
+
+        let directory = tempfile::tempdir().unwrap();
+        let (durability, ledger, pin) = pinned_local(&directory).await;
         let path = Path::from("catalog/shard");
         let prepared = durability
             .prepare(&path, Bytes::from_static(b"catalog contents"))

@@ -1926,20 +1926,33 @@ impl PackedChunks {
     }
 
     async fn flush_locked(&self, writer: &mut staging::Writer<'_>) -> io::Result<()> {
-        self.flush_sidecars().await?;
         #[cfg(test)]
         self.pause_at_flush_handoff().await;
         let Some(sealed) = writer.seal()? else {
-            return Ok(());
+            return self.flush_sidecars().await;
         };
-        put_object(
-            &self.object_store,
-            &pack_path(&self.base, &sealed.id),
-            sealed.bytes.clone(),
-            true,
-        )
-        .await
-        .map_err(io::Error::other)?;
+        let upload = async {
+            #[cfg(test)]
+            let _timer = crate::repository::time_payload_phase("chunk_pack_put");
+            put_object(
+                &self.object_store,
+                &pack_path(&self.base, &sealed.id),
+                sealed.bytes.clone(),
+                true,
+            )
+            .await
+            .map_err(io::Error::other)
+        };
+        if self.local_durability.is_some() {
+            // These immutable packs have independent names and pins. Settle
+            // both writes before indexing the chunk pack or clearing its batch.
+            let (sidecars, chunks) = tokio::join!(self.flush_sidecars(), upload);
+            sidecars?;
+            chunks?;
+        } else {
+            self.flush_sidecars().await?;
+            upload.await?;
+        }
 
         // Cache independent frames so reads share one budget regardless of
         // whether the bytes came from publication or a remote fetch.
@@ -3792,6 +3805,7 @@ mod tests {
         delete_resume: Arc<tokio::sync::Notify>,
         fail_pack_puts: AtomicBool,
         pack_pause: StdMutex<Option<PackPause>>,
+        sidecar_pause: StdMutex<Option<PackPause>>,
     }
 
     #[derive(Debug)]
@@ -3811,6 +3825,7 @@ mod tests {
                 delete_resume: Arc::new(tokio::sync::Notify::new()),
                 fail_pack_puts: AtomicBool::new(false),
                 pack_pause: StdMutex::new(None),
+                sidecar_pause: StdMutex::new(None),
             }
         }
 
@@ -3851,18 +3866,23 @@ mod tests {
             payload: PutPayload,
             options: PutOptions,
         ) -> object_store::Result<PutResult> {
-            if location.parts().any(|part| part.as_ref() == PACKS_KIND) {
-                let pause = self.pack_pause.lock().unwrap().take();
-                if let Some(pause) = pause {
-                    let _ = pause.reached.send(());
-                    let _ = pause.resume.await;
-                }
-                if self.fail_pack_puts.load(Ordering::SeqCst) {
-                    return Err(object_store::Error::Generic {
-                        store: "pack-put-test",
-                        source: "injected pack PUT failure".into(),
-                    });
-                }
+            let chunk_pack = location.parts().any(|part| part.as_ref() == PACKS_KIND);
+            let pause = if chunk_pack {
+                self.pack_pause.lock().unwrap().take()
+            } else if location.parts().any(|part| part.as_ref() == "bao-packs") {
+                self.sidecar_pause.lock().unwrap().take()
+            } else {
+                None
+            };
+            if let Some(pause) = pause {
+                let _ = pause.reached.send(());
+                let _ = pause.resume.await;
+            }
+            if chunk_pack && self.fail_pack_puts.load(Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "pack-put-test",
+                    source: "injected pack PUT failure".into(),
+                });
             }
             if location.as_ref().contains("/pack-indexes/") {
                 let ordinal = self.catalog_puts.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4124,6 +4144,108 @@ mod tests {
             assert!(!packed.staging.contains(&meta.digest));
             assert!(packed.location(&meta.digest).await.unwrap().is_some());
             assert_eq!(packed.get(&meta.digest).await.unwrap(), Some(bytes));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_both_local_pack_writes_leaves_the_batch_readable_and_retryable() {
+        let directory = tempfile::tempdir().unwrap();
+        let fs = object_store::local::LocalFileSystem::new_with_prefix(directory.path()).unwrap();
+        let fault = Arc::new(FailingCatalogPutStore::new());
+        let packed = PackedChunks::open_with_initial_catalog(
+            fault.clone(),
+            Path::default(),
+            u64::MAX,
+            0,
+            Some(&PackedChunks::empty_state_catalog().unwrap()),
+            Some(LocalDurability::new(fs, directory.path()).unwrap()),
+        )
+        .await
+        .unwrap();
+        let (meta, bytes) = chunk(b"pending pack");
+        let id = BlobId::new(blake3::hash(b"pending pack").into());
+        let sidecar = Bytes::from_static(b"pending outboard");
+        packed.put(meta.clone(), bytes.clone()).await.unwrap();
+        packed.put_sidecar(id, sidecar.clone()).await.unwrap();
+        let pause = |slot: &StdMutex<Option<PackPause>>| {
+            let (reached, started) = tokio::sync::oneshot::channel();
+            let (hold, resume) = tokio::sync::oneshot::channel();
+            *slot.lock().unwrap() = Some(PackPause { reached, resume });
+            (started, hold)
+        };
+        let (chunks, _hold_chunks) = pause(&fault.pack_pause);
+        let (sidecars, _hold_sidecars) = pause(&fault.sidecar_pause);
+        let mut flush = Box::pin(packed.flush());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                result = &mut flush => panic!("early flush result {result:?}"),
+                started = futures::future::try_join(chunks, sidecars) => started.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+        drop(flush);
+        assert!(packed.staging.contains(&meta.digest));
+        assert_eq!(packed.get(&meta.digest).await.unwrap(), Some(bytes.clone()));
+        assert_eq!(
+            packed.sidecar(id, None).await.unwrap(),
+            Some(sidecar.clone())
+        );
+        packed.flush().await.unwrap();
+        assert!(!packed.staging.contains(&meta.digest));
+        assert_eq!(packed.get(&meta.digest).await.unwrap(), Some(bytes));
+        assert_eq!(packed.sidecar(id, None).await.unwrap(), Some(sidecar));
+    }
+
+    #[tokio::test]
+    async fn failed_local_pack_or_sidecar_write_keeps_the_old_catalog_and_retries() {
+        for blocked in [PACKS_KIND, "bao-packs", "bao-indexes"] {
+            let directory = tempfile::tempdir().unwrap();
+            let fs = object_store::local::LocalFileSystem::new_with_prefix(directory.path())
+                .unwrap()
+                .with_fsync(true);
+            let durability = LocalDurability::new(fs.clone(), directory.path()).unwrap();
+            let open = |catalog| {
+                PackedChunks::open_with_initial_catalog(
+                    Arc::new(fs.clone()),
+                    Path::default(),
+                    u64::MAX,
+                    0,
+                    Some(catalog),
+                    Some(durability.clone()),
+                )
+            };
+            let empty = PackedChunks::empty_state_catalog().unwrap();
+            let packed = open(&empty).await.unwrap();
+            let (meta, bytes) = chunk(b"new local chunk");
+            let id = BlobId::new(blake3::hash(b"new local chunk").into());
+            let sidecar = Bytes::from_static(b"new outboard");
+            packed.put(meta.clone(), bytes.clone()).await.unwrap();
+            packed.put_sidecar(id, sidecar.clone()).await.unwrap();
+
+            let obstacle = directory.path().join(blocked);
+            std::fs::write(&obstacle, []).unwrap();
+            assert!(packed.prepare_state_catalog().await.is_err(), "{blocked}");
+            assert!(!packed.catalog_prepared.load(Ordering::Acquire));
+            assert!(
+                fs.list(Some(&Path::from(INDEXES_KIND)))
+                    .try_next()
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            std::fs::remove_file(obstacle).unwrap();
+            let old = open(&empty).await.unwrap();
+            assert!(old.sidecar(id, None).await.unwrap().is_none());
+            assert!(!old.probe(&meta.digest).await.unwrap());
+
+            let catalog = packed.prepare_state_catalog().await.unwrap().unwrap();
+            packed
+                .finish_state_catalog(CatalogOutcome::Committed)
+                .unwrap();
+            let reopened = open(&catalog).await.unwrap();
+            assert_eq!(reopened.get(&meta.digest).await.unwrap(), Some(bytes));
+            assert_eq!(reopened.sidecar(id, None).await.unwrap(), Some(sidecar));
         }
     }
 
