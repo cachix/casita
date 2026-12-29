@@ -17,7 +17,7 @@ pub struct Rustfs {
 // health check can then come from the wrong server. Keep the matching UDP
 // address exclusively bound across the TCP handoff and until the child exits.
 // No traffic is sent over UDP.
-pub(super) fn reserve_port() -> UdpSocket {
+pub(super) fn reserve_port() -> (UdpSocket, TcpListener) {
     // Choose the UDP port first so competing fixtures never even probe a
     // reserved TCP port while its child is starting.
     let mut attempts = 0;
@@ -25,8 +25,9 @@ pub(super) fn reserve_port() -> UdpSocket {
         attempts += 1;
         let reservation = UdpSocket::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
-        let Err(error) = TcpListener::bind(address) else {
-            return reservation;
+        let error = match TcpListener::bind(address) {
+            Ok(listener) => return (reservation, listener),
+            Err(error) => error,
         };
         // Windows can exclude a TCP port that is available for UDP.
         let unavailable = matches!(
@@ -83,27 +84,30 @@ impl Rustfs {
     pub fn start() -> Self {
         let data = tempfile::tempdir().unwrap();
         let log = tempfile::NamedTempFile::new().unwrap();
-        let api = reserve_port();
-        let console = reserve_port();
+        let (api, api_probe) = reserve_port();
+        let (console, console_probe) = reserve_port();
         let address = api.local_addr().unwrap();
         std::fs::create_dir(data.path().join("objects")).unwrap();
+        let mut command = Command::new("rustfs");
+        command
+            .arg("server")
+            .arg(data.path().join("objects"))
+            .arg("--address")
+            .arg(address.to_string())
+            .arg("--console-address")
+            .arg(console.local_addr().unwrap().to_string())
+            .env("RUSTFS_ACCESS_KEY", "minio")
+            .env("RUSTFS_SECRET_KEY", "minio123")
+            .env("RUSTFS_OBS_LOG_STDOUT_ENABLED", "true")
+            .env("RUSTFS_OBS_LOGGER_LEVEL", "info")
+            .env_remove("RUSTFS_OBS_LOG_DIRECTORY")
+            .stdout(Stdio::from(log.as_file().try_clone().unwrap()))
+            .stderr(Stdio::from(log.as_file().try_clone().unwrap()));
+        // Keep both TCP ports bound until the child can take over. The UDP
+        // reservations stay with the server throughout startup and shutdown.
+        drop((api_probe, console_probe));
         let mut server = Self {
-            child: Command::new("rustfs")
-                .arg("server")
-                .arg(data.path().join("objects"))
-                .arg("--address")
-                .arg(address.to_string())
-                .arg("--console-address")
-                .arg(console.local_addr().unwrap().to_string())
-                .env("RUSTFS_ACCESS_KEY", "minio")
-                .env("RUSTFS_SECRET_KEY", "minio123")
-                .env("RUSTFS_OBS_LOG_STDOUT_ENABLED", "true")
-                .env("RUSTFS_OBS_LOGGER_LEVEL", "info")
-                .env_remove("RUSTFS_OBS_LOG_DIRECTORY")
-                .stdout(Stdio::from(log.as_file().try_clone().unwrap()))
-                .stderr(Stdio::from(log.as_file().try_clone().unwrap()))
-                .spawn()
-                .expect("rustfs from devenv.nix must start"),
+            child: command.spawn().expect("rustfs from devenv.nix must start"),
             api,
             _console: console,
             data,

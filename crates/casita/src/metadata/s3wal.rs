@@ -3493,7 +3493,7 @@ mod tests {
     use futures::TryStreamExt;
     use rustfs_server::Rustfs;
     use std::io::Cursor;
-    use std::net::{TcpListener, UdpSocket};
+    use std::net::UdpSocket;
     use std::sync::OnceLock;
     use std::time::Duration;
 
@@ -3761,18 +3761,21 @@ mod tests {
 
     #[test]
     fn rustfs_port_stays_reserved_during_tcp_handoff() {
-        let reservation = rustfs_server::reserve_port();
+        let (reservation, listener) = rustfs_server::reserve_port();
         let address = reservation.local_addr().unwrap();
+        assert_eq!(listener.local_addr().unwrap(), address);
 
-        // TCP is available to the child, but another fixture cannot take
-        // the matching reservation while the child starts.
-        let _listener = TcpListener::bind(address).unwrap();
+        // Release TCP just as the launcher does. Only the matching UDP
+        // reservation is exclusive to this fixture during the handoff.
+        drop(listener);
         assert!(matches!(
             UdpSocket::bind(address).unwrap_err().kind(),
             std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
         ));
-        drop(reservation);
-        UdpSocket::bind(address).unwrap();
+        // A competing fixture must get a different port. Once we release
+        // ours, the OS can immediately assign it to any other process.
+        let (_, other_listener) = rustfs_server::reserve_port();
+        assert_ne!(other_listener.local_addr().unwrap(), address);
     }
 
     fn rustfs_test_lock() -> &'static tokio::sync::Mutex<()> {
