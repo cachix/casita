@@ -144,13 +144,13 @@ async fn chunk_and_upload(
         let size = head.len() as u64;
         let permit = memory_budget.reserve(head.len()).await;
         let (blob_digest, outboard) = hashing.finish()?;
-        let mut resources = blob_resources(&base_path, blob_digest, outboard.len);
-        // The chunk and its loose path, when present, are known alongside the
-        // blob and Bao path before this upload. Admit the full set together.
-        resources.extend(uploader.protection_resources(single_chunk_id(blob_digest)));
-        pins.protect(resources).await?;
         let meta = uploader
-            .upload_prehashed(head, single_chunk_id(blob_digest), permit)
+            .upload_prehashed(
+                head,
+                single_chunk_id(blob_digest),
+                permit,
+                completion.blob(),
+            )
             .await?;
         // A lone chunk is stored under the blob digest already, so the manifest
         // it would carry is redundant, exactly as in the chunked path below.
@@ -299,19 +299,13 @@ async fn chunk_and_upload(
                 None => futures::future::Either::Right(hashes.push(chunk.data, permit)),
             };
             let uploader = &uploader;
-            let pins = &pins;
-            let base_path = &base_path;
+            let completion = &completion;
             uploads.push(async move {
                 let hashed = hashed.await.map_err(io::Error::other)?;
-                if let Some((blob, outboard_len)) = completed {
-                    // As for a small file: admit the chunk and its loose path
-                    // with the blob, so the upload needs no protection of its own.
-                    let mut resources = blob_resources(base_path, blob, outboard_len);
-                    resources.extend(uploader.protection_resources(hashed.digest));
-                    pins.protect(resources).await?;
-                }
+                // EOF can arrive after this chunk was emitted but before its
+                // hash is ready. Never wait for EOF to start an upload.
                 let meta = uploader
-                    .upload_prehashed(hashed.data, hashed.digest, hashed.guard)
+                    .upload_prehashed(hashed.data, hashed.digest, hashed.guard, completion.blob())
                     .await?;
                 Ok::<_, io::Error>((offset, meta))
             });
@@ -358,13 +352,15 @@ async fn chunk_and_upload(
     }
 
     let (blob_digest, outboard) = hashing.finish()?;
-    pins.protect(blob_resources(&base_path, blob_digest, outboard.len))
-        .await?;
     let blob_size = manifest.size();
 
     // A single chunk is already stored under the blob digest, so its manifest
     // is redundant. The empty blob retains its empty manifest.
     let elide = manifest.single_chunk() == Some(single_chunk_id(blob_digest));
+    // All chunks may have started before EOF. Rechecking an already
+    // admitted blob requires no further ledger write.
+    pins.protect(uploader.blob_resources(blob_digest, outboard.len, !elide))
+        .await?;
     if !elide {
         let bytes = manifest.finish().await?;
         put_object(
@@ -431,19 +427,6 @@ where
         *next_offset = end;
     }
     Ok(())
-}
-
-// The Bao root path is known with the blob identity. Admit it before sidecar
-// writes so the pinned object store can reuse the same durable protection.
-// Paged outboard children still acquire their own pins when their hashes exist.
-fn blob_resources(base: &Path, digest: BlobId, outboard_len: u64) -> BTreeSet<PinResource> {
-    let mut resources = BTreeSet::from([PinResource::Blob(digest)]);
-    if outboard_len != 0 {
-        resources.insert(PinResource::StorageObject(
-            super::sharded_path(base, "bao", digest.as_digest()).to_string(),
-        ));
-    }
-    resources
 }
 
 pub(super) async fn store_manifest(

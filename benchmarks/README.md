@@ -447,6 +447,13 @@ The [implementation follow-up](reports/2026-09-20-pin-batching-retries/README.md
 adds bounded typed checkpoint retries and combines known loose-chunk protection.
 `small-blob-pins` permanently compares loose and packed staging around the
 chunker minimum and maximum, with fresh-store readback and duplicate/release gates.
+The default `--upload-concurrency 1,2,32` varies the number of simultaneous
+chunk uploads per file. One slot forces a maximum-sized chunk to start
+uploading before EOF. Two slots let the writer observe EOF while that
+chunk is still queued. Run `benchmark all --suites small-blob-pins` for the
+full matrix across both layouts.
+See the [EOF pin measurements](reports/2026-12-27-eof-pins/README.md)
+for ledger edits and RustFS request counts.
 
 ## Transfer hold scope
 
