@@ -278,12 +278,21 @@ impl S3WalMetadataStore {
         prefix: impl Into<String>,
         writer: impl Into<String>,
     ) -> Result<Self, MetadataError> {
+        let storage = Self::s3_storage(bucket)
+            .map_err(|error| MetadataError::Backend(format!("s3wal S3 configuration: {error}")))?;
+        Self::open(storage, prefix, writer).await
+    }
+
+    pub(crate) fn s3_storage(
+        bucket: impl Into<String>,
+    ) -> object_store::Result<Arc<dyn object_store::ObjectStore>> {
+        // Keep transport integrity explicit even with unsigned SigV4 payloads.
+        // S3 validates this checksum within the existing PUT or multipart request.
         let storage = object_store::aws::AmazonS3Builder::from_env()
             .with_bucket_name(bucket.into())
             .with_checksum_algorithm(object_store::aws::Checksum::SHA256)
-            .build()
-            .map_err(|error| MetadataError::Backend(format!("s3wal S3 configuration: {error}")))?;
-        Self::open(Arc::new(storage), prefix, writer).await
+            .build()?;
+        Ok(Arc::new(storage))
     }
 
     /// Open (or atomically initialize) the state log below `prefix`.
@@ -355,6 +364,10 @@ impl S3WalMetadataStore {
         Ok(store)
     }
 
+    pub(crate) fn location(&self) -> (Arc<dyn object_store::ObjectStore>, &str) {
+        (self.storage.clone(), &self.prefix)
+    }
+
     /// Return a point-in-time snapshot of cumulative s3wal read-path metrics.
     pub fn read_stats(&self) -> S3WalReadStats {
         let mut stats = self.read_metrics.snapshot();
@@ -383,9 +396,8 @@ impl S3WalMetadataStore {
     /// Return the checkpoint already validated while opening this handle,
     /// without issuing another manifest freshness request.
     ///
-    /// Repository construction uses this snapshot to seed payload discovery;
-    /// ordinary reads should use [`MetadataStore::snapshot`] so they refresh
-    /// against concurrent writers.
+    /// This does not pin external resources. Ordinary reads should use
+    /// [`MetadataStore::snapshot`] to refresh against concurrent writers.
     #[doc(hidden)]
     pub fn opened_snapshot(&self) -> Arc<dyn MetadataSnapshot> {
         let state = self

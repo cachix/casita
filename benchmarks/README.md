@@ -2059,11 +2059,14 @@ $ benchmark run s3-pack-index \
     --targets-mib 16 --files 512,2048,8192 --file-kib 8 --repetitions 3
 ```
 
-The helper counts GETs and conditional PUT attempts against `online-pins-v1`
-during the seed import. These object-store calls exclude SDK retries. The
-import counters are separate from the reopen budgets. To reproduce the
-RustFS smoke case, run
-`benchmark run s3-pack-index --files 128 --targets-mib 1 --repetitions 3`.
+The [RustFS breakdown](reports/2026-12-28-s3-requests/README.md) includes
+the complete matrix and reproduction commands. Each sample reports bucket
+attempts by phase, operation, key family and HTTP status. Misses and retries
+count. LIST is separate from GET, and batch deletes use POST. Both full
+closure checks are separate from the import. The helper also counts logical
+GETs and conditional PUTs against `online-pins-v1` during import. Each open
+uses the repository's pinned catalog bootstrap. Payload open time includes
+this admission step.
 
 The helper times repository open and an open-plus-first-snapshot operation,
 including s3wal state recovery. It separately reports the state-first s3wal and
@@ -2081,11 +2084,11 @@ zero-copy table as justified only when decode is a material share of the target
 open latency; it cannot reduce s3wal freshness checks.
 
 Every RustFS sample enforces the S3 request-cost gate from the same manifest.
-A complete unchanged inline-catalog warm open uses three GETs for the
+The logical inline-catalog recovery budget covers three GETs for the
 manifest, the delta tail and its base checkpoint. It must use zero payload-pointer,
 LIST, or footer-range requests. Each subsequent unchanged snapshot must use
-exactly one s3wal manifest HEAD and no fragment request. Any extra
-request fails the run. The report's Base column distinguishes inline,
+exactly one s3wal manifest HEAD and no fragment request. The bucket table
+also covers log probes, pins and cleanup outside these budgets. The Base column distinguishes inline,
 content-addressed checkpoint, and sharded bases and includes the number of
 immutable run objects. A clean sharded base is allowed exactly one additional
 GET for its map object, so its warm-open total is four requests.

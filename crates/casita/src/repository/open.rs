@@ -1,6 +1,8 @@
 //! Built-in repository profiles and local mutation scheduling.
 
 use super::*;
+#[cfg(feature = "s3")]
+use crate::metadata::S3WalMetadataStore;
 
 impl Repository<crate::MemoryBlobStore, crate::MemoryMetadataStore> {
     /// Create an ephemeral full repository.
@@ -168,9 +170,19 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::S3WalMetadataStore> {
         writer: impl Into<String>,
         options: crate::PackOptions,
     ) -> Result<Self, RepositoryError> {
-        Self::open_s3_for_collection_recovery(bucket, prefix, writer, options, None)
-            .await
-            .map(|(repository, _)| repository)
+        let state = Self::open_s3_state(bucket, prefix, writer).await?;
+        Self::from_s3wal(state, options).await
+    }
+
+    /// Open the standard S3 profile from a configured s3wal handle at
+    /// `<prefix>/state`. The sibling `payloads` catalog loads under a confirmed
+    /// snapshot pin using the same object store.
+    pub async fn from_s3wal(
+        state: S3WalMetadataStore,
+        options: crate::PackOptions,
+    ) -> Result<Self, RepositoryError> {
+        let admitted = pin_metadata_snapshot_kind(&state, true, false, None).await?;
+        Self::open_s3_catalog(state, options, admitted.view()).await
     }
 
     /// Reopen and resume an abandoned S3 collection, including a prune fence
@@ -187,82 +199,68 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::S3WalMetadataStore> {
         writer: impl Into<String>,
         abandoned: &crate::metadata::PinToken,
     ) -> Result<CollectionOutcome, RepositoryError> {
-        let (repository, remote) = Self::open_s3_for_collection_recovery(
-            bucket,
-            prefix,
-            writer,
-            crate::PackOptions::default(),
-            Some(abandoned),
-        )
-        .await?;
+        let state = Self::open_s3_state(bucket, prefix, writer).await?;
+        let remote = state.try_collection_lease().await?.ok_or_else(|| {
+            RepositoryError::Busy("another collector owns S3 repository admission".into())
+        })?;
+        if state
+            .pin_store()
+            .await?
+            .inventory()
+            .await?
+            .collector
+            .as_ref()
+            != Some(abandoned)
+        {
+            return Err(RepositoryError::Busy(
+                "abandoned collector token no longer matches the pin ledger".into(),
+            ));
+        }
+        // Collector ownership excludes reclamation. A normal snapshot pin
+        // would block on the old fence and retain the records we need to prune.
+        let snapshot = state.snapshot().await?;
+        let repository =
+            Self::open_s3_catalog(state, crate::PackOptions::default(), snapshot.as_ref()).await?;
+        drop(snapshot);
         let guard = repository.coordination.clone().lock_owned().await;
         let plan = repository
-            .collection_plan_with_recovery(guard, None, false, Some(abandoned), remote)
+            .collection_plan_with_recovery(guard, None, false, Some(abandoned), Some(remote))
             .await?;
         repository.execute_collection(plan, true).await
     }
 
-    pub(super) async fn open_s3_for_collection_recovery(
+    async fn open_s3_state(
         bucket: impl AsRef<str>,
         prefix: impl AsRef<str>,
         writer: impl Into<String>,
-        options: crate::PackOptions,
-
-        recovery: Option<&crate::metadata::PinToken>,
-    ) -> Result<(Self, Option<crate::metadata::RepositoryLease>), RepositoryError> {
-        let bucket = bucket.as_ref().to_owned();
+    ) -> Result<S3WalMetadataStore, RepositoryError> {
+        let objects =
+            S3WalMetadataStore::s3_storage(bucket.as_ref()).map_err(crate::error::Error::from)?;
         let prefix = prefix.as_ref().trim_matches('/');
-        let payload_prefix = if prefix.is_empty() {
-            "payloads".to_owned()
-        } else {
-            format!("{prefix}/payloads")
-        };
         let state_prefix = if prefix.is_empty() {
             "state".to_owned()
         } else {
             format!("{prefix}/state")
         };
-        let objects = crate::object_store::aws::AmazonS3Builder::from_env()
-            .with_bucket_name(&bucket)
-            // Keep transport integrity explicit even when an installation
-            // opts into unsigned SigV4 payloads. S3 validates this checksum
-            // as part of the existing PUT/multipart request, so this costs no
-            // additional object-store operation.
-            .with_checksum_algorithm(crate::object_store::aws::Checksum::SHA256)
-            .build()
-            .map_err(crate::error::Error::from)?;
-        let objects = Arc::new(objects);
-        // s3wal is authoritative for the exact payload catalog. Recover it
-        // first so a normal reopen can skip the advisory pointer entirely.
-        let state =
-            crate::metadata::S3WalMetadataStore::open(objects.clone(), state_prefix, writer)
-                .await?;
-        let (snapshot, _bootstrap_pin, remote) = if let Some(expected) = recovery {
-            let remote = state.try_collection_lease().await?.ok_or_else(|| {
-                RepositoryError::Busy("another collector owns S3 repository admission".into())
-            })?;
-            if state
-                .pin_store()
-                .await?
-                .inventory()
-                .await?
-                .collector
-                .as_ref()
-                != Some(expected)
-            {
-                return Err(RepositoryError::Busy(
-                    "abandoned collector token no longer matches the pin ledger".into(),
-                ));
+        Ok(S3WalMetadataStore::open(objects, state_prefix, writer).await?)
+    }
+
+    async fn open_s3_catalog(
+        state: S3WalMetadataStore,
+        options: crate::PackOptions,
+        snapshot: &dyn MetadataSnapshot,
+    ) -> Result<Self, RepositoryError> {
+        let (objects, state_prefix) = state.location();
+        let payload_prefix = match state_prefix {
+            "state" => "payloads".to_owned(),
+            path => {
+                let prefix = path.strip_suffix("/state").ok_or_else(|| {
+                    RepositoryError::InvalidInput(
+                        "S3 repository state prefix must end in /state".into(),
+                    )
+                })?;
+                format!("{prefix}/payloads")
             }
-            // Collector ownership excludes metadata and payload reclamation.
-            // Taking a normal snapshot pin here would block on the old fence
-            // and retain the very records that recovery needs to prune.
-            (state.snapshot().await?, None, Some(remote))
-        } else {
-            let (snapshot, pin) = pin_metadata_snapshot_kind(&state, true, false, None)
-                .await?
-                .into_parts();
-            (snapshot, Some(pin), None)
         };
         let catalog = snapshot.payload_catalog().ok_or_else(|| {
             MetadataError::Corruption(
@@ -277,9 +275,8 @@ impl Repository<crate::ChunkedBlobStore, crate::metadata::S3WalMetadataStore> {
             catalog,
         )
         .await?;
-        drop(snapshot);
         tracing::info!(profile = "s3", "repository opened");
-        Ok((Self::new(payloads, state), remote))
+        Ok(Self::new(payloads, state))
     }
 }
 
@@ -502,4 +499,61 @@ async fn inline_cache_pressure_preserves_roots_and_observes_cooldown() {
             .unwrap(),
         Some(target)
     );
+}
+
+#[cfg(all(test, feature = "s3"))]
+#[tokio::test]
+async fn configured_s3wal_opens_only_its_sibling_payload_catalog() {
+    use crate::object_store::{ObjectStore, memory::InMemory, path::Path};
+
+    for (state_prefix, packs) in [
+        ("state", "payloads/packs"),
+        (
+            "nested/repository/state",
+            "nested/repository/payloads/packs",
+        ),
+    ] {
+        let objects = Arc::new(InMemory::new());
+        let state = S3WalMetadataStore::open(objects.clone(), state_prefix, "writer")
+            .await
+            .unwrap();
+        let repo = Repository::from_s3wal(state, crate::PackOptions::default())
+            .await
+            .unwrap();
+        crate::flush_repository_leases().await.unwrap();
+        let pins = repo
+            .metadata()
+            .pin_store()
+            .await
+            .unwrap()
+            .inventory()
+            .await
+            .unwrap();
+        assert!(pins.pins.is_empty());
+        assert!(pins.revision > 0);
+        repo.import(crate::import::BlobImport::new(
+            &b"payload"[..],
+            "root".parse().unwrap(),
+        ))
+        .await
+        .unwrap();
+        crate::flush_repository_leases().await.unwrap();
+        assert!(
+            objects
+                .list(Some(&Path::from(packs)))
+                .try_next()
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    let state = S3WalMetadataStore::open(Arc::new(InMemory::new()), "unrelated", "writer")
+        .await
+        .unwrap();
+    assert!(matches!(
+        Repository::from_s3wal(state, crate::PackOptions::default()).await,
+        Err(RepositoryError::InvalidInput(_))
+    ));
+    crate::flush_repository_leases().await.unwrap();
 }

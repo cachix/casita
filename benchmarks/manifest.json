@@ -358,6 +358,22 @@
       "gate": true
     },
     {
+      "id": "bucket_attempts",
+      "measure": "bucket-attempts",
+      "unit": "requests",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
+      "id": "import_attempts",
+      "measure": "import-attempts",
+      "unit": "requests",
+      "direction": "lower",
+      "comparison": "statistical",
+      "gate": false
+    },
+    {
       "id": "warm_open_total_requests",
       "measure": "warm-open-total-requests",
       "unit": "requests",
@@ -1832,7 +1848,14 @@
     {
       "id": "s3-pack-index",
       "suite_id": "blob-backends",
-      "title": "RustFS/s3wal persistent catalog reopen",
+      "title": "RustFS/s3wal catalog reopen and whole-bucket HTTP attempts",
+      "boundaries": {
+        "request_matrix": [
+          {"files": [127, 128, 129, 512], "file_kib": [8], "targets_mib": [1, 16]},
+          {"files": [128], "file_kib": [127, 128, 129, 1024], "targets_mib": [1, 16]}
+        ],
+        "request_phases": ["create", "seed-open", "import", "checkpoint", "maintenance", "cold-open", "cold-verify", "warm-open", "warm-verify"]
+      },
       "kind": "module",
       "target": "benchmarks.suites.pack.s3_index",
       "profiles": [

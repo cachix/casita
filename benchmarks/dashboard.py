@@ -694,6 +694,8 @@ def normalize_s3_pack_result(path: pathlib.Path, result: dict[str, Any]) -> dict
 
 
 def normalize_s3_pack_index_result(path: pathlib.Path, result: dict[str, Any]) -> dict[str, Any]:
+    file_kib = result.get("configuration", {}).get("file_kib")
+    size = f"-{file_kib}kib" if file_kib is not None else ""
     observations = []
     for (files, target_mib), samples in grouped(
         result.get("samples", []), ("files", "target_mib")
@@ -716,7 +718,7 @@ def normalize_s3_pack_index_result(path: pathlib.Path, result: dict[str, Any]) -
                 collected_metrics[f"{phase}_wall_seconds"] = wall_nanos / 1_000_000_000
         observations.append(
             {
-                "workload": f"files-{files}-target-{target_mib}mib",
+                "workload": f"files-{files}{size}-target-{target_mib}mib",
                 "profile": "rustfs",
                 "cache_policy": "cold-and-warm",
                 "operation": "catalog-open",
@@ -727,6 +729,7 @@ def normalize_s3_pack_index_result(path: pathlib.Path, result: dict[str, Any]) -
                 "metrics": collected_metrics,
                 "scale": {
                     "files": files,
+                    **({"file_bytes": file_kib * 1024} if file_kib is not None else {}),
                     "pack_target_bytes": int(target_mib) * 1024 * 1024,
                 },
             }
