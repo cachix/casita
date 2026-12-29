@@ -492,24 +492,16 @@ impl FilePinStore {
                 .write(true)
                 .open(path)
                 .map_err(io)?;
-            let size = file.metadata().map_err(io)?.len();
-            if size < capacity as u64 {
-                #[cfg(test)]
-                if self
-                    .local()?
-                    .deny_growth
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return Err(MetadataError::StorageFull);
-                }
-                file.seek(SeekFrom::End(0)).map_err(io)?;
-                let zeros = [0; 8192];
-                let mut remaining = capacity as u64 - size;
-                while remaining != 0 {
-                    let count = remaining.min(zeros.len() as u64) as usize;
-                    file.write_all(&zeros[..count]).map_err(io)?;
-                    remaining -= count as u64;
-                }
+            #[cfg(test)]
+            if self
+                .local()?
+                .deny_growth
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && file.metadata().map_err(io)?.len() < capacity as u64
+            {
+                return Err(MetadataError::StorageFull);
+            }
+            if filesystem::grow_slot(&mut file, capacity).map_err(io)? {
                 file.sync_all().map_err(io)?;
             }
         }

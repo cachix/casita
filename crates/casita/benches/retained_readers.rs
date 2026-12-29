@@ -1,7 +1,10 @@
 //! Run with `benchmark run retained-readers`; every timing checks payload bytes.
-use casita::experimental::{MetadataStore, Repository as CoreRepository};
+use casita::experimental::{MetadataStore, Repository as CoreRepository, flush_repository_leases};
 use serde_json::json;
 use std::{
+    fs,
+    path::Path,
+    process::Command,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -64,7 +67,9 @@ async fn scenario(process_owned: bool, fanout: usize, gc: bool, iterations: usiz
                 stream.read_to_end(&mut bytes).await.unwrap();
                 assert_eq!(bytes, expected);
             }
-            repo.flush().await.unwrap();
+            // Wait for dropped readers between sessions. A full checkpoint
+            // can race the collector's live snapshot, so do it after join.
+            flush_repository_leases().await.unwrap();
         }
         done.store(true, Ordering::Release);
         (admissions, opens)
@@ -105,28 +110,135 @@ async fn scenario(process_owned: bool, fanout: usize, gc: bool, iterations: usiz
     );
 }
 
+fn payload(index: usize) -> Vec<u8> {
+    (index as u64).to_le_bytes().repeat(512)
+}
+
+fn name(index: usize) -> casita::RootName {
+    format!("publication/{index}").parse().unwrap()
+}
+
+async fn populate(path: &Path, publications: usize) {
+    let repo = casita::Repository::local(path).await.unwrap();
+    for index in 0..publications {
+        let bytes = payload(index);
+        repo.import(casita::import::BlobImport::new(&bytes[..], name(index)))
+            .await
+            .unwrap();
+    }
+    repo.flush().await.unwrap();
+    drop(repo);
+    // Drain catalog maintenance from the last publication. Otherwise the
+    // collector creates the ledger during open, before we time the reader.
+    let repo = casita::Repository::local(path).await.unwrap();
+    repo.flush().await.unwrap();
+}
+
+async fn measure_reopen(path: &Path, publications: usize) {
+    let ledger = path.join("casita.sqlite.online-pins");
+    let initialized = ledger.exists();
+    let started = Instant::now();
+    let repo = casita::Repository::local(path).await.unwrap();
+    let open = started.elapsed();
+    assert_eq!(
+        ledger.exists(),
+        initialized,
+        "open changed the ledger state"
+    );
+    let started = Instant::now();
+    let reader = repo.retained_reader().await.unwrap();
+    let admission = started.elapsed();
+    assert!(ledger.is_file());
+
+    let packs = fs::read_dir(path.join("blobs/packs/b3"))
+        .unwrap()
+        .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+        .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_file())
+        .count();
+    assert!(packs >= publications);
+    assert_eq!(reader.roots().await.unwrap().len(), publications);
+    for index in 0..publications {
+        let key = reader.root(&name(index)).await.unwrap().unwrap();
+        let mut stream = reader.open(&key).await.unwrap().unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, payload(index));
+    }
+    drop(reader);
+    repo.flush().await.unwrap();
+    println!(
+        "{}",
+        json!({
+            "scenario": "reopen", "publications": publications, "packs": packs,
+            "ledger_initialized": initialized, "repository_open_seconds": open.as_secs_f64(),
+            "first_reader_seconds": admission.as_secs_f64(), "correctness": "passed"
+        })
+    );
+}
+
+fn reopen(runtime: &tokio::runtime::Runtime, publications: usize) {
+    assert!(publications > 0);
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source");
+    let snapshot = directory.path().join("snapshot");
+    runtime.block_on(populate(&source, publications));
+    // The closed, checkpointed store has no live holders. Move only durable
+    // data so the first process has to create its own pin ledger.
+    fs::create_dir(&snapshot).unwrap();
+    for entry in ["casita.sqlite", "blobs"] {
+        fs::rename(source.join(entry), snapshot.join(entry)).unwrap();
+    }
+    for initialized in [false, true] {
+        assert_eq!(
+            snapshot.join("casita.sqlite.online-pins").exists(),
+            initialized
+        );
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--measure-reopen")
+            .arg(&snapshot)
+            .arg(publications.to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
 fn main() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--measure-reopen") {
+        let path = args.next().unwrap();
+        let count = args.next().unwrap().into_string().unwrap().parse().unwrap();
+        runtime.block_on(measure_reopen(Path::new(&path), count));
+        return;
+    }
+    let sizes = std::env::var("CASITA_BENCH_REOPEN_PUBLICATIONS").unwrap_or_else(|_| "1,4".into());
+    for count in sizes.split(',') {
+        reopen(&runtime, count.parse().unwrap());
+    }
+    if std::env::args_os().any(|arg| arg == "--reopen") {
+        return;
+    }
     let iterations = std::env::var("CASITA_BENCH_RETAINED_ITERATIONS")
         .map(|value| value.parse::<usize>().unwrap())
         .unwrap_or(30);
     assert!(iterations > 0);
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            for process_owned in [false, true] {
-                for fanout in [1, 32] {
-                    for gc in [false, true] {
-                        tokio::time::timeout(
-                            Duration::from_secs(300),
-                            scenario(process_owned, fanout, gc, iterations),
-                        )
-                        .await
-                        .unwrap();
-                    }
+    runtime.block_on(async {
+        for process_owned in [false, true] {
+            for fanout in [1, 32] {
+                for gc in [false, true] {
+                    tokio::time::timeout(
+                        Duration::from_secs(300),
+                        scenario(process_owned, fanout, gc, iterations),
+                    )
+                    .await
+                    .unwrap();
                 }
             }
-        });
+        }
+    });
 }

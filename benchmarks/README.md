@@ -2539,6 +2539,13 @@ false` and an error, and incomplete matrices cannot enter revision comparisons.
 Different generation counts, working-set sizes, RTTs and bandwidths remain
 separate dashboard observations.
 
+## Local repository reopen and retained readers
+
+The [retained reader benchmark](retained-readers.md) times opening a local
+repository and acquiring its first reader in separate processes with and
+without an initialized pin ledger. Run its startup cases with
+`benchmark run retained-readers -- --reopen`.
+
 ## Online holds under contention
 
 The [contention report](reports/2026-09-08-online-holds.md) records the initial

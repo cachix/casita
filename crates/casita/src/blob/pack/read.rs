@@ -267,15 +267,11 @@ impl PackReader {
         };
         for (level, reference) in ordered {
             let run = self.load_catalog_run(reference.clone()).await?;
-            let decoded = decode_index_delta(&run.delta)?;
-            materialized.apply(&decoded);
-            apply_decoded_index_delta(&mut overlay, decoded);
+            delta::replay_index_delta(&mut overlay, &mut materialized, &run.delta)?;
             loaded.insert(*level, run);
         }
         for delta in &snapshot.root_deltas {
-            let decoded = decode_index_delta(delta)?;
-            materialized.apply(&decoded);
-            apply_decoded_index_delta(&mut overlay, decoded);
+            delta::replay_index_delta(&mut overlay, &mut materialized, delta)?;
         }
 
         Ok((overlay, materialized, loaded))
@@ -569,44 +565,48 @@ impl PackReader {
         version: UpdateVersion,
     ) -> io::Result<LoadedIndexCatalog> {
         let external = external::ExternalCatalog::decode(catalog)?;
-        let resolved = if external.is_some() {
-            Some(self.resolve_state_catalog(catalog).await?)
+        let (root, digest, length) = if let Some(reference) = external {
+            // External witnesses must fail closed even when a standalone
+            // pointer would permit inventory recovery.
+            let (bytes, root) = self.load_external_catalog(reference).await?;
+            (root, reference.digest, bytes.len())
         } else {
-            None
-        };
-        let catalog = resolved.as_deref().unwrap_or(catalog);
-        self.read_counters
-            .index_bytes
-            .fetch_add(catalog.len() as u64, Ordering::Relaxed);
-        let started = Instant::now();
-        let root = match decode_delta_catalog(catalog) {
-            Ok(root) => root,
-            Err(_) => {
+            let started = Instant::now();
+            let digest = blake3::hash(catalog).into();
+            let Ok(root) = decode_delta_catalog(catalog) else {
+                self.read_counters
+                    .index_bytes
+                    .fetch_add(catalog.len() as u64, Ordering::Relaxed);
                 return Ok(LoadedIndexCatalog {
                     index: None,
                     witness: IndexCatalogWitness {
                         version: Some(version),
-                        pointer_digest: Some(blake3::hash(catalog).into()),
+                        pointer_digest: Some(digest),
                         ..IndexCatalogWitness::default()
                     },
                     lazy: LazyCatalogOverlay::default(),
                 });
-            }
+            };
+            self.read_counters.index_hash_nanos.fetch_add(
+                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            (root, digest, catalog.len())
         };
-        self.read_counters.index_hash_nanos.fetch_add(
-            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        self.read_counters
+            .index_bytes
+            .fetch_add(length as u64, Ordering::Relaxed);
         let mut witness = IndexCatalogWitness {
             external,
             version: Some(version),
-            pointer_digest: Some(blake3::hash(catalog).into()),
+            pointer_digest: Some(digest),
             generation: root.generation,
-            root: Some(root.clone()),
+            root: Some(root),
             runs: BTreeMap::new(),
             prepared_rebase: None,
             prepared_map: None,
         };
+        let root = witness.root.as_ref().expect("authenticated catalog root");
         let (mut index, mut lazy) = match &root.base {
             CatalogBase::Inline(checkpoint) => {
                 let started = Instant::now();
@@ -799,25 +799,20 @@ impl PackReader {
                         });
                     }
                 };
-                let decoded = decode_index_delta(&run.delta)?;
-                lazy.apply(&decoded);
-                apply_decoded_index_delta(&mut index, decoded);
+                delta::replay_index_delta(&mut index, &mut lazy, &run.delta)?;
                 witness.runs.insert(*level, run);
             }
         }
 
         let started = Instant::now();
         for delta in &root.deltas {
-            let decoded = decode_index_delta(delta);
-            let Ok(decoded) = decoded else {
+            if delta::replay_index_delta(&mut index, &mut lazy, delta).is_err() {
                 return Ok(LoadedIndexCatalog {
                     index: None,
                     witness,
                     lazy: LazyCatalogOverlay::default(),
                 });
-            };
-            lazy.apply(&decoded);
-            apply_decoded_index_delta(&mut index, decoded);
+            }
         }
         self.read_counters.index_decode_nanos.fetch_add(
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),

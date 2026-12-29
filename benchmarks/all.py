@@ -319,6 +319,23 @@ def pin_protocol_s3_matrix(path):
     }
 
 
+def check_retained_readers(rows, counts):
+    sessions = [row for row in rows if row.get("scenario") != "reopen"]
+    expected = {(owner, fanout, gc) for owner in ("durable", "process") for fanout in (1, 32) for gc in (False, True)}
+    observed = {(row["ownership"], row["readers_per_session"], row["concurrent_gc"]) for row in sessions}
+    if len(sessions) != len(expected) or observed != expected or any(row["correctness"] != "passed" for row in sessions):
+        raise common.BenchmarkError("retained readers must pass all eight ownership/fanout/GC cases")
+
+    reopens = [row for row in rows if row.get("scenario") == "reopen"]
+    cases = [(count, initialized) for count in counts for initialized in (False, True)]
+    if [(row["publications"], row["ledger_initialized"]) for row in reopens] != cases:
+        raise common.BenchmarkError("reopen must measure both ledger states for every publication count")
+    for row in reopens:
+        if (row["correctness"] != "passed" or row["packs"] < row["publications"]
+                or row["repository_open_seconds"] < 0 or row["first_reader_seconds"] < 0):
+            raise common.BenchmarkError("reopen failed validation")
+
+
 def collect_criterion(output, criterion_home):
     # Match executed IDs so an imported Criterion directory cannot silently
     # contribute stale cases from an older benchmark binary.
@@ -492,17 +509,19 @@ def main(argv=None):
                 save(output / "root-prefix.json", {"schema_version": 1, "samples": samples})
                 continue
             if suite == "retained-readers":
-                environment = {**run_environment, "CASITA_BENCH_RETAINED_ITERATIONS": "3" if args.profile == "smoke" else "30"}
+                entry = next(entry for entry in entries if entry["id"] == suite)
+                counts = entry["reopen_publications"][args.profile]
+                environment = {**run_environment,
+                               "CASITA_BENCH_REOPEN_PUBLICATIONS": ",".join(map(str, counts)),
+                               "CASITA_BENCH_RETAINED_ITERATIONS": "3" if args.profile == "smoke" else "30"}
                 runs, samples = [], []
                 for repetition in range(args.repetitions):
                     log = output / f"retained-readers-{repetition}.log"
                     run = execute([str(binary_dir / "retained_readers")], log, args.timeout, environment)
                     runs.append(run)
                     rows = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
-                    expected = {(owner, fanout, gc) for owner in ("durable", "process") for fanout in (1, 32) for gc in (False, True)}
-                    observed = {(row["ownership"], row["readers_per_session"], row["concurrent_gc"]) for row in rows}
-                    if run["status"] == "passed" and (len(rows) != 8 or observed != expected or any(row["correctness"] != "passed" for row in rows)):
-                        raise common.BenchmarkError("retained readers must pass all eight ownership/fanout/GC cases")
+                    if run["status"] == "passed":
+                        check_retained_readers(rows, counts)
                     samples.extend({**row, "repetition": repetition} for row in rows)
                 record.update(status="passed" if all(run["status"] == "passed" for run in runs) else "failed", runs=runs)
                 save(output / "retained-readers.json", {"schema_version": 1, "samples": samples})
