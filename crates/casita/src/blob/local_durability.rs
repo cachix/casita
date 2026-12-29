@@ -711,7 +711,7 @@ fn sync_directory_chains(
         #[cfg(test)]
         let shard = is_index_shard(&directory)
             .then(|| crate::repository::time_payload_phase("bao_shard_directory_sync"));
-        File::open(&directory)?.sync_all()?;
+        crate::directory_sync::DirectorySync::open(&directory)?.sync()?;
         #[cfg(test)]
         drop(shard);
         #[cfg(test)]
@@ -862,6 +862,21 @@ mod tests {
             let file = fs.path_to_filesystem(&path).unwrap();
             assert_eq!(std::fs::read(file).unwrap(), bytes);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_sync_rejects_files_and_propagates_sync_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        File::create(&file).unwrap();
+        let error = sync_directory_chain(temp.path(), &file).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+
+        crate::directory_sync::fail_next_sync(temp.path());
+        let error = sync_directory_chain(temp.path(), temp.path()).unwrap_err();
+        assert_eq!(error.to_string(), "injected directory sync failure");
+        sync_directory_chain(temp.path(), temp.path()).unwrap();
     }
 
     #[cfg(unix)]

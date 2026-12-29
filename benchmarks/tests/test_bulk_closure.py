@@ -1,7 +1,9 @@
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from benchmarks import all as runner
 from benchmarks.suites import bulk_closure as bulk
@@ -26,16 +28,16 @@ class BulkClosureTests(unittest.TestCase):
             self.assertEqual(bulk.SHARD_LENGTHS[f"shards-64-32-{length}"], length)
 
     def test_index_shards_require_all_file_and_directory_syncs(self):
-        def parse(dirs, files=32, external=False, **overrides):
+        def parse(dirs, files=32, baseline=False, **overrides):
             metrics = dict(wall_ns=1, bao_index_put_calls=files, catalog_file_sync_calls=files,
                            bao_shard_file_sync_calls=files, bao_index_ancestors_calls=1,
                            bao_shard_write_bytes=files * 1024,
                            bao_shard_directory_sync_calls=dirs, catalog_directory_sync_calls=dirs + 3)
             metrics.update(overrides)
             return bulk.parse("bulk " + json.dumps(metrics) + "\ntest result: ok. 1 passed;",
-                              f"shards-{files}-{min(16, files - 1)}", files, external_probe=external)
+                              f"shards-{files}-{min(16, files - 1)}", files, baseline=baseline)
 
-        parse(32, external=True)
+        parse(32, baseline=True)
         parse(16)
         parse(16, files=16)
         parse(16, files=17)
@@ -50,6 +52,30 @@ class BulkClosureTests(unittest.TestCase):
                     "bao_index_ancestors_calls", "catalog_directory_sync_calls", "bao_shard_write_bytes"):
             with self.assertRaises(BenchmarkError):
                 parse(16, **{key: 0})
+
+    @unittest.skipUnless(os.name == "posix", "shard probes require Unix")
+    def test_prebuilt_candidate_requires_grouped_directory_syncs(self):
+        # A legacy probe syncs each file's parent, even for one shared shard.
+        def legacy_probe(command, stdout, stderr):
+            metrics = dict(wall_ns=1, bao_index_put_calls=32, catalog_file_sync_calls=32,
+                           bao_shard_file_sync_calls=32, bao_index_ancestors_calls=1,
+                           bao_shard_write_bytes=32 * 1024, bao_shard_directory_sync_calls=32,
+                           catalog_directory_sync_calls=35)
+            stdout.write_text("bulk " + json.dumps(metrics) + "\ntest result: ok. 1 passed;")
+            return {}
+
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(bulk.common, "environment_metadata", return_value={}),
+              mock.patch.object(bulk.common, "measured_command", side_effect=legacy_probe) as probe):
+            args = ["--probe-binary", __file__, "--case", "shards-32-1",
+                    "--output", str(Path(directory) / "results.json")]
+            with self.assertRaisesRegex(BenchmarkError, "unexpected shard durability"):
+                bulk.main(args)
+            probe.reset_mock()
+            with self.assertRaisesRegex(BenchmarkError, "unexpected shard durability"):
+                bulk.main([*args, "--baseline-binary", __file__])
+            # The first repetition accepts the legacy baseline, then rejects the candidate.
+            self.assertEqual(probe.call_count, 2)
 
     def test_file_worker_control_requires_the_chosen_limit_and_complete_io(self):
         metrics = dict(bao_shard_workers_8_calls=1, bao_index_put_calls=17, bao_shard_write_bytes=17000,
@@ -113,7 +139,7 @@ class BulkClosureTests(unittest.TestCase):
 
         def parse(**changes):
             output = "bulk " + json.dumps({**metrics, **changes}) + "\ntest result: ok. 1 passed;"
-            return bulk.parse(output, case, 256, external_probe=True)
+            return bulk.parse(output, case, 256, baseline=True)
 
         bulk.file_work(parse(), case, 16)
         parse(fd_initial=10, fd_peak_sampled=10)

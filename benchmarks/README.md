@@ -512,8 +512,11 @@ On Unix, [index shard durability](reports/2026-12-28-bulk-publication/README.md#
 cases `shards-N-D` publish N distinct 1 KiB files across D shard directories
 in a fresh local store. They exercise the same bounded file writer as Bao,
 with no index planning or catalog updates. They count file, shard and
-ancestor syncs and verify every file after timing. Standard cases straddle
-the 16 concurrent directory jobs and the 256 possible shards. Compare them with
+ancestor syncs and verify every file after timing. Batches over 16 files
+must sync each distinct shard once, including when using `--probe-binary`.
+Only an explicit `--baseline-binary` may report the older per-file behavior.
+Standard cases straddle the 16 concurrent directory jobs and the 256
+possible shards. Compare them with
 actual index edits and compactions on the same filesystem. Set `TMPDIR`
 to select the volume. Sync times sum across workers and can exceed wall time.
 

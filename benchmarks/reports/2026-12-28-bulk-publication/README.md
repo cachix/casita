@@ -41,10 +41,11 @@ which can execute multiple SQL statements. Bytes count logical payload reads.
 ### Reproducing the lookup counts
 
 The current `--compare-per-root` control turns off shared read-ahead while
-retaining subsequent improvements to both paths. In particular, both now
-skip the witness lookup for a frontier consisting entirely of intrinsically
-complete blob records. The control therefore makes 1,600 calls for this
-fixture, down from the original 2,000. The shared path still makes 14.
+retaining subsequent improvements to both paths. Both skip a separate
+witness lookup when every record in a frontier proves its own completeness.
+Turso still checks each stored witness flag in the record batch query.
+The control therefore makes 1,600 calls for this fixture, down from the
+original 2,000. The shared path still makes 14.
 
 ```sh
 benchmark run bulk-closure --backend local --case cold-distinct-verified \

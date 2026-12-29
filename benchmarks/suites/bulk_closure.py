@@ -171,7 +171,7 @@ def check_writers(data, case, writers):
         raise common.BenchmarkError(f"expanded file budget with a low descriptor limit for {case}")
 
 
-def parse(output, case, size, *, external_probe=False):
+def parse(output, case, size, *, baseline=False):
     rows = [json.loads(row.partition("bulk ")[2]) for row in output.splitlines() if "bulk " in row]
     if len(rows) != 1 or "test result: ok. 1 passed;" not in output:
         raise common.BenchmarkError("expected exactly one passing bulk publication test")
@@ -183,10 +183,11 @@ def parse(output, case, size, *, external_probe=False):
         batch, parents = SHARDS[shape]
         files, dirs = writers * batch, writers * parents
         synced = data.get("bao_shard_directory_sync_calls")
-        # External comparison probes can sync per file or per distinct shard.
-        expected = (dirs, files) if external_probe and case not in WRITERS else (files if batch <= 16 else dirs,)
+        # Only an explicit legacy baseline may sync per file on large batches.
+        legacy = baseline and case not in WRITERS
+        expected = (dirs, files) if legacy else (files if batch <= 16 else dirs,)
         expected_bytes = files * SHARD_LENGTHS.get(shape, 1024)
-        check_bytes = case in WRITERS or not external_probe or "bao_shard_write_bytes" in data
+        check_bytes = not legacy or "bao_shard_write_bytes" in data
         if (size != files or not data.get("wall_ns")
                 or (check_bytes and data.get("bao_shard_write_bytes") != expected_bytes)
                 or data.get("bao_index_put_calls") != files
@@ -363,9 +364,8 @@ def main(argv=None):
                         command = ["prlimit", f"--nofile={NOFILE[case]}:", "--", *command]
                     stats = common.measured_command(common.CommandSpec([command], work, env),
                                                     work / "stdout", work / "stderr")
-                    metrics = parse((work / "stdout").read_text(), case, size,
-                                    external_probe=args.probe_binary is not None or variant == "baseline")
-                    if args.compare_point_links or (variant == "candidate" and not args.baseline_binary):
+                    metrics = parse((work / "stdout").read_text(), case, size, baseline=variant == "baseline")
+                    if variant in ("candidate", "points"):
                         check_link_control(metrics, variant, case, not args.skip_walk_timers)
                     if shape in SHARDS:
                         work_done = {key: metrics[key] for key in ("bao_index_put_calls", "bao_shard_file_sync_calls")}
