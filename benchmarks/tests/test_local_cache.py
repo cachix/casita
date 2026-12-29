@@ -23,6 +23,25 @@ class LocalCacheTests(unittest.TestCase):
         for width in (15, 16, 17, 31, 32, 33, 63, 64, 65, 66):
             self.assertIn(("cache", 2150, 0, width), workloads)
 
+    def test_lookup_shapes_check_hits_and_returned_rows(self):
+        for profile in ("smoke", "standard"):
+            self.assertIn(("lookup", 2048, 768, 1), suite.cases(profile))
+        samples = [
+            dict(operation=shape + "-" + workload, width=width, statements=2048 // width,
+                 hits=hits, returned=2048 if shape == "left" else hits)
+            for width in (16, 32, 64)
+            for shape in ("left", "cross", "union")
+            for workload, hits in (("hit", 2048), ("mixed", 1024), ("miss", 0))
+        ]
+        result = {"correctness": "passed", "samples": samples}
+        with self.assertRaises(BenchmarkError):
+            suite.check("lookup", 2048, result)
+        result["transactions"] = [dict(cached=flag, transactions=2048) for flag in (True, False)]
+        suite.check("lookup", 2048, result)
+        samples[-1]["returned"] = 2048
+        with self.assertRaises(BenchmarkError):
+            suite.check("lookup", 2048, result)
+
     def test_ordered_population_matrix(self):
         smoke = list(suite.cases("smoke"))
         standard = list(suite.cases("standard"))

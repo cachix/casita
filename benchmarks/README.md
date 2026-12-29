@@ -51,6 +51,13 @@ layout case repeats the cache workload and copies its survivors after trim. The 
 case isolates Turso preparation, execution and commit at eight widths, and
 tests checkpoints from 999 through 1002 frames.
 
+The `lookup,2048,768,1` case compares indexed outer joins, indexed cross joins
+and `UNION ALL` for batches of 16, 32 and 64 keys. It checks query plans,
+ordinals, returned bytes and row counts at 0%, 50% and 100% hit rates. A
+separate control in the same case measures prepared transaction statements on a
+query-only connection. See the [Turso read CPU report](reports/2026-12-28-turso-cpu/README.md)
+for the repository comparison and reproduction commands.
+
 The `planned` case uses `experimental::cache_population_batches` for the
 initial population only. The `planned-all` case also plans both full
 replacements, keeping the incremental edit in the original order. Compare

@@ -1,5 +1,6 @@
 //! Isolate Turso execution from Casita admission, locking and scheduling.
 //! Uses its own disposable databases. Never attach to a live repository.
+pub mod lookup;
 use serde_json::{Value as Json, json};
 use std::time::Instant;
 use turso::{Builder, Connection, Value};

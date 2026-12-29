@@ -138,6 +138,9 @@ pub(super) async fn apply_cache(
     Ok(changed)
 }
 
+// Keep wanted as the outer loop, seeking the composite index once per key.
+// The output already defaults to None. Only hits need to cross the driver
+// boundary, and NULL padding cannot match a record's non-null key.
 static LOOKUP: LazyLock<String> = LazyLock::new(|| {
     let values = (0..WIDTH)
         .map(|i| format!("({i},?{})", i + 2))
@@ -145,8 +148,8 @@ static LOOKUP: LazyLock<String> = LazyLock::new(|| {
         .join(",");
     format!(
         "WITH wanted(pos,k) AS (VALUES {values}) \
-        SELECT pos,value FROM wanted LEFT JOIN metadata_records \
-        ON namespace=?1 AND key=k"
+        SELECT pos,value FROM wanted CROSS JOIN metadata_records \
+        WHERE namespace=?1 AND key=k"
     )
 });
 
@@ -165,16 +168,44 @@ pub(super) async fn read(
         let mut rows = statement.query(args).await?;
         while let Some(row) = rows.next().await? {
             let ordinal = row.get::<i64>(0)? as usize;
-            if let Some(value) = row.get::<Option<Vec<u8>>>(1)? {
-                bytes += value.len();
-                if bytes > records::MAX_BATCH_BYTES {
-                    return Err(records::invalid(
-                        "metadata get result exceeds 16 MiB; split the batch",
-                    ));
-                }
-                out[ordinal] = Some(value.into());
+            let value = row.get::<Vec<u8>>(1)?;
+            bytes += value.len();
+            if bytes > records::MAX_BATCH_BYTES {
+                return Err(records::invalid(
+                    "metadata get result exceeds 16 MiB; split the batch",
+                ));
             }
+            out[ordinal] = Some(value.into());
         }
     }
     Ok(result)
+}
+
+#[tokio::test]
+async fn metadata_lookup_uses_both_columns_of_the_primary_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = super::TursoMetadataStore::open(dir.path().join("plans.sqlite"))
+        .await
+        .unwrap();
+    store
+        .db
+        .write(|connection| {
+            Box::pin(async move {
+                let sql = format!("EXPLAIN QUERY PLAN {}", &*LOOKUP);
+                let mut rows = connection.query(sql, vec![Value::Null; WIDTH + 1]).await?;
+                let mut details = Vec::new();
+                while let Some(row) = rows.next().await? {
+                    details.push(row.get::<String>(3)?);
+                }
+                assert!(
+                    details.iter().any(|d| d.contains("SEARCH metadata_records")
+                        && d.contains("namespace=? AND key=?"))
+                        && !details.iter().any(|d| d.contains("SCAN metadata_records")),
+                    "{details:?}"
+                );
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
 }
