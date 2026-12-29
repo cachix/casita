@@ -35,3 +35,7 @@ if [[ $# -ge 4 ]]; then
     sample checkpoint-pressure --case "$model" --repetitions 4 --pressure
     sample checkpoint-held --case held,10000,0,256 --repetitions 2
 fi
+# Run separately when background CPU load is low on the same host.
+baseline=$1
+candidate=$2
+sample lower-load --case "$model" --case cache,2150,0,1536 --repetitions 10

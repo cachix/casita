@@ -11,9 +11,8 @@ database checkpoint.
 Each cell gives baseline / candidate medians in milliseconds per pass of
 2,150 mixed records, with up to 22 records per commit. The first ten
 alternating pairs ran at one-minute load 46.5 to 52.5, the next ten at
-25.1 to 26.9. Four pairs with an additional sync writer ran at 44.0 to
-49.4. The machine was busy throughout. Neither set without the extra
-writer represents isolated storage.
+25.1 to 26.9. Ten more ran at 8.5 to 9.5. Four pairs with an additional
+sync writer ran at 44.0 to 49.4. All groups shared the filesystem.
 
 | Run | Values | Process CPU | Wall | Commit p95 | Commit p99 |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -21,12 +20,16 @@ writer represents isolated storage.
 | Initial | Changed | 430 / 395 | 2024 / 1708 | 34.3 / 36.7 | 86.8 / 79.1 |
 | Repeat | Same | 248 / 219 | 954 / 1008 | 18.2 / 17.2 | 30.4 / 41.0 |
 | Repeat | Changed | 403 / 375 | 1344 / 1118 | 23.3 / 21.7 | 56.8 / 62.5 |
+| Lower CPU load | Same | 170 / 160 | 546 / 533 | 8.0 / 10.7 | 15.0 / 16.3 |
+| Lower CPU load | Changed | 274 / 262 | 638 / 630 | 11.5 / 11.9 | 26.1 / 26.4 |
 | Added pressure | Same | 279 / 236 | 1535 / 1636 | 29.3 / 28.8 | 45.4 / 50.3 |
 | Added pressure | Changed | 405 / 381 | 2051 / 1777 | 34.7 / 38.0 | 91.7 / 81.9 |
 
 The two passes including their final flushes took 3,560 / 3,294 ms
-initially and 2,373 / 2,248 ms in the repeat. CPU fell more consistently
-than elapsed time. Two instrumented pairs counted 706,647 / 374,045
+initially, 2,373 / 2,248 ms in the repeat and 1,209 / 1,186 ms at lower
+CPU load. Each lower-load pass used less CPU in nine pairs and less
+wall time in seven. The p95 and p99 rose for both passes in that group.
+Two instrumented pairs counted 706,647 / 374,045
 allocation calls and 223 / 153 MB allocated across the entire process.
 Median peak RSS in the initial uninstrumented group was 34.7 / 34.5 MiB.
 The WAL peaks and sync counts matched in the two traced pairs. A
@@ -35,7 +38,8 @@ candidate commits also took over 2.8 seconds in a single WAL sync.
 
 For the evaluator fixture only the final 22-record edit changes paths.
 Median edit CPU was 4.32 / 3.94 ms in six pairs and 4.13 / 4.18 ms in
-ten more. The initial 1,536 and 614-record commits still took two WAL
+ten more. At lower CPU load it was 2.67 / 2.60 ms. The initial 1,536
+and 614-record commits still took two WAL
 syncs. Bulk costs varied even on the unchanged code path. In the repeat,
 CPU for initial publication was 47.6 / 48.5 ms, identical replacements
 33.4 / 41.2 ms and changed replacements 45.8 / 48.3 ms. No end-to-end
@@ -127,7 +131,7 @@ charged to the process. WAL sizes are sampled file lengths, which can
 include reused space. Tracing and glibc allocation instrumentation run
 separately. The added pressure case syncs a private 1 MiB file in a loop.
 
-[Raw samples](raw.json.gz) include 194 runs with artifact hashes, load,
+[Raw samples](raw.json.gz) include 234 runs with artifact hashes, load,
 operation times and sync traces for the instrumented groups. The host
 name is omitted. The harness records the
 Rust version on its PATH, which was 1.97.1 during the initial runs. The
