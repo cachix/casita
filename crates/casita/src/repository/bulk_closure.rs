@@ -418,14 +418,14 @@ async fn project(session: &Writer<'_>, group: usize) -> Vec<(RootName, ObjectKey
     }
     let mut batch = RootBatch::new();
     for (name, target) in &roots {
-        batch
-            .expect(name.clone(), None)
-            .set_with_retention(name.clone(), target.clone(), RootRetention::Evictable);
+        batch.expect(name.clone(), None).set_with_retention(
+            name.clone(),
+            target.clone(),
+            RootRetention::Evictable,
+        );
     }
-    let ConditionalPublishResult::Committed(commit) = session
-        .publish_root_batch(pending, batch)
-        .await
-        .unwrap()
+    let ConditionalPublishResult::Committed(commit) =
+        session.publish_root_batch(pending, batch).await.unwrap()
     else {
         panic!("unexpected conflict")
     };

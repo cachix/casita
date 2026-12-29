@@ -38,6 +38,27 @@ which can execute multiple SQL statements. Bytes count logical payload reads.
 | State commit | 26.03 | 19.81 |
 | Peak RSS in MiB | 32.96 | 33.02 |
 
+### Reproducing the lookup counts
+
+The current `--compare-per-root` control turns off shared read-ahead while
+retaining subsequent improvements to both paths. In particular, both now
+skip the witness lookup for a frontier consisting entirely of intrinsically
+complete blob records. The control therefore makes 1,600 calls for this
+fixture, down from the original 2,000. The shared path still makes 14.
+
+```sh
+benchmark run bulk-closure --backend local --case cold-distinct-verified \
+  --roots 400 --compare-per-root --repetitions 3 --output /tmp/closure-400.json
+```
+
+A debug run after the port confirmed 800 record batches, 400 point reads
+and 400 witness lookups for the control. The shared path made seven record
+batches and seven witness lookups. Each variant submitted 400 witnesses,
+checked 400 formats and read 25,890 bytes. The release timings in this
+report predate that check.
+
+### Other workloads
+
 On the host filesystem, median publication fell from 689.8 to 306.3 ms.
 Payload preparation then took 116.0 ms and state commit took 46.1 ms.
 In memory, publication fell from 59.2 to 45.0 ms. With four concurrent
