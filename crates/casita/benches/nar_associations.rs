@@ -341,5 +341,120 @@ fn associations(c: &mut Criterion) {
     });
     group.finish();
 }
-criterion_group!(benches, associations, generation, partial);
+
+#[cfg(unix)]
+fn cpu_ns() -> u64 {
+    use rustix::time::{ClockId, clock_gettime};
+    let now = clock_gettime(ClockId::ProcessCPUTime);
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+}
+
+// A changed file, a warm association and a cold repository are distinct.
+fn filesystem_files(c: &mut Criterion) {
+    let profile = std::env::var_os("CASITA_PROFILE_FILES").is_some();
+    let trace = std::env::var_os("CASITA_TRACE_FILES").is_some();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut group = c.benchmark_group("nar_filesystem_files");
+    group
+        .sample_size(12)
+        .warm_up_time(Duration::from_millis(150))
+        .measurement_time(Duration::from_secs(1));
+    for (backend, warm, size) in [
+        ("local", false, 1536),
+        ("local", true, 1536),
+        ("local", false, 42001),
+        ("local", false, 1 << 20),
+        ("memory", false, 1536),
+        ("memory", false, 65535),
+        ("memory", false, 65536),
+        ("memory", false, 65537),
+        ("memory", false, 1 << 20),
+    ] {
+        let variant = if warm { "warm" } else { "changed" };
+        let label = format!("{backend}-{variant}");
+        group.bench_function(BenchmarkId::new(&label, size), |b| {
+            b.iter_custom(|count| {
+                runtime.block_on(async {
+                    let source = tempfile::tempdir().unwrap();
+                    let path = source.path().join("object");
+                    let data = tempfile::tempdir().unwrap();
+                    let repo = if backend == "local" {
+                        Repository::local(data.path()).await.unwrap()
+                    } else {
+                        Repository::memory().unwrap()
+                    };
+                    let mut contents = vec![0; size];
+                    blake3::Hasher::new().finalize_xof().fill(&mut contents);
+                    std::fs::write(&path, &contents).unwrap();
+                    drop(repo.import(FilesystemNarImport::new(&path)).await.unwrap());
+                    let mut elapsed = Duration::ZERO;
+                    let mut verification = Duration::ZERO;
+                    #[cfg(unix)]
+                    let mut cpu = 0;
+                    let mut passes = 0;
+                    let mut payload = 0;
+                    for i in 1..=count {
+                        if !warm {
+                            contents[..8].copy_from_slice(&i.to_le_bytes());
+                            std::fs::write(&path, &contents).unwrap();
+                        }
+                        let expected = nix_archive::nar::hash_regular(&contents, false);
+                        if trace {
+                            eprintln!("FILES_BEGIN {label} {size}");
+                        }
+                        #[cfg(unix)]
+                        let cpu_start = profile.then(cpu_ns);
+                        let start = Instant::now();
+                        let report = repo.import(FilesystemNarImport::new(&path)).await.unwrap();
+                        elapsed += start.elapsed();
+                        #[cfg(unix)]
+                        if let Some(start) = cpu_start {
+                            cpu += cpu_ns() - start;
+                        }
+                        if trace {
+                            eprintln!("FILES_END");
+                        }
+                        let stats = report.stats();
+                        verification += stats.verification_time;
+                        passes += stats.encoding_passes;
+                        payload += stats.hash_payload_bytes;
+                        assert_eq!(report.nar_size(), expected.size);
+                        assert_eq!(report.nar_sha256(), expected.sha256);
+                        assert_eq!(stats.association_hit, warm);
+                        assert_eq!(stats.hash_payload_bytes, if warm { 0 } else { size as u64 });
+                        if i == count {
+                            let audit = scrub_nar(
+                                report.reader(),
+                                report.root(),
+                                &NarRequirements::default(),
+                            )
+                            .await
+                            .unwrap();
+                            assert_eq!(audit.nar_sha256(), expected.sha256);
+                            assert_eq!(audit.nar_size(), expected.size);
+                            assert_eq!(audit.stats().hash_payload_bytes, size as u64);
+                        }
+                    }
+                    if profile {
+                        #[cfg(not(unix))]
+                        let cpu = "unavailable";
+                        eprintln!(
+                            "FILES {label} {size} {count} {} {} {passes} {payload} {cpu}",
+                            elapsed.as_nanos(),
+                            verification.as_nanos()
+                        );
+                    }
+                    repo.flush().await.unwrap();
+                    elapsed
+                })
+            })
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, associations, generation, partial, filesystem_files);
 criterion_main!(benches);

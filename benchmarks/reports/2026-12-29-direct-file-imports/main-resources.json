@@ -1,0 +1,504 @@
+{
+  "base": [
+    {
+      "local-changed 1536": {
+        "allocations": 3906,
+        "allocatedBytes": 1939155,
+        "requests64KiB": 4,
+        "readBytes": 52198,
+        "writeBytes": 88083,
+        "syncs": 32,
+        "opens": 149
+      },
+      "local-warm 1536": {
+        "allocations": 2261,
+        "allocatedBytes": 1186366,
+        "requests64KiB": 2,
+        "readBytes": 46956,
+        "writeBytes": 52444,
+        "syncs": 17,
+        "opens": 129
+      },
+      "local-changed 42001": {
+        "allocations": 4334,
+        "allocatedBytes": 3222728,
+        "requests64KiB": 5,
+        "readBytes": 94251,
+        "writeBytes": 137544,
+        "syncs": 42,
+        "opens": 175
+      },
+      "local-changed 1048576": {
+        "allocations": 4923,
+        "allocatedBytes": 12399961,
+        "requests64KiB": 5,
+        "readBytes": 1105958,
+        "writeBytes": 632730,
+        "syncs": 48,
+        "opens": 198
+      },
+      "memory-changed 1536": {
+        "allocations": 258,
+        "allocatedBytes": 366208,
+        "requests64KiB": 4,
+        "readBytes": 1536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65535": {
+        "allocations": 270,
+        "allocatedBytes": 784532,
+        "requests64KiB": 4,
+        "readBytes": 65535,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65536": {
+        "allocations": 270,
+        "allocatedBytes": 784536,
+        "requests64KiB": 7,
+        "readBytes": 65536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65537": {
+        "allocations": 275,
+        "allocatedBytes": 916372,
+        "requests64KiB": 4,
+        "readBytes": 65537,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 1048576": {
+        "allocations": 341,
+        "allocatedBytes": 5122712,
+        "requests64KiB": 4,
+        "readBytes": 1048576,
+        "writeBytes": 128,
+        "syncs": 0,
+        "opens": 1
+      }
+    },
+    {
+      "local-changed 1536": {
+        "allocations": 3901,
+        "allocatedBytes": 2034379,
+        "requests64KiB": 4,
+        "readBytes": 52198,
+        "writeBytes": 88059,
+        "syncs": 32,
+        "opens": 149
+      },
+      "local-warm 1536": {
+        "allocations": 2261,
+        "allocatedBytes": 1186366,
+        "requests64KiB": 2,
+        "readBytes": 46956,
+        "writeBytes": 52436,
+        "syncs": 17,
+        "opens": 129
+      },
+      "local-changed 42001": {
+        "allocations": 4331,
+        "allocatedBytes": 3121200,
+        "requests64KiB": 5,
+        "readBytes": 94251,
+        "writeBytes": 137552,
+        "syncs": 42,
+        "opens": 175
+      },
+      "local-changed 1048576": {
+        "allocations": 4931,
+        "allocatedBytes": 12401847,
+        "requests64KiB": 5,
+        "readBytes": 1105544,
+        "writeBytes": 628490,
+        "syncs": 47,
+        "opens": 191
+      },
+      "memory-changed 1536": {
+        "allocations": 258,
+        "allocatedBytes": 366208,
+        "requests64KiB": 4,
+        "readBytes": 1536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65535": {
+        "allocations": 270,
+        "allocatedBytes": 784532,
+        "requests64KiB": 4,
+        "readBytes": 65535,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65536": {
+        "allocations": 270,
+        "allocatedBytes": 784536,
+        "requests64KiB": 7,
+        "readBytes": 65536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65537": {
+        "allocations": 275,
+        "allocatedBytes": 916372,
+        "requests64KiB": 4,
+        "readBytes": 65537,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 1048576": {
+        "allocations": 341,
+        "allocatedBytes": 5122712,
+        "requests64KiB": 4,
+        "readBytes": 1048576,
+        "writeBytes": 128,
+        "syncs": 0,
+        "opens": 1
+      }
+    },
+    {
+      "local-changed 1536": {
+        "allocations": 3900,
+        "allocatedBytes": 1842603,
+        "requests64KiB": 4,
+        "readBytes": 52198,
+        "writeBytes": 88059,
+        "syncs": 32,
+        "opens": 149
+      },
+      "local-warm 1536": {
+        "allocations": 2261,
+        "allocatedBytes": 1186366,
+        "requests64KiB": 2,
+        "readBytes": 46956,
+        "writeBytes": 52412,
+        "syncs": 17,
+        "opens": 129
+      },
+      "local-changed 42001": {
+        "allocations": 4330,
+        "allocatedBytes": 3121376,
+        "requests64KiB": 5,
+        "readBytes": 94251,
+        "writeBytes": 137544,
+        "syncs": 42,
+        "opens": 175
+      },
+      "local-changed 1048576": {
+        "allocations": 4936,
+        "allocatedBytes": 12407503,
+        "requests64KiB": 5,
+        "readBytes": 1105544,
+        "writeBytes": 628482,
+        "syncs": 47,
+        "opens": 191
+      },
+      "memory-changed 1536": {
+        "allocations": 258,
+        "allocatedBytes": 366208,
+        "requests64KiB": 4,
+        "readBytes": 1536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65535": {
+        "allocations": 270,
+        "allocatedBytes": 784532,
+        "requests64KiB": 4,
+        "readBytes": 65535,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65536": {
+        "allocations": 270,
+        "allocatedBytes": 784536,
+        "requests64KiB": 7,
+        "readBytes": 65536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65537": {
+        "allocations": 275,
+        "allocatedBytes": 916372,
+        "requests64KiB": 4,
+        "readBytes": 65537,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 1048576": {
+        "allocations": 341,
+        "allocatedBytes": 5122712,
+        "requests64KiB": 4,
+        "readBytes": 1048576,
+        "writeBytes": 96,
+        "syncs": 0,
+        "opens": 1
+      }
+    }
+  ],
+  "after": [
+    {
+      "local-changed 1536": {
+        "allocations": 3686,
+        "allocatedBytes": 1741301,
+        "requests64KiB": 2,
+        "readBytes": 44006,
+        "writeBytes": 79811,
+        "syncs": 31,
+        "opens": 149
+      },
+      "local-warm 1536": {
+        "allocations": 2253,
+        "allocatedBytes": 1185216,
+        "requests64KiB": 2,
+        "readBytes": 46956,
+        "writeBytes": 52420,
+        "syncs": 17,
+        "opens": 129
+      },
+      "local-changed 42001": {
+        "allocations": 4100,
+        "allocatedBytes": 2964101,
+        "requests64KiB": 3,
+        "readBytes": 86059,
+        "writeBytes": 129296,
+        "syncs": 41,
+        "opens": 175
+      },
+      "local-changed 1048576": {
+        "allocations": 4722,
+        "allocatedBytes": 11067281,
+        "requests64KiB": 4,
+        "readBytes": 1097766,
+        "writeBytes": 624490,
+        "syncs": 47,
+        "opens": 198
+      },
+      "memory-changed 1536": {
+        "allocations": 243,
+        "allocatedBytes": 232328,
+        "requests64KiB": 2,
+        "readBytes": 1536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65535": {
+        "allocations": 255,
+        "allocatedBytes": 714651,
+        "requests64KiB": 2,
+        "readBytes": 65535,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65536": {
+        "allocations": 255,
+        "allocatedBytes": 714656,
+        "requests64KiB": 6,
+        "readBytes": 65536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65537": {
+        "allocations": 260,
+        "allocatedBytes": 846492,
+        "requests64KiB": 3,
+        "readBytes": 65537,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 1048576": {
+        "allocations": 326,
+        "allocatedBytes": 5052832,
+        "requests64KiB": 3,
+        "readBytes": 1048576,
+        "writeBytes": 128,
+        "syncs": 0,
+        "opens": 1
+      }
+    },
+    {
+      "local-changed 1536": {
+        "allocations": 3669,
+        "allocatedBytes": 1711310,
+        "requests64KiB": 2,
+        "readBytes": 44006,
+        "writeBytes": 79819,
+        "syncs": 31,
+        "opens": 149
+      },
+      "local-warm 1536": {
+        "allocations": 2255,
+        "allocatedBytes": 1281248,
+        "requests64KiB": 2,
+        "readBytes": 46956,
+        "writeBytes": 52428,
+        "syncs": 17,
+        "opens": 128
+      },
+      "local-changed 42001": {
+        "allocations": 4100,
+        "allocatedBytes": 2964101,
+        "requests64KiB": 3,
+        "readBytes": 86059,
+        "writeBytes": 129320,
+        "syncs": 41,
+        "opens": 175
+      },
+      "local-changed 1048576": {
+        "allocations": 4701,
+        "allocatedBytes": 10970067,
+        "requests64KiB": 4,
+        "readBytes": 1097766,
+        "writeBytes": 624458,
+        "syncs": 47,
+        "opens": 198
+      },
+      "memory-changed 1536": {
+        "allocations": 243,
+        "allocatedBytes": 232328,
+        "requests64KiB": 2,
+        "readBytes": 1536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65535": {
+        "allocations": 255,
+        "allocatedBytes": 714651,
+        "requests64KiB": 2,
+        "readBytes": 65535,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65536": {
+        "allocations": 255,
+        "allocatedBytes": 714656,
+        "requests64KiB": 6,
+        "readBytes": 65536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65537": {
+        "allocations": 260,
+        "allocatedBytes": 846492,
+        "requests64KiB": 3,
+        "readBytes": 65537,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 1048576": {
+        "allocations": 326,
+        "allocatedBytes": 5052832,
+        "requests64KiB": 3,
+        "readBytes": 1048576,
+        "writeBytes": 128,
+        "syncs": 0,
+        "opens": 1
+      }
+    },
+    {
+      "local-changed 1536": {
+        "allocations": 3673,
+        "allocatedBytes": 1685415,
+        "requests64KiB": 2,
+        "readBytes": 44006,
+        "writeBytes": 79827,
+        "syncs": 31,
+        "opens": 149
+      },
+      "local-warm 1536": {
+        "allocations": 2255,
+        "allocatedBytes": 1185296,
+        "requests64KiB": 2,
+        "readBytes": 46956,
+        "writeBytes": 52420,
+        "syncs": 17,
+        "opens": 129
+      },
+      "local-changed 42001": {
+        "allocations": 4099,
+        "allocatedBytes": 2393008,
+        "requests64KiB": 3,
+        "readBytes": 86059,
+        "writeBytes": 129296,
+        "syncs": 41,
+        "opens": 175
+      },
+      "local-changed 1048576": {
+        "allocations": 4681,
+        "allocatedBytes": 10967472,
+        "requests64KiB": 4,
+        "readBytes": 1097766,
+        "writeBytes": 624490,
+        "syncs": 47,
+        "opens": 198
+      },
+      "memory-changed 1536": {
+        "allocations": 243,
+        "allocatedBytes": 232328,
+        "requests64KiB": 2,
+        "readBytes": 1536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65535": {
+        "allocations": 255,
+        "allocatedBytes": 714651,
+        "requests64KiB": 2,
+        "readBytes": 65535,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65536": {
+        "allocations": 255,
+        "allocatedBytes": 714656,
+        "requests64KiB": 6,
+        "readBytes": 65536,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 65537": {
+        "allocations": 260,
+        "allocatedBytes": 846492,
+        "requests64KiB": 3,
+        "readBytes": 65537,
+        "writeBytes": 80,
+        "syncs": 0,
+        "opens": 1
+      },
+      "memory-changed 1048576": {
+        "allocations": 326,
+        "allocatedBytes": 5052832,
+        "requests64KiB": 3,
+        "readBytes": 1048576,
+        "writeBytes": 128,
+        "syncs": 0,
+        "opens": 1
+      }
+    }
+  ]
+}

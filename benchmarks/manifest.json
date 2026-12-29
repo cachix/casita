@@ -2665,6 +2665,17 @@
           ],
           "included_in": "benchmark all --suites core-primitives"
         },
+        "nar-filesystem-files": {
+          "runner": "cargo bench -p casita --no-default-features --features native,experimental --bench nar_associations -- nar_filesystem_files",
+          "correctness_runner": "cargo bench -p casita --no-default-features --features native,experimental --bench nar_associations -- nar_filesystem_files --test",
+          "report": "benchmarks/reports/2026-12-29-direct-file-imports/README.md",
+          "local_changed_bytes": [1536, 42001, 1048576],
+          "local_warm_bytes": [1536],
+          "memory_changed_bytes": [1536, 65535, 65536, 65537, 1048576],
+          "metrics": ["wall time", "process CPU time on Unix", "verification time", "canonical encoding passes", "hash payload bytes"],
+          "correctness": ["canonical SHA-256 and size", "association hit only on warm input", "independent stored-content scrub"],
+          "included_in": "benchmark all --suites core-primitives"
+        },
         "nar-partial-hit": {
           "runner": "cargo bench --bench nar_associations -- nar_partial",
           "correctness_runner": "cargo bench --bench nar_associations -- nar_partial --test",

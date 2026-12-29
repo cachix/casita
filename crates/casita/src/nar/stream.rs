@@ -765,6 +765,75 @@ pub(crate) async fn read_directory(
     .await
     .map_err(NarError::storage)
 }
+// A standalone regular file has only one variable-length field. Let
+// nix-archive supply both immutable frames once, including the executable
+// marker. An empty contents string ends in its u64 length followed by the
+// closing ")" token (u64 length and eight aligned bytes).
+struct FileFrame {
+    prefix: Sha256,
+    overhead: u64,
+    end: [u8; 16],
+}
+
+impl FileFrame {
+    fn new(executable: bool) -> Option<Self> {
+        let mut empty = Vec::new();
+        nix_archive::nar::encode_regular(&mut empty, &[], executable).ok()?;
+        let (header, end) = empty.split_last_chunk::<16>()?;
+        let prefix = header.strip_suffix(&0u64.to_le_bytes())?;
+        Some(Self {
+            prefix: Sha256::new_with_prefix(prefix),
+            overhead: empty.len() as u64,
+            end: *end,
+        })
+    }
+
+    fn get(executable: bool) -> Option<&'static Self> {
+        use std::sync::LazyLock;
+        static FRAMES: LazyLock<[Option<FileFrame>; 2]> =
+            LazyLock::new(|| [false, true].map(FileFrame::new));
+        FRAMES[usize::from(executable)].as_ref()
+    }
+}
+
+// Always consume the stored representation through authenticated EOF.
+// In particular, a duplicate import may have reused a pre-existing blob.
+async fn read_file(
+    reader: &RetainedReader,
+    digest: crate::BlobId,
+    size: u64,
+    mut consume: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<(), NarError> {
+    let mut payload = reader
+        .open_verified(&ObjectKey::blob(digest))
+        .await?
+        .ok_or_else(|| {
+            NarError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing file",
+            ))
+        })?;
+    if payload.record().payload_size() != size {
+        return Err(NarError::invalid("file size mismatch"));
+    }
+    let mut buffer = vec![0; size.clamp(1, BUFFER as u64) as usize];
+    let mut remaining = size;
+    loop {
+        let n = payload.read(&mut buffer).await?;
+        if n == 0 {
+            break;
+        }
+        remaining = remaining
+            .checked_sub(n as u64)
+            .ok_or_else(|| NarError::invalid("file length mismatch"))?;
+        consume(&buffer[..n])?;
+    }
+    if remaining != 0 {
+        return Err(NarError::invalid("file length mismatch"));
+    }
+    Ok(())
+}
+
 struct Encoder<'a> {
     reader: &'a RetainedReader,
     request: &'a NarRequirements,
@@ -807,37 +876,16 @@ impl Encoder<'_> {
                             .map_err(archive_error)?;
                         let mut git = git_hashers(self.request, size);
                         let mut flat = flat_hashers(self.request, frames.is_empty());
-                        let mut payload = self
-                            .reader
-                            .open_verified(&ObjectKey::blob(digest))
-                            .await?
-                            .ok_or_else(|| {
-                                NarError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::NotFound,
-                                    "missing file",
-                                ))
-                            })?;
-                        if payload.record().payload_size() != size {
-                            return Err(NarError::invalid("file size mismatch"));
-                        }
-                        let mut buffer = vec![0; BUFFER];
-                        let mut read = 0;
-                        loop {
-                            let n = payload.read(&mut buffer).await?;
-                            if n == 0 {
-                                break;
-                            }
-                            read += n as u64;
-                            update(&mut git, &buffer[..n]);
-                            update(&mut flat, &buffer[..n]);
+                        read_file(self.reader, digest, size, |bytes| {
+                            update(&mut git, bytes);
+                            update(&mut flat, bytes);
                             if let Some(output) = &mut output {
-                                std::io::Write::write_all(output, &buffer[..n])?;
+                                std::io::Write::write_all(output, bytes)?;
                             }
-                        }
-                        if read != size {
-                            return Err(NarError::invalid("file length mismatch"));
-                        }
-                        self.payload_bytes += read;
+                            Ok(())
+                        })
+                        .await?;
+                        self.payload_bytes += size;
                         if let Some(output) = output {
                             output.finish().map_err(archive_error)?;
                         }
@@ -899,6 +947,41 @@ pub(super) async fn measure_tree(
     old: Option<&Facts>,
     scrub: bool,
 ) -> Result<(Facts, NarVerificationStats), NarError> {
+    if !scrub
+        && old.is_none()
+        && request.hashes.is_empty()
+        && request.needles.is_empty()
+        && let Node::File {
+            digest,
+            size,
+            executable,
+        } = *root
+        && let Some(frame) = FileFrame::get(executable)
+    {
+        let padding = size.wrapping_neg() & 7;
+        let nar_size = size
+            .checked_add(frame.overhead + padding)
+            .ok_or_else(|| NarError::invalid("NAR size overflow"))?;
+        let mut hash = frame.prefix.clone();
+        hash.update(size.to_le_bytes());
+        read_file(reader, digest, size, |bytes| {
+            hash.update(bytes);
+            Ok(())
+        })
+        .await?;
+        hash.update(&[0; 7][..padding as usize]);
+        hash.update(frame.end);
+        return Ok((
+            Facts {
+                size: nar_size,
+                values: BTreeMap::from([(vec![0, 2], hash.finalize().to_vec())]),
+            },
+            NarVerificationStats {
+                hash_payload_bytes: size,
+                ..Default::default()
+            },
+        ));
+    }
     let encode = scrub
         || old.is_none()
         || !request.needles.is_empty()
