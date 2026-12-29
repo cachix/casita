@@ -14,7 +14,7 @@ from benchmarks import storage
 from benchmarks.suites import repository as common
 from benchmarks.suites.native_probes import PROBES as NATIVE_PROBES
 
-LIBRARY_PROBES = {*NATIVE_PROBES, "s3-catalog-index"}
+LIBRARY_PROBES = {*NATIVE_PROBES, "bulk-closure", "s3-catalog-index"}
 
 CORE_BENCHES = ("write_path", "hash_inputs", "tar_import", "tar_scaling", "filesystem_import", "dedup", "repairing", "optimization", "metadata_verification", "retention_set", "compression_handoff", "git_fetch_fairness", "verified_io", "overwrite_pages", "manifest_reads", "verified_manifest_reads", "nar_associations", "nar_import", "bao_packing", "cdcs", "sliced_transfer")
 
@@ -155,6 +155,7 @@ SMOKE = {
     "s3wal-staging": [],
     "s3wal-recovered-append": [],
     "s3wal-publication-checkpoints": ["--checkpoint-corpora", "512,8192"],
+    "bulk-closure": ["--profile", "smoke"],
     "concurrent-publication": ["--depth", "8", "--files", "4"],
     "casitar": ["--profile", "smoke"],
     "file-publication": [],
@@ -265,6 +266,11 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
     arguments = list(SMOKE.get(identifier, [])) if profile == "smoke" else []
     if identifier == "s3-fragmentation" and profile == "standard":
         arguments += ["--include-small-buffer-control"]
+    if identifier == "bulk-closure":
+        arguments += ["--compare-serial-inventory"]
+        if os.name == "posix":
+            limits = ["16"] if profile == "smoke" else ["1", "4", "8", "16", "32"]
+            arguments += ["--compare-file-workers", *limits]
     if identifier == "fsck":
         arguments += ["--seed-probe", str(binary_dir / "casita-lib-test")]
     if identifier in LIBRARY_PROBES:

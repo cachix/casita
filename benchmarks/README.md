@@ -376,6 +376,223 @@ cache hits and `shard_gets` counts physical storage GET requests.
 Run all four with
 `benchmark all --suites s3wal-publication-checkpoints,s3wal-checkpoint-traversal,s3wal-checkpoint-memory,s3wal-checkpoint-replay`.
 
+## Bulk closure publication
+
+`benchmark run bulk-closure --compare-per-root --repetitions 3 --output /tmp/bulk.json`
+alternates per-root lookups and shared metadata pages in the same release
+test binary. Each sample starts a new process. Use `--probe-binary` for an
+existing Casita library test executable or `--baseline-binary` to compare a
+second instrumented build. The suite also runs in `benchmark all --suites
+bulk-closure --profile smoke --output /tmp/bulk-all`.
+
+The standard matrix crosses memory and local repositories, distinct and
+shared children, newly staged and previously published files, and cold and
+populated repositories. Cold starts empty before child preparation. Populated
+adds 512 unrelated published envelopes. Both use a fresh repository per run.
+Filter with `--backend local --case cold-distinct-verified --roots 16 400 512 528`.
+The 513 and 528 cases start a second publication after 512 envelopes. Every
+root must have a witness and audit to two objects. The smoke profile covers
+15, 16 and 17 envelopes, four writers racing a reader and GC, and the two
+shared directory cases on either side of the metadata page limit.
+
+`shared-fanout-254` and `shared-fanout-255` publish two distinct directories
+over the same previously published files. The two parents leave space for
+254 children in the verifier's 256-record page. The full matrix also covers
+253, 256, 257, 284, 285, 511, 512 and 513 children. At 284 and 285 children
+each directory encodes to 16,370 and 16,428 bytes respectively, crossing
+the first 16 KiB Bao block. Each parent must have a witness
+and audit to the expected number of distinct objects. Use
+`--compare-point-links` to alternate individual and batched file record
+lookups with identical witness handling. Add `--skip-walk-timers` to disable
+per-step queue, visited-set and proof timing on both sides. See the
+[directory link results](reports/2026-12-28-bulk-publication/README.md#wide-directories).
+
+The local-only `durable-1`, `durable-2` and `durable-16` cases stage and
+publish a new file and its directory in each commit, all under one mutation
+session. The corresponding `durable-warm-1`, `durable-warm-2` and
+`durable-warm-16` cases precreate the 256 pack prefix directories outside
+the timed region. The probe checks insert counts, closes the repository
+and audits every witness and closure after reopening. Smoke includes the
+first two cold cases and the two-commit warm case. Set `TMPDIR` to a
+directory on the filesystem of interest to measure its durability costs.
+
+```sh
+benchmark run bulk-closure --case durable-1 --case durable-2 --case durable-16 \
+  --case durable-warm-16 --repetitions 5 --output /tmp/durable.json
+```
+
+The [local publication investigation](reports/2026-12-28-bulk-publication/README.md#durable-publication)
+explains pack flush, catalog build, marker, root and sync timings.
+
+The local Bao cases keep the directory fixed and change its file from
+16,384 to 16,385 bytes. Only the larger file needs an outboard, the
+extra data used to verify partial reads. Smoke covers both cold cases.
+The standard profile also repeats them after publishing an unrelated
+outboard and exercises the 128-entry index leaf limit with 127, 128 and
+129 files. Each run checks physical write counts and reopens the repository
+to verify every file, including the earlier one. Only publication is timed.
+
+```sh
+benchmark run bulk-closure --case bao-cold-16384 --case bao-cold-16385 \
+  --case bao-populated-16384 --case bao-populated-16385 \
+  --case bao-files-127 --case bao-files-128 --case bao-files-129 \
+  --repetitions 3 --output /tmp/bao.json
+```
+
+See the [Bao publication measurements](reports/2026-12-28-bulk-publication/README.md#durable-publication)
+for chunk pack, Bao pack and index write timings.
+
+The [Bao index investigation](reports/2026-12-28-bulk-publication/README.md#bao-index-updates)
+separates the first leaf split from the 16-write concurrency limit.
+Keep 129 files and 16,385 bytes per file while changing the number of
+occupied digest prefixes. The first four cases below write 3, 15, 16
+and 17 index nodes. Smoke includes the 16 and 17 node cases. The warm cases
+pre-create only the Bao index shard directories, so every node is new.
+
+```sh
+benchmark run bulk-closure --case bao-nodes-3 --case bao-nodes-15 --case bao-nodes-16 \
+  --case bao-files-129 --case bao-warm-128 --case bao-warm-129 \
+  --repetitions 5 --output /tmp/bao-index.json
+```
+
+The [incremental Bao cases](reports/2026-12-28-bulk-publication/README.md#bao-index-updates)
+publish an initial directory before timing the next publication. Replace
+one file in a 127, 128 or 129 file directory, or replace a batch in the
+129 file directory. Both versions must pass verification after reopening.
+The warm cases pre-create the Bao index shard directories. The probe counts
+authenticated index reads and their encoded bytes separately from directory
+payload bytes. Smoke includes a single edit and 16 replacements after the split.
+
+```sh
+benchmark run bulk-closure --backend local \
+  --case bao-edit-127 --case bao-edit-128 --case bao-edit-129 \
+  --case bao-edit-warm-127 --case bao-edit-warm-128 --case bao-edit-warm-129 \
+  --case bao-replace-2 --case bao-replace-15 --case bao-replace-16 \
+  --case bao-replace-17 --case bao-replace-32 --case bao-replace-128 \
+  --skip-walk-timers --repetitions 5 --output /tmp/bao-edit.json
+```
+
+[Physical Bao compaction](reports/2026-12-28-bulk-publication/README.md#bao-index-updates)
+uses `compact-<indexed roots>-<affected packs>-<removals per pack>`.
+Each affected pack starts with 16 roots. Removing seven leaves the pack
+in place, eight triggers repacking and sixteen retires the whole pack.
+The probe times pack catalog preparation and commit on the memory and
+local object stores. It reopens both catalogs and checks all indexed
+payloads, removals and relocations. The sample's `roots` field counts
+removed entries. These lower-level cases have no repository lock or SQL
+transaction. Smoke includes the last unsplit index at 128 roots, the
+seven and eight removal cases at 129 roots and a two-pack rewrite.
+With 64-byte values and 40-byte rows a 64 KiB
+pack holds 630 survivors. At nine removals per input pack, the 89, 90
+and 91 pack cases exercise both sides of that boundary.
+
+```sh
+benchmark run bulk-closure --case compact-128-1-8 --case compact-129-1-8 \
+  --case compact-4096-1-7 --case compact-4096-1-8 --case compact-4096-1-9 \
+  --case compact-4096-64-8 --case compact-4096-256-8 \
+  --case compact-4096-89-9 --case compact-4096-90-9 --case compact-4096-91-9 \
+  --repetitions 5 --output /tmp/bao-compact.json
+```
+
+The [small index comparison](reports/2026-12-28-bulk-publication/README.md#bao-index-updates)
+uses 127 through 130 roots around the first split. For compaction cases,
+`--compare-serial-inventory` alternates one and up to sixteen simultaneous
+inventory reads in the same binary. Planning, packing and writes use the
+same policy in both modes. The runner checks the selected limit and equal
+index and pack read counts, read bytes and write counts. Both profiles of
+`benchmark all` include this comparison. Other cases run once per repetition.
+
+```sh
+benchmark run bulk-closure --compare-serial-inventory --backend local \
+  --case compact-127-1-8 --case compact-128-1-8 --case compact-129-1-8 \
+  --case compact-130-1-8 --repetitions 24 --output /tmp/bao-inventory.json
+```
+
+On Unix, [index shard durability](reports/2026-12-28-bulk-publication/README.md#bao-index-updates)
+cases `shards-N-D` publish N distinct 1 KiB files across D shard directories
+in a fresh local store. They exercise the same bounded file writer as Bao,
+with no index planning or catalog updates. They count file, shard and
+ancestor syncs and verify every file after timing. Standard cases straddle
+the 16 concurrent directory jobs and the 256 possible shards. Compare them with
+actual index edits and compactions on the same filesystem. Set `TMPDIR`
+to select the volume. Sync times sum across workers and can exceed wall time.
+
+```sh
+benchmark run bulk-closure --backend local \
+  --case shards-15-15 --case shards-16-16 --case shards-17-16 \
+  --case shards-32-1 --case shards-256-128 --case shards-256-256 \
+  --case bao-edit-129 --case compact-4096-64-8 \
+  --repetitions 6 --output /tmp/bao-sync.json
+```
+
+The [file sync comparison](reports/2026-12-28-bulk-publication/README.md#concurrent-writers)
+records temporary creation, bytes written, file sync and rename time.
+The `shards-64-32-B` cases write B deterministic pseudorandom bytes per
+file. They cover small nodes, 4 KiB and a full 128-row leaf. Linux Btrfs
+uses up to 32 file writers starting at 128 files if the descriptor budget
+allows it. Other batches use 16.
+Compare the default writer with 1, 4, 8, 16 or 32 concurrent file writes by passing
+`--compare-file-workers`. Forced limits are per batch and bypass the
+shared file budget. All limits use the same directory sync schedule.
+The runner alternates order and rejects differences in bytes and sync
+counts. On Unix, `benchmark all` runs the 16-worker comparison in smoke
+and all five limits in standard.
+
+```sh
+benchmark run bulk-closure --backend local --compare-file-workers 16 32 \
+  --case shards-127-127 --case shards-128-128 --case shards-129-129 \
+  --case shards-64-32-4095 --case shards-64-32-4096 --case shards-64-32-4097 \
+  --case bao-files-129 --case compact-4096-64-8 \
+  --repetitions 6 --output /tmp/bao-files.json
+```
+
+The [concurrent writer comparison](reports/2026-12-28-bulk-publication/README.md#concurrent-writers)
+uses one process and a common start time. `writers-W-shards-N-D` launches
+W batches of N disjoint files in the same D shard directories. The cases
+cover one, two, four and eight writers at 127, 128 and 129 files and at
+256 files in 128 directories. `writers-W-compact-4096-64-8` prepares
+one, two or four independent catalogs under separate prefixes on the
+same store. Each removes half the entries from 64 packs. Setup and the
+old and new catalog audits run outside the measured interval.
+
+`writer_I_ns` includes queueing and records writer I's completion relative
+to the common start. On Linux kernels that report a count from
+`stat("/proc/self/fd")`, `fd_initial` and `fd_peak_sampled` include all
+descriptors in the process. The sampler waits 500 microseconds between
+checks and can miss brief peaks. Change `TMPDIR` to select the volume.
+The standard Unix suite runs all cases and smoke runs two 128-file writers.
+
+On Linux with `prlimit`, the `-nofile-L` suffix lowers the soft descriptor
+limit to L in the probe child. Cases run when the current limit permits.
+They exercise the default policy, even with worker controls enabled.
+Standard covers 32, 48, 96 and 192 descriptors as well as both sides of
+the 64-descriptor threshold. Smoke includes the 32-descriptor check.
+Use `--case writers-4-shards-128-128-nofile-96` to run a single check.
+
+```sh
+benchmark run bulk-closure --backend local --compare-file-workers 16 \
+  --case writers-4-shards-127-127 --case writers-4-shards-128-128 \
+  --case writers-4-shards-129-129 --case writers-4-compact-4096-64-8 \
+  --repetitions 12 --output /tmp/bao-writers.json
+```
+
+The additional cases have fixed sizes. `glibc` publishes a single tree of
+946 files and 148 directories. `project16` and `project512` model a build
+after archive decoding, including staging, 409 trees in groups of up to 16,
+envelopes, 202 linked manifests, 202 bindings and conditional named roots.
+They check every name and audit the action graphs. `concurrent` checks all
+512 writer targets, the independent reader and the collection result.
+
+The nested `metrics` measure publication, including staging for the durable
+and project cases. CPU nanoseconds use the process clock on Linux. Lock wait and
+hold, snapshot, verification, commit and payload timings sum over writers.
+Format checks include link lookups and payload consumption. Metadata calls
+count snapshot requests during root checks and verification. Local lookup
+statement counts follow the backend query shapes. Payload bytes count logical
+reads by the verifier. Outer elapsed time, user and system CPU, and peak RSS
+include setup, readback and flush. See the [investigation and comparison
+commands](reports/2026-12-28-bulk-publication/README.md#closure-verification).
+
 ## Concurrent publication
 
 `benchmark run concurrent-publication --depth 64 --files 16 --output /tmp/concurrent-publication.json`
