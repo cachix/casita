@@ -326,6 +326,46 @@ async fn reject_noncanonical_truncated_and_trailing_input() {
 }
 
 #[tokio::test]
+async fn standalone_file_agrees_with_canonical_scrub_and_warm_lookup() {
+    let repo = Repository::memory().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let file = source.path().join("object");
+    for size in (0..=9).chain([65535, 65536, 65537, 131073]) {
+        let contents = (0..size).map(|i| i as u8).collect::<Vec<_>>();
+        std::fs::write(&file, &contents).unwrap();
+        for executable in [false, true] {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            #[cfg(not(unix))]
+            if executable {
+                continue;
+            }
+            let report = repo.import(FilesystemNarImport::new(&file)).await.unwrap();
+            let expected = nix_archive::nar::hash_regular(&contents, executable);
+            assert!(!report.stats().association_hit);
+            assert_eq!(report.stats().encoding_passes, 0);
+            assert_eq!(report.stats().hash_payload_bytes, size as u64);
+            assert_eq!(report.nar_size(), expected.size);
+            assert_eq!(report.nar_sha256(), expected.sha256);
+            let warm = repo.import(FilesystemNarImport::new(&file)).await.unwrap();
+            assert!(warm.stats().association_hit);
+            assert_eq!(warm.stats().hash_payload_bytes, 0);
+            assert_eq!(warm.nar_sha256(), expected.sha256);
+            let audit = scrub_nar(report.reader(), report.root(), &NarRequirements::default())
+                .await
+                .unwrap();
+            assert_eq!(audit.stats().encoding_passes, 1);
+            assert_eq!(audit.nar_size(), expected.size);
+            assert_eq!(audit.nar_sha256(), expected.sha256);
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_reopen_and_metadata_only_changes_reuse() {
     let data = tempfile::tempdir().unwrap();
     let source = tempfile::tempdir().unwrap();
@@ -1380,21 +1420,28 @@ async fn invalidation_after_the_check_refuses_the_association(repo: &Repository)
     // The check preceded the invalidation: the write is refused.
     assert!(
         store
-            .merge(&key, &report.facts, generation)
+            .merge_with_witness(&key, &report.facts, generation, Some(vec![1]))
             .await
             .unwrap()
             .is_none()
     );
     assert!(store.get(&key).await.unwrap().is_none());
+    assert!(store.witness(&key).await.unwrap().is_none());
     // A check made after it is honoured.
     assert!(
         store
-            .merge(&key, &report.facts, store.generation().await.unwrap())
+            .merge_with_witness(
+                &key,
+                &report.facts,
+                store.generation().await.unwrap(),
+                Some(vec![2]),
+            )
             .await
             .unwrap()
             .is_some()
     );
     assert!(store.get(&key).await.unwrap().is_some());
+    assert_eq!(store.witness(&key).await.unwrap(), Some(vec![2]));
     // An audit that started before the invalidation cannot lift the requirement.
     assert!(!store.restore(generation).await.unwrap());
     assert!(store.requires_native_audit().await.unwrap());

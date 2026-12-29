@@ -2920,6 +2920,36 @@ Sixteen is a resource bound, not a measured optimum. The
 [decoder admission report](reports/2026-10-09-nar-decoder-admission/README.md)
 compares both groups and the existing `nar_import` cases with upstream.
 
+## Standalone filesystem imports
+
+`nar_filesystem_files` in the `nar_associations` Criterion target measures
+the cost of importing a changed object file or executable. It runs in
+`benchmark all --suites core-primitives`. Each sample starts with a fresh
+repository and a separate temporary source file. One untimed import warms
+the repository. Each timed import changes the first eight bytes or reuses
+the original file in the warm case. The timer excludes fixture writes,
+reference hashing, the final scrub, flushing and cleanup.
+
+The local cases cover 1,536 bytes, 42,001 bytes and 1 MiB. The memory
+repository still reads a real source file. Its cases include one byte
+below, at and above the 64 KiB read buffer. Every import checks the
+canonical digest, length, association hit and verified byte count. Each
+sample also checks the last result with a full scrub of stored bytes.
+
+```sh
+cargo bench -p casita --no-default-features --features native,experimental --bench nar_associations -- nar_filesystem_files --test
+CASITA_PROFILE_FILES=1 cargo bench -p casita --no-default-features --features native,experimental --bench nar_associations -- nar_filesystem_files --noplot
+```
+
+With profiling enabled, each `FILES` line on stderr gives the case, file
+size, iteration count and totals for wall ns, verification ns, canonical
+tree encoding passes, verified payload bytes and process CPU ns (Unix).
+The verification interval includes availability checks, association lookup
+and persistence. It is an upper bound on the time spent hashing.
+Set `CASITA_TRACE_FILES=1` for start and end markers on stderr around each
+import. The [file import report](reports/2026-12-29-direct-file-imports/README.md)
+includes the Linux heap and syscall profiler and paired measurements.
+
 ## Repeated durable NAR imports
 
 The `nar_import` Criterion target includes `nar_import_sequence/{15,16,17,18,19,32}`,

@@ -50,6 +50,11 @@ class NarGenerationTests(unittest.TestCase):
         suite = next(s for s in manifest["suites"] if s["id"] == "core-primitives")
         self.assertIn("nar-invalidation-generation", suite["cases"])
         self.assertIn("nar-partial-hit", suite["cases"])
+        files = suite["cases"]["nar-filesystem-files"]
+        self.assertIn("nar_filesystem_files --test", files["correctness_runner"])
+        self.assertEqual(files["local_changed_bytes"], [1536, 42001, 1048576])
+        self.assertEqual(files["local_warm_bytes"], [1536])
+        self.assertTrue({65535, 65536, 65537}.issubset(files["memory_changed_bytes"]))
         self.assertIn("nar_associations", runner.CORE_BENCHES)
         entry = next(e for e in manifest["entrypoints"] if e["id"] == "core-primitives")
         self.assertIn("nar_associations", entry["target"])

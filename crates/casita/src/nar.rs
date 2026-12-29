@@ -1,8 +1,8 @@
 //! Canonical NAR ingestion and repository-local measured associations.
 //!
 //! Reports retain content but do not register Nix paths or authenticate peer
-//! metadata. Native intake uses the filesystem importer and, on a cache miss,
-//! one verified canonical serialization. No temporary NAR is created.
+//! metadata. Native intake measures verified bytes on a cache miss. Ordinary
+//! file roots can be hashed directly. No temporary NAR is created.
 //! Unknown/custom and remote backends always measure content again.
 
 use crate::api::Repository;
@@ -341,11 +341,15 @@ pub async fn lookup_nar(
     request: &NarRequirements,
 ) -> Result<Option<VerifiedNarReport>, NarError> {
     request.validate(Some(root))?;
-    available(reader, root).await?;
+    let key = identity(root);
+    let witness = available(reader, root, &key).await?;
     let Some(store) = &reader.hold.repository().nar_store else {
         return Ok(None);
     };
-    let Some(facts) = store.get(&identity(root)).await? else {
+    if let Some(witness) = witness {
+        store.set_witness(&key, witness).await?;
+    }
+    let Some(facts) = store.get(&key).await? else {
         return Ok(None);
     };
     if !facts.complete(request) {
@@ -384,9 +388,16 @@ pub async fn scrub_nar(
 /// Records resolved per snapshot call while walking a closure's records.
 const AVAILABILITY_FRONTIER: usize = 256;
 
-async fn available(reader: &RetainedReader, root: &Node) -> Result<(), NarError> {
+// Return a newly established storage witness so the caller can persist it
+// in the same transaction as the measurements. Every check still runs
+// before consulting cached measurements.
+async fn available(
+    reader: &RetainedReader,
+    root: &Node,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, NarError> {
     let Some(root_key) = object_key(root) else {
-        return Ok(());
+        return Ok(None);
     };
     let status = reader
         .hold
@@ -409,20 +420,19 @@ async fn available(reader: &RetainedReader, root: &Node) -> Result<(), NarError>
         if let Some(size) = root_size {
             root_size_check(reader, &root_key, size).await?;
         }
-        return Ok(());
+        return Ok(None);
     };
     let payloads = reader.hold.repository().payloads();
-    let identity = identity(root);
     // An earlier walk left the payload store's witness: the storage objects
     // every payload lives in. While they all still exist, walking the records
     // and probing each payload again proves nothing new.
-    if let Some(witness) = store.witness(&identity).await?
+    if let Some(witness) = store.witness(key).await?
         && payloads
             .nar_witness_holds(&witness)
             .await
             .map_err(NarError::storage)?
     {
-        return Ok(());
+        return Ok(None);
     }
     // Do not treat a catalog witness as proof that its physical packs
     // still exist. Walk metadata links, then probe every payload constituent
@@ -463,12 +473,7 @@ async fn available(reader: &RetainedReader, root: &Node) -> Result<(), NarError>
         }
     }
     match payloads.nar_witness(&digests).await {
-        Ok(Some(witness)) => {
-            if !witness.is_empty() {
-                store.set_witness(&identity, witness).await?;
-            }
-            Ok(())
-        }
+        Ok(Some(witness)) => Ok((!witness.is_empty()).then_some(witness)),
         Ok(None) => {
             store.record_read_failure().await;
             let mut missing = root_key.clone();
@@ -523,11 +528,23 @@ async fn measure(
         Some(lock) => Some(lock.lock().await),
         None => None,
     };
-    available(reader, root).await?;
+    // Completing a failed or cancelled invalidation requires a full audit,
+    // even for a file that could otherwise use the direct measurement.
+    let scrub = scrub || store.is_some_and(|store| store.invalidation_pending());
+    let mut witness = available(reader, root, &key).await?;
     let mut old = match store {
         Some(store) if !scrub => store.get(&key).await?,
         _ => None,
     };
+    if let Some(store) = store
+        && let Some(bytes) =
+            witness.take_if(|_| old.as_ref().is_some_and(|facts| facts.complete(request)))
+    {
+        // A raw import may have left complete facts but no storage witness.
+        // Recheck the facts after awaiting the write before trusting a hit.
+        store.set_witness(&key, bytes).await?;
+        old = store.get(&key).await?;
+    }
     if !scrub
         && let Some(facts) = &old
         && facts.complete(request)
@@ -544,7 +561,7 @@ async fn measure(
             },
         );
     }
-    // Cache hits write nothing, so only measurement needs a generation fence.
+    // Only publishing measurements needs a generation fence.
     // A partial hit may have been invalidated since the lookup above. Reload
     // any facts we will reuse after capturing the generation, or a newer
     // generation could allow those retired facts to be published again.
@@ -599,7 +616,10 @@ async fn measure(
     if let Some(store) = store {
         // Measured from verified reads. An invalidation that landed since
         // withholds the association, not the measurement.
-        if let Some(merged) = store.merge(&key, &facts, generation).await? {
+        if let Some(merged) = store
+            .merge_with_witness(&key, &facts, generation, witness)
+            .await?
+        {
             facts = merged;
         }
     }

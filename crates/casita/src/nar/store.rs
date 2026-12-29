@@ -65,7 +65,7 @@ impl NarStore {
         flights.insert(key.to_vec(), Arc::downgrade(&lock));
         lock
     }
-    fn invalidation_pending(&self) -> bool {
+    pub(super) fn invalidation_pending(&self) -> bool {
         self.pending_invalidations.load(Ordering::Acquire) != 0
     }
     pub(super) async fn get(&self, key: &[u8]) -> Result<Option<Facts>, NarError> {
@@ -127,6 +127,16 @@ impl NarStore {
         facts: &Facts,
         generation: u64,
     ) -> Result<Option<Facts>, NarError> {
+        self.merge_with_witness(key, facts, generation, None).await
+    }
+
+    pub(super) async fn merge_with_witness(
+        &self,
+        key: &[u8],
+        facts: &Facts,
+        generation: u64,
+        witness: Option<Vec<u8>>,
+    ) -> Result<Option<Facts>, NarError> {
         // The marker and persisted generation reads and this write are one
         // atomic edit. An invalidation through any handle either precedes
         // the edit or deletes this row afterwards.
@@ -155,8 +165,15 @@ impl NarStore {
                 // A conflict is a durable tombstone, never an overwrite of
                 // one measured digest with another.
                 let bytes = merged.as_ref().map(Facts::encode).unwrap_or_default();
+                let mut writes = Vec::with_capacity(1 + usize::from(witness.is_some()));
+                if merged.is_ok()
+                    && let Some(witness) = witness
+                {
+                    writes.push((witness_key(&key), Some(witness)));
+                }
                 *outcome.lock().unwrap() = Some(merged.map(Some));
-                vec![(key, Some(bytes))]
+                writes.push((key, Some(bytes)));
+                writes
             }
         });
         self.facts
