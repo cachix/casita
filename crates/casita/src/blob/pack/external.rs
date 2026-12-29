@@ -53,6 +53,14 @@ impl PackedChunks {
             // Callers have already synchronized this authenticated witness.
             return Ok(catalog.to_vec());
         }
+        self.publish_external_root(catalog, Vec::new()).await
+    }
+
+    pub(super) async fn publish_external_root(
+        &self,
+        catalog: &[u8],
+        sidecar_nodes: Vec<Bytes>,
+    ) -> io::Result<Vec<u8>> {
         let root = decode_delta_catalog(catalog)?;
         if catalog.len() as u64 > MAX_ROOT_BYTES {
             return Err(io::Error::other("external catalog root is too large"));
@@ -62,12 +70,31 @@ impl PackedChunks {
             length: catalog.len() as u64,
             digest: blake3::hash(catalog).into(),
         };
-        self.mark_catalog_reclaim_due().await?;
+        #[cfg(test)]
+        let timer = crate::repository::time_payload_phase("catalog_root");
         let mut publication = self.catalog_object_publication();
-        publication
-            .put(reference.digest, Bytes::copy_from_slice(catalog))
-            .await?;
+        let put = publication.put(reference.digest, Bytes::copy_from_slice(catalog));
+        if self.local_durability.is_some() {
+            // Local puts queue a hidden sibling. Its file sync can overlap
+            // the index and marker, but its rename must follow both.
+            put.await?;
+            let (indexed, marked, prepared) = tokio::join!(
+                self.write_sidecar_indexes(sidecar_nodes),
+                self.mark_catalog_reclaim_due(),
+                publication.collect_one()
+            );
+            indexed?;
+            marked?;
+            prepared?;
+        } else {
+            // Other backends publish immediately.
+            self.write_sidecar_indexes(sidecar_nodes).await?;
+            self.mark_catalog_reclaim_due().await?;
+            put.await?;
+        }
         publication.finish().await?;
+        #[cfg(test)]
+        drop(timer);
         #[cfg(test)]
         crate::blob::crash_tests::checkpoint("external-catalog-durable");
         Ok(reference.encode().to_vec())
@@ -126,6 +153,37 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_reclaim_marker_does_not_publish_a_prepared_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let empty = PackedChunks::empty_state_catalog().unwrap();
+        let packed = local(directory.path(), &empty).await;
+        let marker = directory.path().join(INDEX_RECLAIM_MARKER_NAME);
+        std::fs::create_dir(&marker).unwrap();
+        assert!(packed.externalize_state_catalog(&empty).await.is_err());
+
+        let digest = Digest::from(blake3::hash(&empty));
+        let path = sharded_path(&packed.base, INDEXES_KIND, &digest);
+        let root = directory.path().join(path.as_ref());
+        assert!(!root.exists());
+        let parent = root.parent().unwrap();
+        if parent.exists() {
+            assert!(std::fs::read_dir(parent).unwrap().next().is_none());
+        }
+
+        std::fs::remove_dir(&marker).unwrap();
+        let witness = packed.externalize_state_catalog(&empty).await.unwrap();
+        assert!(marker.is_file());
+        assert_eq!(
+            packed
+                .resolve_state_catalog(&witness)
+                .await
+                .unwrap()
+                .as_ref(),
+            empty
+        );
     }
 
     #[tokio::test]

@@ -2196,6 +2196,15 @@
       ]
     },
     {
+      "id": "bulk-closure",
+      "suite_id": "state-and-publication",
+      "title": "Bulk closure publication, durable local commits, Bao index splits, index shard durability, file write concurrency and sizes, simultaneous shard writers and catalog compactions, incremental edits, serial and concurrent pack inventory, concurrent writes, shared children, fanout boundaries and build action graphs",
+      "kind": "module",
+      "target": "benchmarks.suites.bulk_closure",
+      "profiles": ["smoke", "standard"],
+      "correctness": ["exact insert counts and closure witnesses", "exhaustive readback", "durable commit counts and reopen audits", "Bao pack and index writes with verified reads after reopen", "shard file and directory sync counts and byte-for-byte readback", "equal bytes, file syncs and directory syncs across file worker limits", "per-writer completion times, sampled descriptor bounds when supported and exhaustive concurrent readback", "old and edited directories and authenticated index reads", "physical pack occupancy and verified old and new catalogs after removal", "identical authenticated reads and writes at inventory limits 1 and 16", "conditional action roots", "concurrent reader and collection safety"]
+    },
+    {
       "id": "concurrent-publication",
       "suite_id": "state-and-publication",
       "title": "Concurrent rooted publications verifying closures under the commit lock",

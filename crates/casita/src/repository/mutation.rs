@@ -1293,6 +1293,9 @@ where
                 #[cfg(test)]
                 drop(phase);
 
+                #[cfg(test)]
+                let _hold = state_commit.as_ref().map(|_| bulk_closure::phase("lock_hold", 1));
+
                 // Closures are verified once, under the commit lock: walks
                 // that run alongside other publishers' commits contend for the
                 // same state backend and slow every writer. The pins above
@@ -1308,14 +1311,14 @@ where
                     drop(phase);
                     #[cfg(test)]
                     let phase = self.repository.time_publication_phase(2);
-                    if let Some(mismatch) = plan.check(admitted.view()).await? {
+                    if let Some(mismatch) = closure_phase!("expectations", 1, plan.check(admitted.view()).await?) {
                         return Ok(mismatch);
                     }
                     let verified = match &cached {
                         Some(verified) => verified,
-                        None => cached.insert(plan.verify(self.repository, admitted.view()).await?),
+                        None => cached.insert(closure_phase!("verify", 1, plan.verify(self.repository, admitted.view()).await?)),
                     };
-                    let mut mutation = verified.mutation();
+                    let mut mutation = closure_phase!("mutation", 1, verified.mutation());
                     let base = publication::PublicationBase::from_snapshot(admitted.view());
                     let (_, snapshot_pin) = admitted.into_commit(&mut mutation);
                     let protection = Arc::new((self.protection.clone(), snapshot_pin));

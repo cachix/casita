@@ -46,7 +46,7 @@ fn object_batch_sql(width: usize) -> &'static str {
                     .join(",");
                 format!(
                     "WITH requested(ordinal, namespace, native_id) AS (VALUES {values}) \
-                SELECT requested.ordinal, objects.record FROM requested \
+                SELECT requested.ordinal, objects.record, objects.validated FROM requested \
                 LEFT JOIN objects ON objects.namespace = requested.namespace \
                 AND objects.native_id = requested.native_id"
                 )
@@ -332,9 +332,13 @@ impl MetadataSnapshot for TursoSnapshot {
                         let ordinal = row.get::<i64>(0)? as usize;
                         if ordinal < chunk.len() {
                             let encoded: Option<Vec<u8>> = row.get(1)?;
-                            output[ordinal] = encoded
-                                .map(|bytes| decode_stored_record(&chunk[ordinal], &bytes))
-                                .transpose()?;
+                            if let Some(bytes) = encoded {
+                                // Incremental walks can settle a blob from its record
+                                // alone. Check the stored flag even on that path.
+                                ClosureWitness::try_from(row.get::<i64>(2)?)?;
+                                output[ordinal] =
+                                    Some(decode_stored_record(&chunk[ordinal], &bytes)?);
+                            }
                         }
                     }
                 }
@@ -2735,6 +2739,63 @@ mod tests {
         assert_eq!(store.validated.take(), 1);
     }
 
+    async fn corrupt_stored_witness(store: &TursoMetadataStore) {
+        store
+            .db
+            .write(|connection| {
+                Box::pin(async move {
+                    let sql = "PRAGMA ignore_check_constraints = ON; \
+                               UPDATE objects SET validated = 2; \
+                               PRAGMA ignore_check_constraints = OFF";
+                    connection.execute_batch(sql).await?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_blob_witness_prevents_single_and_shared_parent_publication() {
+        use crate::repository::{Repository, RepositoryError};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = TursoMetadataStore::open(directory.path().join("casita.sqlite"))
+            .await
+            .unwrap();
+        let repo = Repository::new(crate::MemoryBlobStore::new(), store);
+        let session = repo.mutation_session().await.unwrap();
+        let blob = session.stage_blob(b"child").await.unwrap();
+        let file = Node::File {
+            digest: blob.record().payload(),
+            size: blob.record().payload_size(),
+            executable: false,
+        };
+        session.publish_unrooted(vec![blob]).await.unwrap();
+        corrupt_stored_witness(repo.metadata()).await;
+
+        let before = repo.metadata().snapshot().await.unwrap().revision();
+        for count in [1, 2] {
+            let mut parents = Vec::new();
+            let mut targets = BTreeSet::new();
+            for name in ["a", "b"].into_iter().take(count) {
+                let tree = Directory::try_from_iter([(
+                    PathComponent::try_from(name).unwrap(),
+                    file.clone(),
+                )])
+                .unwrap();
+                let parent = session.stage_directory(&tree).await.unwrap();
+                targets.insert(parent.record().key().clone());
+                parents.push(parent);
+            }
+            assert!(matches!(
+                session.publish_closures(parents, targets).await,
+                Err(RepositoryError::Metadata(MetadataError::Corruption(_)))
+            ));
+            assert_eq!(repo.metadata().snapshot().await.unwrap().revision(), before);
+        }
+    }
+
     #[tokio::test]
     async fn invalid_witness_cannot_authorize_a_closure() {
         let directory = tempfile::tempdir().unwrap();
@@ -2747,20 +2808,13 @@ mod tests {
         mutation.add_object(object);
         let revision = store.snapshot().await.unwrap().revision();
         store.commit(&revision, mutation).await.unwrap();
-        store
-            .db
-            .write(|connection| {
-                Box::pin(async move {
-                    let sql =
-                        "PRAGMA ignore_check_constraints = ON; UPDATE objects SET validated = 2";
-                    connection.execute_batch(sql).await?;
-                    Ok(())
-                })
-            })
-            .await
-            .unwrap();
+        corrupt_stored_witness(&store).await;
 
         let snapshot = store.snapshot().await.unwrap();
+        assert!(matches!(
+            snapshot.object_batch(&keys).await,
+            Err(MetadataError::Corruption(_))
+        ));
         assert!(matches!(
             snapshot.validated_closures(&keys).await,
             Err(MetadataError::Corruption(_))

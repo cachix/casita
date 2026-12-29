@@ -207,7 +207,7 @@ impl CatalogObjectPublication<'_> {
         Ok(())
     }
 
-    async fn collect_one(&mut self) -> io::Result<()> {
+    pub(super) async fn collect_one(&mut self) -> io::Result<()> {
         if let Some(prepared) = self.pending.next().await {
             self.prepared.push(prepared?);
         }

@@ -34,8 +34,23 @@ use crate::spill::{
 };
 use crate::{BlobGc, BlobId, ChunkId, DirectoryId, Node};
 
+// Only the isolated publication benchmark installs a task-local recorder.
+macro_rules! closure_phase {
+    ($name:literal, $items:expr, $work:expr) => {{
+        #[cfg(test)]
+        let _phase = $crate::repository::bulk_closure::phase($name, $items);
+        $work
+    }};
+}
+
 // Implementation modules share only repository-scoped state. Public names
 // remain re-exported here for the application and experimental facades.
+#[cfg(test)]
+pub(crate) use bulk_closure::{
+    measure_writers, phase as time_closure_phase, time_payload_phase, writer_case,
+};
+#[cfg(test)]
+mod bulk_closure;
 mod cache;
 mod closure;
 mod collection;

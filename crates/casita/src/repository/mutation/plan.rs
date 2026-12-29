@@ -135,7 +135,7 @@ impl<'hold> PublicationPlan<'hold> {
             .into());
         }
         for (name, expected) in &self.expectations {
-            let actual = snapshot.root(name).await?;
+            let actual = closure_phase!("root", 1, snapshot.root(name).await?);
             if &actual != expected {
                 return Ok(Some(ConditionalPublishResult::RootMismatch {
                     name: name.clone(),
@@ -222,7 +222,7 @@ impl<'hold> PublicationPlan<'hold> {
         // only the targets themselves gain witnesses: recording every object
         // a walk visits would accumulate the transitive inventory.
         let requested: Vec<_> = closures.requested.iter().cloned().collect();
-        let records = RecordSource::Overlay(snapshot, overlay)
+        let records = RecordSource::Overlay(snapshot, overlay, None)
             .batch(&requested)
             .await?;
         for (target, record) in requested.into_iter().zip(records) {
@@ -247,26 +247,42 @@ impl<'hold> PublicationPlan<'hold> {
         // spills, but this list stays in memory until the commit.
         let mut proven = SpillSet::new(repository.spill_area(), "publication");
         let mut visited = Vec::new();
-        for (target, witness_visited) in walks {
-            let status = verify_closure_with(
-                repository.closure_verifier().with_proofs(&mut proven),
+        // Reserve room in a page for descendants as well as root records.
+        // Narrow spill budgets and single-root publications use the original walk.
+        let capacity = TRAVERSAL_PAGE.min(repository.spill_limits().max_memory_objects);
+        for group in walks.chunks((capacity / closure::PublicationPage::LEVELS).max(1)) {
+            let page = closure::PublicationPage::load(
                 snapshot,
                 overlay,
-                &target,
-                None,
-                ClosureAudit::Incremental,
-                witness_visited.then_some(&mut visited),
+                formats,
+                group,
+                capacity,
+                repository.limits.max_traversal_objects,
             )
             .await?;
-            #[cfg(test)]
-            repository.record_witness_inventory(visited.len());
-            match status {
-                ClosureStatus::Complete { .. } => newly_verified.append(&mut visited),
-                status => {
-                    return Err(RepositoryError::RootNotPublishable {
-                        root: target,
-                        status,
-                    });
+            for (target, witness_visited) in group {
+                let mut verifier = repository.closure_verifier().with_proofs(&mut proven);
+                verifier.page = page.as_ref();
+                let status = verify_closure_with(
+                    verifier,
+                    snapshot,
+                    overlay,
+                    target,
+                    None,
+                    ClosureAudit::Incremental,
+                    witness_visited.then_some(&mut visited),
+                )
+                .await?;
+                #[cfg(test)]
+                repository.record_witness_inventory(visited.len());
+                match status {
+                    ClosureStatus::Complete { .. } => newly_verified.append(&mut visited),
+                    status => {
+                        return Err(RepositoryError::RootNotPublishable {
+                            root: target.clone(),
+                            status,
+                        });
+                    }
                 }
             }
         }
@@ -298,7 +314,11 @@ impl VerifiedPublication<'_> {
                 .iter()
                 .map(|object| object.verified.clone()),
         );
-        mutation.mark_validated_closures(self.witnesses.iter().cloned());
+        closure_phase!(
+            "witness",
+            self.witnesses.len(),
+            mutation.mark_validated_closures(self.witnesses.iter().cloned())
+        );
         for change in &self.plan.root_changes {
             mutation.add_root_change(change.clone());
         }

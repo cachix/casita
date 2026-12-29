@@ -374,6 +374,19 @@ pub trait DirectLinkView: Send + Sync {
     /// Read a direct target's immutable record.
     async fn record(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, FormatError>;
 
+    /// Read direct targets in request order, preserving duplicates and missing
+    /// entries. The same access restrictions apply as for [`Self::record`].
+    async fn record_batch(
+        &self,
+        keys: &[ObjectKey],
+    ) -> Result<Vec<Option<ObjectRecord>>, FormatError> {
+        let mut records = Vec::with_capacity(keys.len());
+        for key in keys {
+            records.push(self.record(key).await?);
+        }
+        Ok(records)
+    }
+
     /// Open the verified plaintext payload of a direct target.
     async fn open_payload(
         &self,
@@ -674,9 +687,13 @@ impl DirectoryFormat {
         limits: &FormatLimits,
     ) -> Result<(VerifiedObject, Directory), FormatError> {
         let expected = expected_digest(context.key(), &self.namespace)?;
+        #[cfg(all(test, feature = "native"))]
+        let read = crate::repository::time_closure_phase("directory_read", 1);
         let encoded = context
             .read_to_end_bounded(limits.max_metadata_bytes.min(limits.max_payload_bytes))
             .await?;
+        #[cfg(all(test, feature = "native"))]
+        drop(read);
         let actual = context.observed_digest();
         if actual != expected {
             return Err(FormatError::NativeIdentityMismatch {
@@ -685,12 +702,16 @@ impl DirectoryFormat {
                 actual,
             });
         }
+        #[cfg(all(test, feature = "native"))]
+        let decode = crate::repository::time_closure_phase("directory_decode", encoded.len());
         let directory = crate::encode::decode_directory(&encoded).map_err(|error| {
             FormatError::InvalidPayload {
                 namespace: self.namespace.clone(),
                 message: error.to_string(),
             }
         })?;
+        #[cfg(all(test, feature = "native"))]
+        drop(decode);
         if directory.len() > limits.max_directory_entries {
             return Err(FormatError::DirectoryEntryLimit {
                 actual: directory.len(),
@@ -748,11 +769,42 @@ impl ObjectFormat for DirectoryFormat {
             return Err(FormatError::RecordMismatch(object.key().clone()));
         }
 
-        for (_, node) in directory.nodes() {
+        // Read consecutive file records in directory order. Stop each page
+        // before a different kind of entry so subdirectories are checked in
+        // their original position. Single entries keep the point lookup.
+        const FILE_PAGE: usize = 256;
+        let mut nodes = (&directory).into_iter();
+        let mut files = Vec::new().into_iter();
+        while let Some((_, node)) = nodes.next() {
             match node {
                 Node::File { digest, size, .. } => {
                     let target = ObjectKey::blob(*digest);
-                    let child = required_record(direct_links, object.key(), &target).await?;
+                    if files.as_slice().is_empty()
+                        && matches!(nodes.clone().next(), Some((_, Node::File { .. })))
+                    {
+                        let keys = std::iter::once(target.clone())
+                            .chain(nodes.clone().map_while(|(_, next)| match next {
+                                Node::File { digest, .. } => Some(ObjectKey::blob(*digest)),
+                                _ => None,
+                            }))
+                            .take(FILE_PAGE)
+                            .collect::<Vec<_>>();
+                        let page = direct_links.record_batch(&keys).await?;
+                        if page.len() != keys.len() {
+                            return Err(invalid_direct_record(object.key(), &target));
+                        }
+                        files = page.into_iter();
+                    }
+                    let child = match files.next() {
+                        Some(Some(record)) => record,
+                        Some(None) => {
+                            return Err(FormatError::MissingDirectLink {
+                                object: object.key().clone(),
+                                target,
+                            });
+                        }
+                        None => required_record(direct_links, object.key(), &target).await?,
+                    };
                     if child.key() != &target {
                         return Err(invalid_direct_record(object.key(), &target));
                     }
@@ -976,6 +1028,80 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn directory_link_verification_checks_every_batch_result() {
+        struct Links(Vec<Option<ObjectRecord>>);
+
+        #[async_trait]
+        impl DirectLinkView for Links {
+            async fn record(&self, _: &ObjectKey) -> Result<Option<ObjectRecord>, FormatError> {
+                unreachable!("adjacent files use the batch")
+            }
+
+            async fn record_batch(
+                &self,
+                keys: &[ObjectKey],
+            ) -> Result<Vec<Option<ObjectRecord>>, FormatError> {
+                assert_eq!(keys.len(), 2);
+                Ok(self.0.clone())
+            }
+
+            async fn open_payload(
+                &self,
+                _: &ObjectKey,
+            ) -> Result<Option<Box<dyn PayloadReader>>, FormatError> {
+                unreachable!("file size checks only read records")
+            }
+        }
+
+        let mut files = Vec::new();
+        let mut records = Vec::new();
+        for name in ["a", "b"] {
+            let bytes = name.as_bytes();
+            let digest = BlobId::new(Digest::hash(bytes));
+            files.push((
+                pc(name),
+                Node::File {
+                    digest,
+                    size: 1,
+                    executable: false,
+                },
+            ));
+            let blob = verify_bytes(&BlobFormat::default(), &ObjectKey::blob(digest), bytes)
+                .await
+                .unwrap();
+            records.push(Some(blob.into_record()));
+        }
+        let directory = Directory::try_from_iter(files).unwrap();
+        let key = ObjectKey::directory(directory.digest());
+        let bytes = directory.encode();
+        let format = DirectoryFormat::default();
+        let parent = verify_bytes(&format, &key, &bytes).await.unwrap();
+        let check = async |links: Links| {
+            let mut reader = Cursor::new(&bytes);
+            format
+                .verify_links(
+                    VerificationContext::new(&key, &mut reader),
+                    parent.record(),
+                    &links,
+                    &FormatLimits::default(),
+                )
+                .await
+        };
+        check(Links(records.clone())).await.unwrap();
+        let first = records[0].as_ref().unwrap().key().clone();
+        let last = records[1].as_ref().unwrap().key().clone();
+        assert!(matches!(check(Links(records[..1].to_vec())).await,
+            Err(FormatError::InvalidDirectLink { target, .. }) if target == first));
+        records.swap(0, 1);
+        assert!(matches!(check(Links(records.clone())).await,
+            Err(FormatError::InvalidDirectLink { target, .. }) if target == first));
+        records.swap(0, 1);
+        records[1] = None;
+        assert!(matches!(check(Links(records)).await,
+            Err(FormatError::MissingDirectLink { target, .. }) if target == last));
     }
 
     #[tokio::test]

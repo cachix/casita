@@ -316,6 +316,16 @@ async fn audit_repository(repository: &LocalRepository, target: &str) {
         assert_payload(repository, &head, &directory().encode()).await;
         for (_, bytes) in files() {
             assert_payload(repository, &key(&bytes), &bytes).await;
+            // Exercise the recovered Bao index and outboard as well as the
+            // raw chunk path, including after post-crash collection.
+            let (_, mut reader) = repository
+                .open_object_verified(&key(&bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut verified = Vec::new();
+            reader.read_to_end(&mut verified).await.unwrap();
+            assert_eq!(verified, bytes);
         }
     }
     assert!(matches!(
@@ -591,6 +601,10 @@ fn exercise(scenario: &str) {
         for required in [
             "packs/before-put:1",
             "packs/after-put:1",
+            "bao-packs/before-put:1",
+            "bao-packs/after-put:1",
+            "bao-indexes/before-put:1",
+            "bao-indexes/after-put:1",
             "state-object-inserted:1",
             "state-root-changed:3",
             "before-state-commit:1",

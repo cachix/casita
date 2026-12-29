@@ -38,14 +38,16 @@ impl Frontier {
     }
 }
 
-/// A complete cache can answer absence. A staging overlay can only answer
-/// presence and must consult the pinned snapshot for every other key.
+/// Only a complete cache can answer absence. Staged and prefetched
+/// records can prove presence against the pinned snapshot, but every
+/// other key still requires a lookup in that snapshot.
 #[derive(Clone, Copy)]
 pub(super) enum RecordSource<'a> {
     Snapshot(&'a dyn MetadataSnapshot),
     Overlay(
         &'a dyn MetadataSnapshot,
         &'a BTreeMap<ObjectKey, ObjectRecord>,
+        Option<&'a HashMap<ObjectKey, ObjectRecord>>,
     ),
     Cached(&'a HashMap<ObjectKey, ObjectRecord>),
 }
@@ -57,10 +59,12 @@ impl RecordSource<'_> {
     ) -> Result<Option<ObjectRecord>, MetadataError> {
         match self {
             Self::Cached(records) => Ok(records.get(key).cloned()),
-            Self::Overlay(snapshot, overlay) => match overlay.get(key) {
-                Some(record) => Ok(Some(record.clone())),
-                None => snapshot.object(key).await,
-            },
+            Self::Overlay(snapshot, overlay, page) => {
+                match overlay.get(key).or_else(|| page?.get(key)) {
+                    Some(record) => Ok(Some(record.clone())),
+                    None => closure_phase!("point", 1, snapshot.object(key).await),
+                }
+            }
             Self::Snapshot(snapshot) => snapshot.object(key).await,
         }
     }
@@ -96,15 +100,15 @@ impl RecordSource<'_> {
     ) -> Result<Vec<Option<ObjectRecord>>, MetadataError> {
         match self {
             Self::Cached(records) => Ok(keys.iter().map(|key| records.get(key).cloned()).collect()),
-            Self::Overlay(snapshot, overlay) if !overlay.is_empty() => {
+            Self::Overlay(snapshot, overlay, page) if !overlay.is_empty() || page.is_some() => {
                 let mut resolved = Vec::with_capacity(keys.len());
                 let mut wanted = Vec::new();
                 for key in keys {
-                    let staged = overlay.get(key);
-                    if staged.is_none() {
+                    let known = overlay.get(key).or_else(|| page?.get(key));
+                    if known.is_none() {
                         wanted.push(key.clone());
                     }
-                    resolved.push(staged.cloned());
+                    resolved.push(known.cloned());
                 }
                 let committed = snapshot_records(snapshot, &wanted).await?;
                 for (slot, record) in resolved
@@ -116,7 +120,7 @@ impl RecordSource<'_> {
                 }
                 Ok(resolved)
             }
-            Self::Snapshot(snapshot) | Self::Overlay(snapshot, _) => {
+            Self::Snapshot(snapshot) | Self::Overlay(snapshot, _, _) => {
                 snapshot_records(snapshot, keys).await
             }
         }
@@ -130,7 +134,7 @@ async fn snapshot_records(
     if keys.is_empty() {
         return Ok(Vec::new());
     }
-    let records = snapshot.object_batch(keys).await?;
+    let records = closure_phase!("records", keys.len(), snapshot.object_batch(keys).await?);
     validate_records(keys, &records)?;
     Ok(records)
 }
@@ -267,11 +271,24 @@ mod tests {
         ];
         links.push(committed_record.key().clone());
         links.sort();
-        let mut cache = overlay.clone().into_iter().collect::<HashMap<_, _>>();
-        cache.insert(committed_record.key().clone(), committed_record);
-        let staged = RecordSource::Overlay(snapshot.as_ref(), &overlay);
-        let cached = RecordSource::Cached(&cache);
-        for source in [staged, cached] {
+        let cache = overlay.clone().into_iter().collect::<HashMap<_, _>>();
+        // The partial page lacks the committed record and both missing
+        // links. Only the snapshot can distinguish those three misses.
+        let empty = BTreeMap::new();
+        let partial = RecordSource::Overlay(snapshot.as_ref(), &empty, Some(&cache));
+        let committed_key = committed_record.key();
+        assert_eq!(
+            partial.record(committed_key).await.unwrap().as_ref(),
+            Some(&committed_record)
+        );
+        for key in &missing {
+            assert!(partial.record(key).await.unwrap().is_none());
+        }
+        let mut complete = cache.clone();
+        complete.insert(committed_key.clone(), committed_record);
+        let staged = RecordSource::Overlay(snapshot.as_ref(), &overlay, None);
+        let cached = RecordSource::Cached(&complete);
+        for source in [staged, partial, cached] {
             let found = source
                 .missing_links(&links)
                 .try_collect::<Vec<_>>()

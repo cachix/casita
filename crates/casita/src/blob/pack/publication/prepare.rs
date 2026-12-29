@@ -78,7 +78,11 @@ impl PackedChunks {
         self: &Arc<Self>,
     ) -> io::Result<Option<(PreparedIndexCatalog, Vec<u8>)>> {
         let mut writer = self.staging.writer().await;
+        #[cfg(test)]
+        let timer = crate::repository::time_payload_phase("pack_flush");
         self.flush_locked(&mut writer).await?;
+        #[cfg(test)]
+        drop(timer);
         let _checkpoint = self.checkpoint_lock.lock().await;
         if self.catalog_prepared.load(Ordering::Acquire) {
             return Err(io::Error::other(
@@ -147,6 +151,8 @@ impl PackedChunks {
         }
         #[cfg(test)]
         let build_started = Instant::now();
+        #[cfg(test)]
+        let timer = crate::repository::time_payload_phase("catalog_build");
         let built = match &mut rebase {
             PreparedRebase::Install(install) => {
                 match self
@@ -179,15 +185,21 @@ impl PackedChunks {
         };
         #[cfg(test)]
         self.record_index_build(build_started);
+        #[cfg(test)]
+        drop(timer);
         let (mut witness, _) = built.map_err(io::Error::other)?;
-        let (sidecar_root, sidecars) = self
+        #[cfg(test)]
+        let timer = crate::repository::time_payload_phase("sidecar_prepare");
+        let sidecars = self
             .prepare_sidecars(previous.root.as_ref().and_then(|root| root.sidecars))
             .await?;
+        #[cfg(test)]
+        drop(timer);
         let root = witness
             .root
             .as_mut()
             .ok_or_else(|| io::Error::other("missing prepared catalog root"))?;
-        root.sidecars = sidecar_root;
+        root.sidecars = sidecars.root;
         let catalog = encode_delta_catalog(root)?;
         witness.pointer_digest = Some(blake3::hash(&catalog).into());
         if let PreparedRebase::Start(start) = &mut rebase
@@ -198,10 +210,11 @@ impl PackedChunks {
             start.base = witness.prepared_map.clone().or_else(|| lazy.base.clone());
         }
         let catalog = if self.local_durability.is_some() {
-            let descriptor = self.externalize_state_catalog(&catalog).await?;
+            let descriptor = self.publish_external_root(&catalog, sidecars.nodes).await?;
             witness.external = external::ExternalCatalog::decode(&descriptor)?;
             Bytes::from(descriptor)
         } else {
+            self.write_sidecar_indexes(sidecars.nodes).await?;
             catalog
         };
         witness.version = None;
@@ -210,7 +223,7 @@ impl PackedChunks {
                 .external
                 .map(|r| Digest::from(blake3::hash(&r.encode())))
                 .or(previous.pointer_digest),
-            sidecars,
+            sidecars: sidecars.captured,
             changes: preparation.into_changes(),
             witness,
             rebase,
