@@ -229,7 +229,7 @@ impl Fixture<'_> {
             None
         };
         let count = match operation {
-            "verify" => self.count,
+            "verify" | "read-unchanged" | "read-changed" => self.count,
             "restart-miss" => self.count.min(width),
             _ => self.count.min(4096),
         };
@@ -271,6 +271,41 @@ impl Fixture<'_> {
         }
         self.samples.push(json!({"operation":operation,"records":count,"width":width,
             "wall_ns":elapsed.iter().sum::<u128>(),"cpu_ns":cpu_ns().map(|_|cpu),"calls_ns":elapsed}));
+    }
+
+    // Keep the initial page layout independent of the refresh width. Start
+    // each pass with an empty WAL and charge its final checkpoint separately.
+    async fn refresh(mut self) -> Value {
+        let repo = Repository::local(self.path).await.unwrap();
+        let mut generation = repo
+            .metadata_reader()
+            .await
+            .unwrap()
+            .generation()
+            .unwrap()
+            .get();
+        let width = self.width;
+        for (operation, version) in [("insert", 0), ("unchanged", 0), ("changed", 1)] {
+            self.width = if operation == "insert" { 1536 } else { width };
+            let start = self.samples.len();
+            self.write(&repo, operation, version, 1).await;
+            generation += (self.samples.len() - start) as u64;
+            let timer = Timer::start();
+            repo.flush().await.unwrap();
+            self.samples
+                .push(timer.finish(self.path, &format!("flush-{operation}"), 1));
+            let reader = repo.metadata_reader().await.unwrap();
+            assert_eq!(reader.generation().unwrap().get(), generation);
+            assert!(reader.roots().await.unwrap().is_empty());
+            drop(reader);
+            if operation == "unchanged" {
+                self.read(&repo, "read-unchanged", 256, version).await;
+            }
+        }
+        drop(repo);
+        let reopened = Repository::local(self.path).await.unwrap();
+        self.read(&reopened, "read-changed", 256, 1).await;
+        json!({"samples":self.samples})
     }
 
     async fn run(mut self, held: bool) -> Value {
@@ -522,7 +557,7 @@ async fn main() {
         "child" | "threads" | "processes" => contention::run(path, n, &args[1]).await,
         "controls" => controls(path, n).await,
         "transition" => transition(path, n).await,
-        "cache" | "held" | "sorted" | "planned" | "planned-all" => {
+        "cache" | "held" | "sorted" | "planned" | "planned-all" | "refresh" => {
             let mut samples = Vec::new();
             let mut order = Vec::new();
             if args[1] == "sorted" {
@@ -531,7 +566,7 @@ async fn main() {
                 order.sort_by_cached_key(|&i| *blake3::hash(&(i as u64).to_le_bytes()).as_bytes());
                 samples.push(timer.finish(path, "sort-input", n));
             }
-            Fixture {
+            let fixture = Fixture {
                 path,
                 count: n,
                 size,
@@ -539,9 +574,12 @@ async fn main() {
                 order,
                 mode: &args[1],
                 samples,
+            };
+            if args[1] == "refresh" {
+                fixture.refresh().await
+            } else {
+                fixture.run(args[1] == "held").await
             }
-            .run(args[1] == "held")
-            .await
         }
         _ => panic!("unknown fixture"),
     };

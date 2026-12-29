@@ -182,22 +182,37 @@ pub async fn run(work: &std::path::Path, reverse: bool) -> Json {
         assert_eq!(scalar(&db, "SELECT count(*) FROM records").await, 0);
     }
     let mut boundaries = Vec::new();
-    for (frames, limit) in [
+    for (pages, limit) in [
         (999, 1000),
         (1000, 1000),
         (1001, 1000),
         (1001, 1001),
         (1002, 1001),
+        (1900, 2000),
+        (1901, 2000),
+        (1902, 2000),
+        (1903, 2000),
+        (1999, 2000),
     ] {
-        boundaries.push(checkpoint_boundary(work, frames, limit).await);
+        boundaries.push(checkpoint_boundary(work, pages, limit, false).await);
+    }
+    // Keep an early dirty-page spill from crossing the checkpoint threshold
+    // before we have committed 2,000 distinct pages.
+    for pages in [1999, 2000, 2001] {
+        boundaries.push(checkpoint_boundary(work, pages, 2000, true).await);
     }
     json!({"rows":COUNT,"wal_autocheckpoint":checkpoint,"samples":samples,"boundaries":boundaries})
 }
 
 // A 3 KiB cell occupies a whole leaf. Include the interior pages and the
 // changed database header in the target frame count, not just leaf rows.
-async fn checkpoint_boundary(work: &std::path::Path, target: u64, limit: u64) -> Json {
-    let path = work.join(format!("frames-{target}-{limit}.sqlite"));
+async fn checkpoint_boundary(
+    work: &std::path::Path,
+    target: u64,
+    limit: u64,
+    reserve: bool,
+) -> Json {
+    let path = work.join(format!("frames-{target}-{limit}-{reserve}.sqlite"));
     let database = open(&path).await;
     let db = database.connect().unwrap();
     db.execute_batch(
@@ -207,6 +222,10 @@ async fn checkpoint_boundary(work: &std::path::Path, target: u64, limit: u64) ->
     .unwrap();
     let page_size = scalar(&db, "PRAGMA page_size").await as u64;
     assert_eq!(page_size, 4096);
+    if reserve {
+        db.execute_batch("PRAGMA cache_size=4096").await.unwrap();
+        assert_eq!(scalar(&db, "PRAGMA cache_size").await, 4096);
+    }
     if limit != 1000 {
         db.execute_batch(format!("PRAGMA wal_autocheckpoint={limit}"))
             .await
@@ -215,6 +234,7 @@ async fn checkpoint_boundary(work: &std::path::Path, target: u64, limit: u64) ->
     assert_eq!(scalar(&db, "PRAGMA wal_autocheckpoint").await as u64, limit);
     assert_eq!(scalar(&db, "PRAGMA synchronous").await, 2);
     let initial = std::fs::metadata(&path).unwrap().len();
+    let start = Instant::now();
     db.execute_batch("BEGIN IMMEDIATE").await.unwrap();
     let mut statement = db
         .prepare_cached("INSERT INTO frames VALUES (zeroblob(3000))")
@@ -227,6 +247,11 @@ async fn checkpoint_boundary(work: &std::path::Path, target: u64, limit: u64) ->
         assert!(inserted <= target);
     }
     drop(statement);
+    let fill = start.elapsed().as_nanos();
+    let spill = std::fs::metadata(path.with_extension("sqlite-wal"))
+        .unwrap()
+        .len();
+    let spilled = spill.saturating_sub(32) / (page_size + 24);
     let cpu = super::cpu_ns();
     let start = Instant::now();
     db.execute_batch("COMMIT").await.unwrap();
@@ -237,7 +262,7 @@ async fn checkpoint_boundary(work: &std::path::Path, target: u64, limit: u64) ->
         .unwrap()
         .len();
     let frames = (wal_bytes - 32) / (page_size + 24);
-    assert_eq!(frames, target);
+    assert_eq!(frames, target + spilled);
     let cpu = super::cpu_ns();
     let start = Instant::now();
     db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -246,11 +271,18 @@ async fn checkpoint_boundary(work: &std::path::Path, target: u64, limit: u64) ->
     let checkpoint = start.elapsed().as_nanos();
     let checkpoint_cpu = super::cpu_ns().zip(cpu).map(|(b, a)| b - a);
     assert_eq!(
+        std::fs::metadata(path.with_extension("sqlite-wal"))
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
         scalar(&db, "SELECT count(*) FROM frames WHERE length(value)=3000").await as u64,
         inserted
     );
     assert_eq!(std::fs::metadata(&path).unwrap().len(), page_size * target);
-    json!({"frames":frames,"limit":limit,"commit_cpu_ns":commit_cpu,
+    json!({"frames":frames,"pages":target,"spilled":spilled,"reserve":reserve,"fill_ns":fill,
+        "limit":limit,"commit_cpu_ns":commit_cpu,
         "checkpoint_cpu_ns":checkpoint_cpu,"commit_ns":commit,"checkpoint_ns":checkpoint,
         "automatic":database_bytes>initial,"database_bytes":database_bytes,"wal_bytes":wal_bytes})
 }

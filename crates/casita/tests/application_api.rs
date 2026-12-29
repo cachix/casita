@@ -90,6 +90,58 @@ fn wal_bytes(root: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+#[tokio::test]
+async fn identical_cache_refresh_advances_eviction_age_without_rewriting_the_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::local(dir.path()).await.unwrap();
+    // At equal age, key order would evict a before z.
+    let a = MetadataKey::new("example.eval.v1".parse().unwrap(), "a");
+    let z = MetadataKey::new(a.namespace.clone(), "z");
+    let payload = bytes::Bytes::from(vec![42; 128 * 1024]);
+    let refresh = MetadataChange::Set {
+        key: a.clone(),
+        value: payload.clone(),
+    };
+    repo.commit_cache(
+        vec![],
+        vec![
+            refresh.clone(),
+            MetadataChange::Set {
+                key: z.clone(),
+                value: "old".into(),
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    repo.flush().await.unwrap();
+    let before = repo.metadata_reader().await.unwrap();
+    let result = repo
+        .commit_cache(
+            vec![MetadataCheck::Record {
+                key: a.clone(),
+                expected: Some(payload.clone()),
+            }],
+            vec![refresh],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, MetadataCommitResult::Committed { .. }));
+    let written = wal_bytes(dir.path());
+    assert!(
+        written > 0 && written < payload.len() as u64,
+        "{written} WAL bytes"
+    );
+    let after = repo.metadata_reader().await.unwrap();
+    assert_ne!(before.revision(), after.revision());
+    assert_eq!(
+        after.generation().unwrap().get(),
+        before.generation().unwrap().get() + 1
+    );
+    assert_eq!(repo.trim_cache(1).await.unwrap(), 1);
+    assert_eq!(repo.get(&[a, z]).await.unwrap(), [Some(payload), None]);
+}
+
 fn payload_files(
     root: &std::path::Path,
 ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
