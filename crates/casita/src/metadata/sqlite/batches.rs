@@ -82,9 +82,11 @@ async fn remove_roots(
 
 // A forwarding store can add objects or set roots after cache admission.
 // Only bypass the general publication path for sets and root removals.
+// WIDTH bounds one statement. Smaller batches also avoid building the
+// expanded policy map and deleting absent roots one at a time.
 pub(super) fn can_batch(mutation: &MetadataMutation) -> bool {
     mutation.cache
-        && mutation.records.len() >= WIDTH
+        && !mutation.records.is_empty()
         && mutation.objects.is_empty()
         && mutation.validated_closures.is_empty()
         && mutation.records.values().all(Option::is_some)

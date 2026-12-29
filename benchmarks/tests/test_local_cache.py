@@ -23,6 +23,45 @@ class LocalCacheTests(unittest.TestCase):
         for width in (15, 16, 17, 31, 32, 33, 63, 64, 65, 66):
             self.assertIn(("cache", 2150, 0, width), workloads)
 
+    def test_refresh_requires_matching_batches_checkpoints_and_readback(self):
+        for profile in ("smoke", "standard"):
+            self.assertIn(("refresh", 2150, 0, 22), suite.cases(profile))
+        for width in (31, 32, 33):
+            self.assertIn(("refresh", 2150, 0, width), suite.cases("standard"))
+        samples = [dict(operation="insert", records=23), dict(operation="flush-insert", wal_bytes=0)]
+        for op in ("unchanged", "changed"):
+            samples.extend(dict(operation=op, records=count) for count in (22, 1))
+            samples.append(dict(operation="flush-" + op, wal_bytes=0))
+            samples.append(dict(operation="read-" + op, records=23))
+        result = dict(correctness="passed", samples=samples)
+        suite.check("refresh", 23, result)
+        for i in range(len(samples)):
+            with self.assertRaises(BenchmarkError):
+                suite.check("refresh", 23, dict(result, samples=samples[:i] + samples[i + 1:]))
+        samples[-2]["wal_bytes"] = 4096
+        with self.assertRaises(BenchmarkError):
+            suite.check("refresh", 23, result)
+
+    def test_spilled_pages_count_toward_the_checkpoint_limit(self):
+        boundaries = []
+        for limit, pages, reserve in ((1000, range(999, 1002), False),
+                                      (1001, range(1001, 1003), False),
+                                      (2000, [1900, 1901, 1902, 1903, 1999], False),
+                                      (2000, range(1999, 2002), True)):
+            for n in pages:
+                spilled = 1024 if n >= 1902 and not reserve else 0
+                boundaries.append(dict(limit=limit, pages=n, reserve=reserve, spilled=spilled,
+                                       frames=n + spilled, automatic=n + spilled > limit))
+        result = dict(wal_autocheckpoint=1000, boundaries=boundaries)
+        suite.check_checkpoints(result)
+        first_spill = next(row for row in boundaries if row["spilled"])
+        first_spill["automatic"] = False
+        with self.assertRaises(BenchmarkError):
+            suite.check_checkpoints(result)
+        first_spill.update(spilled=0, frames=first_spill["pages"])
+        with self.assertRaises(BenchmarkError):
+            suite.check_checkpoints(result)
+
     def test_lookup_shapes_check_hits_and_returned_rows(self):
         for profile in ("smoke", "standard"):
             self.assertIn(("lookup", 2048, 768, 1), suite.cases(profile))

@@ -22,6 +22,7 @@ CACHE_MODES = {"cache", "held", "layout", "sorted", *POPULATION_MODES}
 def cases(profile):
     # A size of zero selects the deterministic mixed payload distribution.
     yield "cache", 2150, 0, 1536
+    yield "refresh", 2150, 0, 22
     yield "controls", 1536, 0, 1536
     yield "transition", 65, 256, 65
     for mode in ("threads", "processes"):
@@ -32,6 +33,11 @@ def cases(profile):
         yield mode, 2150, 256, 1536
     yield "held", 2150 if profile == "smoke" else 10000, 0, 256
     if profile == "standard":
+        for mode in ("threads", "processes"):
+            yield mode, 22, 256, 1
+        for width in (1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33):
+            yield "refresh", 100 if width < 7 else 2150, 0, width
+        yield "refresh", 2150, 4096, 22
         yield "layout", 100000, 256, 1536
         for mode in ("planned", "planned-all"):
             yield mode, 2150, 0, 1536
@@ -53,10 +59,44 @@ def cases(profile):
             yield "cache", 2150, 0, width
 
 
+def check_checkpoints(result):
+    # The pinned native engine spills an extra 1,024 frames on adding page
+    # 1,902. Isolate that from the 2,000-frame limit with a larger page cache.
+    expected = [
+        (1000, 999, 0, False), (1000, 1000, 0, False), (1000, 1001, 0, False),
+        (1001, 1001, 0, False), (1001, 1002, 0, False),
+        (2000, 1900, 0, False), (2000, 1901, 0, False),
+        (2000, 1902, 1024, False), (2000, 1903, 1024, False), (2000, 1999, 1024, False),
+        (2000, 1999, 0, True), (2000, 2000, 0, True), (2000, 2001, 0, True),
+    ]
+    rows = result["boundaries"]
+    actual = [(s["limit"], s["pages"], s["spilled"], s["reserve"]) for s in rows]
+    if result["wal_autocheckpoint"] != 1000 or actual != expected:
+        raise common.BenchmarkError("unexpected Turso spill boundary")
+    for row in rows:
+        frames = row["pages"] + row["spilled"]
+        if row["frames"] != frames or row["automatic"] != (frames > row["limit"]):
+            raise common.BenchmarkError("unexpected Turso checkpoint boundary")
+
+
 def check(mode, n, result):
     if result.get("correctness") != "passed" or not result.get("samples"):
         raise common.BenchmarkError("local cache probe did not complete its checks")
     samples = result["samples"]
+    if mode == "refresh":
+        batches = [s["records"] for s in samples if s["operation"] == "unchanged"]
+        if sum(batches) != n or min(batches) < 1:
+            raise common.BenchmarkError("incomplete unchanged refresh")
+        if sum(s["records"] for s in samples if s["operation"] == "insert") != n:
+            raise common.BenchmarkError("incomplete refresh population")
+        if [s["records"] for s in samples if s["operation"] == "changed"] != batches:
+            raise common.BenchmarkError("changed refresh batches differ from unchanged pass")
+        for op in ("unchanged", "changed"):
+            if [s["records"] for s in samples if s["operation"] == f"read-{op}"] != [n]:
+                raise common.BenchmarkError(f"incomplete {op} readback")
+        if [(s["operation"], s["wal_bytes"]) for s in samples if s["operation"].startswith("flush-")] != [
+                ("flush-insert", 0), ("flush-unchanged", 0), ("flush-changed", 0)]:
+            raise common.BenchmarkError("missing refresh checkpoint or WAL truncation")
     if mode in CACHE_MODES:
         for op in ("insert", "unchanged", "changed", "edit", "verify", "trim"):
             expected = {"edit": (n + 99) // 100, "trim": min(n, 256)}.get(op, n)
@@ -93,11 +133,7 @@ def check(mode, n, result):
                                "read-hit", "delete-hit")}
         if {(s["operation"], s["width"], s["statements"]) for s in samples} != expected:
             raise common.BenchmarkError("incomplete Turso comparison")
-        limit = result["wal_autocheckpoint"]
-        if [(s["limit"], s["frames"], s["automatic"]) for s in result["boundaries"]] != [
-                (limit, limit - 1, False), (limit, limit, False), (limit, limit + 1, True),
-                (limit + 1, limit + 1, False), (limit + 1, limit + 2, True)]:
-            raise common.BenchmarkError("unexpected Turso checkpoint boundary")
+        check_checkpoints(result)
     if mode in ("threads", "processes"):
         wins = [s["won"] for s in samples if s["operation"] == "race"]
         if sorted(wins) != [False, True] or len(samples) != 18:
@@ -284,7 +320,7 @@ def run_one(binary, case, repetition, args):
         # Multiple passes over the largest disk-backed fixtures can exceed
         # fifteen minutes on a busy volume even when every commit succeeds.
         timeout = 3600 if n >= 100000 else 900
-        cooldown = args.recent_trim and mode in {*CACHE_MODES, "threads", "processes"}
+        cooldown = args.recent_trim and mode in {*CACHE_MODES, "threads", "processes", "refresh"}
         with recent_trim(work, cooldown), pressure(work, args.pressure):
             start = time.monotonic()
             if args.allocations:
@@ -299,6 +335,12 @@ def run_one(binary, case, repetition, args):
             result["process_wall_seconds"] = time.monotonic() - start
         result["recent_trim"] = cooldown
         check(mode, n, result)
+        # Up to 256 records, every supported payload fits the byte budget.
+        # Wider custom cases can split earlier, but both passes must agree.
+        if mode == "refresh" and width <= 256:
+            expected = [min(width, n - i) for i in range(0, n, width)]
+            if [r["records"] for r in result["samples"] if r["operation"] == "unchanged"] != expected:
+                raise common.BenchmarkError("unexpected refresh boundaries")
         if mode in POPULATION_MODES and size:
             capacity = min(width, 2048, (4 * 1024 * 1024) // (32 + size))
             expected = [min(capacity, n - i) for i in range(0, n, capacity)]
@@ -356,13 +398,13 @@ def main(argv=None):
         for raw in args.case:
             mode, n, size, width = raw.split(",")
             n, size, width = int(n), int(size), int(width)
-            if mode not in {*CACHE_MODES, "controls", "threads", "processes", "transition", "sql", "lookup"}:
+            if mode not in {*CACHE_MODES, "controls", "threads", "processes", "transition", "sql", "lookup", "refresh"}:
                 parser.error("unknown workload mode")
             if n < 1 or not 1 <= width <= 2048 or not 0 <= size <= 16384:
                 parser.error("expected a positive count, 0 to 16384 bytes and a width of 1 to 2048")
             if mode in ("sql", "lookup") and (n, size, width) != (2048, 768, 1):
                 parser.error(f"the SQL sweep requires {mode},2048,768,1")
-            if mode not in {*CACHE_MODES, "sql", "lookup"} and n > 2048:
+            if mode not in {*CACHE_MODES, "sql", "lookup", "refresh"} and n > 2048:
                 parser.error("a single commit can contain at most 2048 pairs")
             plans.append((mode, n, size, width))
     binaries = [("candidate", args.probe_binary.resolve())]

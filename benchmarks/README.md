@@ -49,7 +49,20 @@ reader checks atomic visibility. The controls measure setup costs and compare
 physical layouts with an offline SQLite copy of the closed fixture. The
 layout case repeats the cache workload and copies its survivors after trim. The SQL
 case isolates Turso preparation, execution and commit at eight widths, and
-tests checkpoints from 999 through 1002 frames.
+tests checkpoints from 999 through 1002 and from 1999 through 2001 frames.
+Separate cases at 1900 through 1903 pages measure WAL frames written
+before commit when dirty pages spill. A 1999-page control repeats the
+transaction with a 4096-page cache to isolate the checkpoint limit.
+
+The `refresh,2150,0,22` case populates the store in batches of up to 1,536,
+then republishes every record in 22-record commits, first with identical
+values and then with changed values. Each pass ends with a separately timed
+flush that must truncate the WAL. The probe checks generations, roots and
+all values, reopening for the final readback. The standard profile includes
+single-record writes and widths 31, 32 and 33. Use `--trace-sync` to count
+database syncs within the commit windows separately from the flushes.
+The [cache refresh report](reports/2026-12-29-cache-refresh/README.md)
+compares both checkpoint limits and includes raw traces and commands.
 
 The `lookup,2048,768,1` case compares indexed outer joins, indexed cross joins
 and `UNION ALL` for batches of 16, 32 and 64 keys. It checks query plans,
