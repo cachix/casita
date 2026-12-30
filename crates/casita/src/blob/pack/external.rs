@@ -108,6 +108,14 @@ impl PackReader {
         let Some(reference) = ExternalCatalog::decode(catalog)? else {
             return Ok(Bytes::copy_from_slice(catalog));
         };
+        Ok(self.load_external_catalog(reference).await?.0)
+    }
+
+    /// Keep the authenticated, decoded root for callers replaying the catalog.
+    pub(super) async fn load_external_catalog(
+        &self,
+        reference: ExternalCatalog,
+    ) -> io::Result<(Bytes, DeltaCatalog)> {
         let path = sharded_path(&self.base, INDEXES_KIND, &reference.digest);
         self.read_counters
             .index_requests
@@ -121,6 +129,7 @@ impl PackReader {
             return Err(io::Error::other("external catalog object length mismatch"));
         }
         let bytes = result.bytes().await.map_err(io::Error::other)?;
+        let started = Instant::now();
         if bytes.len() as u64 != reference.length
             || Digest::from(blake3::hash(&bytes)) != reference.digest
         {
@@ -132,7 +141,11 @@ impl PackReader {
         if root.generation != reference.generation {
             return Err(io::Error::other("external catalog generation mismatch"));
         }
-        Ok(bytes)
+        self.read_counters.index_hash_nanos.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        Ok((bytes, root))
     }
 }
 
@@ -268,6 +281,12 @@ mod tests {
         wrong_generation.generation += 1;
         assert!(
             packed
+                .synchronize_state_catalog(Some(&wrong_generation.encode()))
+                .await
+                .is_err()
+        );
+        assert!(
+            packed
                 .resolve_state_catalog(&wrong_generation.encode())
                 .await
                 .is_err()
@@ -287,6 +306,12 @@ mod tests {
             .put(&path, Bytes::from(corrupt).into())
             .await
             .unwrap();
+        assert!(
+            packed
+                .synchronize_state_catalog(Some(&descriptor))
+                .await
+                .is_err()
+        );
         assert!(packed.resolve_state_catalog(&descriptor).await.is_err());
         packed.object_store.delete(&path).await.unwrap();
         assert!(packed.resolve_state_catalog(&descriptor).await.is_err());

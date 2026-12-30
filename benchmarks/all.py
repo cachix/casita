@@ -93,6 +93,7 @@ SMOKE = {
     "native-fskit-launch-density-explicit-xattrs": ["--profile", "smoke"],
     "memory-snapshots": ["--profile", "smoke"],
     "obrador-reads": ["--profile", "smoke"],
+    "gcc-reopen": [],
     "ledger-boundaries": ["--profile", "smoke"],
     "pin-protocol": ["--profile", "smoke"],
     "pin-protocol-s3": ["--profile", "smoke"],
@@ -195,6 +196,8 @@ def build_commands(selected, build_dir):
     for suite in selected:
         if suite == "core-primitives":
             names.update(CORE_BENCHES)
+        elif suite == "gcc-reopen":
+            names.add("retained_readers")
         elif suite in {"online-holds", "retained-readers", "transfer-holds", "root-prefix"}:
             names.add(suite.replace("-", "_"))
         elif suite in SUITE_BUILD_SPECS:
@@ -273,7 +276,11 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
             arguments += ["--compare-file-workers", *limits]
     if identifier == "fsck":
         arguments += ["--seed-probe", str(binary_dir / "casita-lib-test")]
-    if identifier in LIBRARY_PROBES:
+    if identifier == "gcc-reopen":
+        arguments += ["--probe-binary", str(binary_dir / "retained_readers")]
+        if profile == "standard":
+            arguments.append("--include-unsynced")
+    elif identifier in LIBRARY_PROBES:
         arguments += ["--probe-binary", str(binary_dir / "casita-lib-test")]
     elif identifier in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
         arguments += ["--casita-bin", str(binary_dir / "casita")]
@@ -319,6 +326,23 @@ def pin_protocol_s3_matrix(path):
     }
 
 
+def check_retained_readers(rows, counts):
+    sessions = [row for row in rows if row.get("scenario") != "reopen"]
+    expected = {(owner, fanout, gc) for owner in ("durable", "process") for fanout in (1, 32) for gc in (False, True)}
+    observed = {(row["ownership"], row["readers_per_session"], row["concurrent_gc"]) for row in sessions}
+    if len(sessions) != len(expected) or observed != expected or any(row["correctness"] != "passed" for row in sessions):
+        raise common.BenchmarkError("retained readers must pass all eight ownership/fanout/GC cases")
+
+    reopens = [row for row in rows if row.get("scenario") == "reopen"]
+    cases = [(count, initialized) for count in counts for initialized in (False, True)]
+    if [(row["publications"], row["ledger_initialized"]) for row in reopens] != cases:
+        raise common.BenchmarkError("reopen must measure both ledger states for every publication count")
+    for row in reopens:
+        if (row["correctness"] != "passed" or row["packs"] < row["publications"]
+                or row["repository_open_seconds"] < 0 or row["first_reader_seconds"] < 0):
+            raise common.BenchmarkError("reopen failed validation")
+
+
 def collect_criterion(output, criterion_home):
     # Match executed IDs so an imported Criterion directory cannot silently
     # contribute stale cases from an older benchmark binary.
@@ -354,6 +378,7 @@ def main(argv=None):
     parser.add_argument("--bin-dir", type=pathlib.Path, help="retain prebuilt binaries in the shared artifact store instead of compiling")
     parser.add_argument("--build-dir", type=pathlib.Path, default=cli.ROOT / "target" / "benchmark-build")
     parser.add_argument("--nixpkgs", type=pathlib.Path)
+    parser.add_argument("--gcc-snapshot", type=pathlib.Path, help="closed GCC store for gcc-reopen on Linux")
     parser.add_argument("--cdcs-store-names", help="comma-separated Nix store names with rebuilt copies for the cdcs-corpus suite")
     parser.add_argument("--obrador-source", type=pathlib.Path, default=os.environ.get("CASITA_OBRADOR_SOURCE"))
     parser.add_argument("--timeout", type=int, default=3600)
@@ -442,6 +467,9 @@ def main(argv=None):
                 save(output / "remote-pin-cost.json", {"samples": rows})
                 record.update(run)
                 continue
+            if suite == "gcc-reopen" and (sys.platform != "linux" or args.gcc_snapshot is None):
+                record.update(status="skipped", reason="gcc-reopen requires Linux and --gcc-snapshot")
+                continue
             if suite == "obrador-reads" and args.obrador_source is None:
                 record.update(status="skipped", reason="--obrador-source is required for the external application workload")
                 continue
@@ -492,17 +520,19 @@ def main(argv=None):
                 save(output / "root-prefix.json", {"schema_version": 1, "samples": samples})
                 continue
             if suite == "retained-readers":
-                environment = {**run_environment, "CASITA_BENCH_RETAINED_ITERATIONS": "3" if args.profile == "smoke" else "30"}
+                entry = next(entry for entry in entries if entry["id"] == suite)
+                counts = entry["reopen_publications"][args.profile]
+                environment = {**run_environment,
+                               "CASITA_BENCH_REOPEN_PUBLICATIONS": ",".join(map(str, counts)),
+                               "CASITA_BENCH_RETAINED_ITERATIONS": "3" if args.profile == "smoke" else "30"}
                 runs, samples = [], []
                 for repetition in range(args.repetitions):
                     log = output / f"retained-readers-{repetition}.log"
                     run = execute([str(binary_dir / "retained_readers")], log, args.timeout, environment)
                     runs.append(run)
                     rows = [json.loads(line) for line in log.read_text().splitlines() if line.startswith("{")]
-                    expected = {(owner, fanout, gc) for owner in ("durable", "process") for fanout in (1, 32) for gc in (False, True)}
-                    observed = {(row["ownership"], row["readers_per_session"], row["concurrent_gc"]) for row in rows}
-                    if run["status"] == "passed" and (len(rows) != 8 or observed != expected or any(row["correctness"] != "passed" for row in rows)):
-                        raise common.BenchmarkError("retained readers must pass all eight ownership/fanout/GC cases")
+                    if run["status"] == "passed":
+                        check_retained_readers(rows, counts)
                     samples.extend({**row, "repetition": repetition} for row in rows)
                 record.update(status="passed" if all(run["status"] == "passed" for run in runs) else "failed", runs=runs)
                 save(output / "retained-readers.json", {"schema_version": 1, "samples": samples})
@@ -544,6 +574,8 @@ def main(argv=None):
                     collect_criterion(output, output / "criterion")
                 continue
             arguments = suite_arguments(suite, binary_dir, args.profile, args.repetitions)
+            if suite == "gcc-reopen":
+                arguments += ["--snapshot", str(args.gcc_snapshot.resolve())]
             if suite == "nixpkgs":
                 arguments += ["--nixpkgs", str(args.nixpkgs.resolve())]
             if suite in ("git-fetch-s3", "git-fetch-local", "git-pack-cached") and args.nixpkgs is not None:

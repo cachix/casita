@@ -2447,10 +2447,6 @@ impl PackedChunks {
         decode_shard_map(&bytes)
     }
 
-    async fn load_catalog_run(&self, reference: CatalogRunRef) -> io::Result<CatalogRun> {
-        self.reader().load_catalog_run(reference).await
-    }
-
     /// Download and authenticate one immutable run into bounded local scratch
     /// space. A carry performs one whole-object GET per input run, avoiding
     /// both range-request amplification and a run-sized heap allocation.
@@ -3402,6 +3398,14 @@ fn decode_index_checkpoint_without_inventory(bytes: &[u8]) -> io::Result<Index> 
 }
 
 fn decode_index_checkpoint_inner(bytes: &[u8], inventory: Option<Digest>) -> io::Result<Index> {
+    let mut index = decode_index_metadata(bytes, inventory)?;
+    index.rebuild_chunks();
+    Ok(index)
+}
+
+/// Validate the complete checkpoint before constructing any lookup table.
+/// During delta replay only the destination index needs chunk locations.
+fn decode_index_metadata(bytes: &[u8], inventory: Option<Digest>) -> io::Result<Index> {
     const HEADER_LEN: usize = 8 + DIGEST_LEN;
     if bytes.len() < HEADER_LEN || bytes.get(..8) != Some(INDEX_CHECKPOINT_MAGIC_V1.as_slice()) {
         return Err(io::Error::other("invalid pack index checkpoint"));
@@ -3519,7 +3523,6 @@ fn decode_index_checkpoint_inner(bytes: &[u8], inventory: Option<Digest>) -> io:
     if at != bytes.len() {
         return Err(io::Error::other("trailing bytes in pack index checkpoint"));
     }
-    index.rebuild_chunks();
     Ok(index)
 }
 

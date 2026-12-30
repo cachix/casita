@@ -1572,8 +1572,8 @@ fn benchmark_index_catalog_publication_scale() {
 
         let started = Instant::now();
         let mut run_reopened = decode_index_checkpoint_without_inventory(&base_checkpoint).unwrap();
-        let decoded_run = decode_catalog_run(&encoded_run).unwrap();
-        apply_index_delta(&mut run_reopened, &decoded_run.delta).unwrap();
+        let (_, metadata) = decode_catalog_run(&encoded_run).unwrap();
+        metadata.replay(&mut run_reopened, &mut LazyCatalogOverlay::default());
         run_reopen_nanos.push(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
         assert_eq!(
             encode_index_checkpoint(&run_reopened, inventory).unwrap(),

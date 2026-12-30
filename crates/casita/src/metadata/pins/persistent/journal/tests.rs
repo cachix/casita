@@ -20,6 +20,45 @@ async fn fresh(store: &FilePinStore) -> PinInventory {
     store.inventory().await.unwrap()
 }
 
+#[test]
+fn reserving_a_slot_preserves_its_contents_and_never_shrinks() {
+    let mut slot = tempfile::tempfile().unwrap();
+    let prefix = b"checkpoint";
+    slot.write_all(prefix).unwrap();
+    slot.rewind().unwrap();
+    let capacity = 4 * BLOCK;
+    assert!(filesystem::grow_slot(&mut slot, capacity).unwrap());
+    assert!(!filesystem::grow_slot(&mut slot, capacity).unwrap());
+    assert!(!filesystem::grow_slot(&mut slot, BLOCK).unwrap());
+    slot.rewind().unwrap();
+    let mut contents = Vec::new();
+    slot.read_to_end(&mut contents).unwrap();
+    assert_eq!(contents.len(), capacity);
+    assert_eq!(&contents[..prefix.len()], prefix);
+    assert!(contents[prefix.len()..].iter().all(|&b| b == 0));
+}
+
+#[tokio::test]
+async fn journal_growth_preserves_replay_and_reserves_both_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FilePinStore::new(dir.path().join("pins"));
+    let seed = store.register(staging("seed")).await.unwrap().unwrap();
+    let before = fresh(&store).await;
+    let capacity = std::fs::metadata(&store.path).unwrap().len() as usize;
+    store.ensure_journal_capacity(capacity + 1).unwrap();
+    for path in [&store.path, &store.spare_path().unwrap()] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().len(),
+            (2 * capacity) as u64
+        );
+    }
+    assert_eq!(fresh(&store).await, before);
+    store.journal_test_checkpoint(&before).unwrap();
+    assert_eq!(fresh(&store).await, before);
+    store.release(&seed).await.unwrap();
+    assert!(fresh(&store).await.pins.is_empty());
+}
+
 #[tokio::test]
 async fn appends_replay_exactly_and_reject_complete_corruption() {
     let dir = tempfile::tempdir().unwrap();

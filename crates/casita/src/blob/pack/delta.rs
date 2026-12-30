@@ -272,6 +272,30 @@ pub(super) fn encode_decoded_index_delta(delta: &DecodedIndexDelta) -> io::Resul
 }
 
 pub(super) fn decode_index_delta(bytes: &[u8]) -> io::Result<DecodedIndexDelta> {
+    let mut delta = decode_delta_metadata(bytes)?;
+    delta.patch.rebuild_chunks();
+    Ok(delta)
+}
+
+/// Replaying a delta installs each pack's live locations in the destination
+/// index. Avoid sorting and indexing those same locations in a temporary patch.
+pub(super) fn replay_index_delta(
+    index: &mut Index,
+    lazy: &mut LazyCatalogOverlay,
+    bytes: &[u8],
+) -> io::Result<()> {
+    decode_delta_metadata(bytes)?.replay(index, lazy);
+    Ok(())
+}
+
+impl DecodedIndexDelta {
+    pub(super) fn replay(self, index: &mut Index, lazy: &mut LazyCatalogOverlay) {
+        lazy.apply(&self);
+        apply_decoded_index_delta(index, self);
+    }
+}
+
+pub(super) fn decode_delta_metadata(bytes: &[u8]) -> io::Result<DecodedIndexDelta> {
     if bytes.get(..8) != Some(INDEX_DELTA_MAGIC_V1.as_slice()) {
         return Err(io::Error::other("invalid pack index delta"));
     }
@@ -308,8 +332,7 @@ pub(super) fn decode_index_delta(bytes: &[u8]) -> io::Result<DecodedIndexDelta> 
     }
     let patch_len = usize::try_from(take_index_u64(bytes, &mut at)?)
         .map_err(|_| io::Error::other("pack index delta length overflow"))?;
-    let patch =
-        decode_index_checkpoint_without_inventory(take_index_bytes(bytes, &mut at, patch_len)?)?;
+    let patch = decode_index_metadata(take_index_bytes(bytes, &mut at, patch_len)?, None)?;
     if at != bytes.len() {
         return Err(io::Error::other("trailing bytes in pack index delta"));
     }
@@ -828,9 +851,48 @@ mod tests {
         next.rebuild_chunks();
 
         let delta = encode_index_delta(&base, &next).unwrap();
+        let mut replayed = base.clone();
+        let mut lazy = LazyCatalogOverlay::default();
+        replay_index_delta(&mut replayed, &mut lazy, &delta).unwrap();
+        assert_same(&replayed, &next);
+        assert_eq!(
+            replayed.chunks.get(&first_entries[0].digest).unwrap().pack,
+            first
+        );
+        assert!(!replayed.chunks.contains_key(&first_entries[1].digest));
+        assert_eq!(
+            replayed
+                .chunks
+                .get(&entry(b"new chunk", 0).digest)
+                .unwrap()
+                .pack,
+            second
+        );
+        assert!(lazy.removed_manifests.contains(&removed_manifest));
+        assert!(lazy.changed_packs.contains(&removed));
         let mut reconstructed = base;
         apply_index_delta(&mut reconstructed, &delta).unwrap();
         assert_same(&reconstructed, &next);
+    }
+
+    #[test]
+    fn replay_rejects_duplicate_chunks_before_applying_removals() {
+        let old = PackId::new(blake3::hash(b"old").into());
+        let mut index = Index::default();
+        let live = entry(b"live", 0);
+        index.add_pack(old, 192, vec![live]);
+        let mut invalid = Index::default();
+        invalid.add_pack(
+            PackId::new(blake3::hash(b"invalid").into()),
+            256,
+            vec![entry(b"duplicate", 0), entry(b"duplicate", 32)],
+        );
+        let delta = encode_index_delta(&index, &invalid).unwrap();
+        let mut lazy = LazyCatalogOverlay::default();
+        let error = replay_index_delta(&mut index, &mut lazy, &delta).unwrap_err();
+        assert!(error.to_string().contains("duplicate chunk in pack footer"));
+        assert_eq!(index.chunks.get(&live.digest).unwrap().pack, old);
+        assert!(lazy.changed_packs.is_empty());
     }
 
     #[test]

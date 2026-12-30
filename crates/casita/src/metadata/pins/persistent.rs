@@ -326,18 +326,6 @@ impl FilePinStore {
     /// not require a new directory entry or payload extent on a full disk.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn exchange_slot(&self, bytes: &[u8]) -> Result<(), MetadataError> {
-        fn grow_slot(file: &mut std::fs::File, capacity: usize) -> Result<(), MetadataError> {
-            let allocated = file.metadata().map_err(backend)?.len();
-            file.seek(SeekFrom::End(0)).map_err(backend)?;
-            let mut remaining = (capacity as u64).saturating_sub(allocated);
-            let zeros = [0u8; 8192];
-            while remaining > 0 {
-                let count = remaining.min(zeros.len() as u64) as usize;
-                file.write_all(&zeros[..count]).map_err(backend)?;
-                remaining -= count as u64;
-            }
-            Ok(())
-        }
         fn write_slot(
             file: &mut std::fs::File,
             bytes: &[u8],
@@ -347,7 +335,7 @@ impl FilePinStore {
             // is not authoritative until that sync and the name exchange, so
             // syncing its allocation separately would add an unnecessary wait
             // under the exclusive ledger lock.
-            grow_slot(file, capacity)?;
+            filesystem::grow_slot(file, capacity).map_err(backend)?;
             file.seek(SeekFrom::Start(0)).map_err(backend)?;
             file.write_all(b"CASPSL01").map_err(backend)?;
             file.write_all(&(bytes.len() as u64).to_le_bytes())
@@ -386,7 +374,7 @@ impl FilePinStore {
                 .write(true)
                 .open(&self.path)
                 .map_err(backend)?;
-            grow_slot(&mut active, capacity)?;
+            filesystem::grow_slot(&mut active, capacity).map_err(backend)?;
             // Keep the other slot's reserve durable before exchanging names.
             let _phase = LedgerPhase::new("capacity_sync");
             active.sync_all().map_err(backend)?;

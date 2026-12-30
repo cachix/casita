@@ -910,7 +910,7 @@ pub(super) fn merge_staged_runs(inputs: &[StagedCatalogRun]) -> io::Result<Prepa
 
 #[cfg(test)]
 mod tests {
-    use super::super::delta::{apply_index_delta, decode_index_delta, encode_index_delta};
+    use super::super::delta::encode_index_delta;
     use super::super::run::{
         CatalogRun, catalog_run_query_ref, decode_catalog_run, decode_catalog_run_routing,
     };
@@ -1001,15 +1001,14 @@ mod tests {
             catalog_run_query_ref(&encoded).unwrap(),
             merged.reference.query.unwrap()
         );
-        let merged = decode_catalog_run(&encoded).unwrap();
-        let decoded = decode_index_delta(&merged.delta).unwrap();
+        let (_, decoded) = decode_catalog_run(&encoded).unwrap();
         assert_eq!(decoded.removed_manifests, HashSet::from([removed_manifest]));
         assert_eq!(
             decoded.patch.manifests.sorted_ids(),
             vec![restored_manifest]
         );
         let mut reconstructed = base;
-        apply_index_delta(&mut reconstructed, &merged.delta).unwrap();
+        decoded.replay(&mut reconstructed, &mut LazyCatalogOverlay::default());
         assert_same(&reconstructed, &final_index);
     }
 
@@ -1045,9 +1044,9 @@ mod tests {
         let count = u64::from_le_bytes(encoded[start + 8..start + 16].try_into().unwrap());
         assert_eq!(count, 2);
 
-        let run = decode_catalog_run(&encoded).unwrap();
+        let (_, decoded) = decode_catalog_run(&encoded).unwrap();
         let mut reconstructed = Index::default();
-        apply_index_delta(&mut reconstructed, &run.delta).unwrap();
+        decoded.replay(&mut reconstructed, &mut LazyCatalogOverlay::default());
         assert_same(&reconstructed, &second);
     }
 

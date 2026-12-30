@@ -2555,6 +2555,15 @@ false` and an error, and incomplete matrices cannot enter revision comparisons.
 Different generation counts, working-set sizes, RTTs and bandwidths remain
 separate dashboard observations.
 
+## Local repository reopen and retained readers
+
+The [retained reader benchmark](retained-readers.md) times opening a local
+repository and acquiring its first reader in fresh processes with and
+without an initialized pin ledger. Run the synthetic startup cases with
+`benchmark run retained-readers -- --reopen`. The [GCC snapshot
+comparison](retained-readers.md#gcc-store-reopen-on-linux) also records
+process CPU time on Linux and supports alternating pairs of binaries.
+
 ## Online holds under contention
 
 The [contention report](reports/2026-09-08-online-holds.md) records the initial
