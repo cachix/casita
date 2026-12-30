@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use casita::experimental::{
     BlobStore as _, CommitResult, MetadataError, MetadataMutation, MetadataSnapshot, MetadataStore,
-    Repository, RepositoryRevision, TursoMetadataStore, flush_repository_leases,
+    Repository, RepositoryRevision, RootChange, TursoMetadataStore, flush_repository_leases,
 };
 use std::sync::{
     Arc,
@@ -65,11 +65,29 @@ impl MetadataStore for PausingCommit {
 }
 
 #[tokio::test]
+async fn flushing_committed_data_propagates_lease_cleanup_errors() {
+    let repo = Repository::memory().unwrap();
+    drop(casita::experimental::RepositoryLease::new(|| {
+        Box::pin(async { Err(MetadataError::StorageFull) })
+    }));
+    assert!(matches!(
+        repo.flush_committed().await,
+        Err(casita::experimental::RepositoryError::Metadata(
+            MetadataError::StorageFull
+        ))
+    ));
+}
+
+#[tokio::test]
 async fn cancelled_publication_keeps_its_pin_through_online_collection_and_shutdown() {
     for (after_commit, fail) in [(false, false), (true, false), (false, true)] {
         let root = tempfile::tempdir().unwrap();
         let base = Repository::local(root.path()).await.unwrap();
         let collector = Repository::local(root.path()).await.unwrap();
+        let producer = base.mutation_session().await.unwrap();
+        let existing = producer.stage_blob(b"existing").await.unwrap();
+        let retained = existing.record().key().clone();
+        producer.publish_unrooted(vec![existing]).await.unwrap();
         let entered = Arc::new(Notify::new());
         let resume = Arc::new(Notify::new());
         let repository = Repository::new(
@@ -85,14 +103,25 @@ async fn cancelled_publication_keeps_its_pin_through_online_collection_and_shutd
         )
         .with_fs_coordination(root.path());
         let mutation = repository.mutation_session().await.unwrap();
+        mutation.retain_existing(&retained).await.unwrap();
+        drop(producer);
+        flush_repository_leases().await.unwrap();
         let object = mutation.stage_blob(b"cancelled publication").await.unwrap();
         let key = object.record().key().clone();
         let payload = object.record().payload();
         {
-            let publish = mutation.publish_rooted(
+            let publish = mutation.publish(
                 vec![object],
-                casita::RootName::try_from("cancelled").unwrap(),
-                key.clone(),
+                vec![
+                    RootChange::Set {
+                        name: "cancelled".parse().unwrap(),
+                        target: key.clone(),
+                    },
+                    RootChange::Set {
+                        name: "reused".parse().unwrap(),
+                        target: retained.clone(),
+                    },
+                ],
             );
             tokio::pin!(publish);
             tokio::select! {
@@ -122,6 +151,15 @@ async fn cancelled_publication_keeps_its_pin_through_online_collection_and_shutd
             base.payloads().read_to_vec(&payload).await.unwrap(),
             Some(b"cancelled publication".to_vec())
         );
+        assert!(
+            base.retention_hold()
+                .await
+                .unwrap()
+                .open_payload(&retained)
+                .await
+                .unwrap()
+                .is_some()
+        );
         let drain = flush_repository_leases();
         tokio::pin!(drain);
         assert!(futures::poll!(&mut drain).is_pending());
@@ -136,6 +174,18 @@ async fn cancelled_publication_keeps_its_pin_through_online_collection_and_shutd
         drop(base);
         collector.collect().await.unwrap();
         let reopened = Repository::local(root.path()).await.unwrap();
+        assert_eq!(
+            reopened
+                .metadata()
+                .snapshot()
+                .await
+                .unwrap()
+                .object(&retained)
+                .await
+                .unwrap()
+                .is_some(),
+            !fail
+        );
         if !fail {
             let hold = reopened.retention_hold().await.unwrap();
             assert!(hold.open_payload(&key).await.unwrap().is_some());

@@ -604,7 +604,19 @@ impl Repository {
         })
     }
 
-    /// Flush payload writes, await dropped leases, and compact transient metadata.
+    /// Flush payload writes, await dropped leases and make committed data
+    /// durable while allowing readers to keep their snapshots.
+    pub async fn flush_committed(&self) -> Result<(), Error> {
+        self.inner.flush_committed().await.app()
+    }
+
+    /// Compact transient metadata. If a reader blocks local WAL truncation,
+    /// this returns [`ErrorKind::Busy`]. Retry after the reader finishes.
+    pub async fn checkpoint(&self) -> Result<(), Error> {
+        self.inner.checkpoint().await.app()
+    }
+
+    /// Run [`Self::flush_committed`] followed by [`Self::checkpoint`].
     /// Drop readers before the final flush: a live SQLite snapshot can make
     /// compaction report [`ErrorKind::Busy`]. Retry after releasing it, and await
     /// the final flush before shutting down the async runtime.

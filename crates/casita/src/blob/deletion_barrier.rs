@@ -52,7 +52,7 @@ impl CommitDurability {
     }
 
     /// Make every commit already written to the database durable.
-    async fn ensure(&self) -> io::Result<()> {
+    pub(crate) async fn ensure(&self) -> io::Result<()> {
         let database = self.0.clone();
         tokio::task::spawn_blocking(move || database.ensure())
             .await
@@ -95,7 +95,7 @@ impl Database {
         // process-scoped file locks alone: closing any descriptor of a locked
         // file would release them.
         File::open(&self.directory)?.sync_all()?;
-        tracing::debug!("flushed committed state before deleting payloads");
+        tracing::debug!("flushed committed state");
         #[cfg(all(test, unix))]
         self.flushes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

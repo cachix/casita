@@ -186,6 +186,42 @@ async fn flush_reclaims_streaming_publication_wal_without_collecting_payloads() 
 }
 
 #[tokio::test]
+async fn committed_data_reopens_from_the_wal_while_an_old_reader_is_live() {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = Repository::local(directory.path()).await.unwrap();
+    let reader = repo.metadata_reader().await.unwrap();
+    let root = name("published");
+    let key = repo
+        .import(casita::import::BlobImport::new(
+            &b"content"[..],
+            root.clone(),
+        ))
+        .await
+        .unwrap();
+    repo.flush_committed().await.unwrap();
+    assert!(reader.root(&root).await.unwrap().is_none());
+    assert!(wal_bytes(directory.path()) > 0);
+
+    // Keep the original snapshot open so closing the last connection
+    // cannot perform a checkpoint on our behalf.
+    let reopened = Repository::local(directory.path()).await.unwrap();
+    assert_eq!(reopened.root(&root).await.unwrap(), Some(key.clone()));
+    let mut payload = reopened.open_verified(&key).await.unwrap().unwrap();
+    let mut bytes = Vec::new();
+    payload.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"content");
+    drop(payload);
+    reopened.flush_committed().await.unwrap();
+    let error = reopened.checkpoint().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Busy);
+    assert_eq!(error.retry_disposition(), casita::RetryDisposition::Retry);
+    assert_eq!(repo.flush().await.unwrap_err().kind(), ErrorKind::Busy);
+    drop(reader);
+    reopened.checkpoint().await.unwrap();
+    assert!(wal_bytes(directory.path()) <= 4096);
+}
+
+#[tokio::test]
 async fn flush_waits_or_reports_busy_until_a_live_snapshot_is_released() {
     let directory = tempfile::tempdir().unwrap();
     let repository = Repository::local(directory.path()).await.unwrap();

@@ -131,6 +131,9 @@ loss cannot keep those deletions while losing the commit behind them. The
 repository reopens consistent, at an earlier revision. Casita flushes before
 every deletion batch, rather than on every commit. WAL size and modification
 time cannot identify commits that finished syncing after an earlier flush.
+An explicit `flush_committed()` also flushes the drive cache on macOS. Readers
+can stay open because the synced WAL is sufficient for recovery. A separate
+`checkpoint()` can reclaim WAL space once those readers finish.
 
 ## Physical payload behavior
 

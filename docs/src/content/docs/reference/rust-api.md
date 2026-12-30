@@ -28,7 +28,7 @@ and `IntegrityDisposition`.
 | Application metadata | `get`, `scan`, `commit` |
 | Names | `root`, `roots`, `set_root`, `compare_and_set_root`, `remove_root`, `root_retention`, `set_root_retention`, `set_root_with_retention`, `touch_root` |
 | Archives | `export_casitar` |
-| Maintenance | `preview_collection`, `collect`, `try_collect`, `vacuum`, `fsck`, `flush` |
+| Maintenance | `preview_collection`, `collect`, `try_collect`, `vacuum`, `fsck`, `flush_committed`, `checkpoint`, `flush` |
 
 `Importer<R>` is the sole public import contract for both repository handles.
 It consumes an input request and returns that importer's associated `Report` and
@@ -107,12 +107,16 @@ the imported root and its policy atomically.
 from one retained source snapshot and atomically creates or replaces the
 destination root, including an occupied destination name.
 
-Cloning a repository shares coordination and caches. Drop active readers before
-the final `flush()`, and await that flush before runtime shutdown.
-It finishes payload writes, dropped-lease cleanup, and transient metadata
-compaction. Local SQLite checkpoints report `ErrorKind::Busy` when a live
-snapshot prevents truncation; release the snapshot and retry. Checkpointing
-does not delete payload packs or catalog roots.
+Open one repository and clone it for each component to share coordination
+and caches. After publication, `flush_committed().await` finishes payload
+writes, drains dropped leases and makes committed metadata durable. Readers
+can keep their snapshots open. Schedule `checkpoint().await` separately to
+compact transient metadata. If a reader blocks local WAL truncation, retry
+`ErrorKind::Busy` after the reader finishes. Checkpointing leaves payload
+packs and catalog roots intact.
+
+The strict `flush().await` runs both operations in order. Drop sessions and
+readers before the final flush and await it before runtime shutdown.
 
 `CollectionReport` reports logical-object, physical-payload, and chunk counts.
 `IntegrityReport` exposes inspected counts, a revision, and `IntegrityIssue`

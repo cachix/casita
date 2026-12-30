@@ -309,6 +309,7 @@ where
         let (pin, payload_batch) = self.publication.admit_mutation(discovery).await?;
         Ok(MutationSession {
             repository: self,
+            retained: Default::default(),
             pin,
             protection: Arc::new(DataProtection {
                 _payload_batch: payload_batch,
@@ -330,14 +331,20 @@ where
     }
 }
 
+// Each batch shares one closure pin. Keep only the protection, so a pending
+// publication does not hold a read transaction open across staging.
+type RetainedClosures = BTreeMap<ObjectKey, Arc<DataProtection>>;
+
 /// One coordinated staging and mutation lifetime.
 ///
-/// The current writer protects published objects and reused selections until
-/// the next successful [`Self::rotate`] or until the session is dropped.
+/// Staging protection lasts until the next successful [`Self::rotate`] or
+/// session drop. Explicit [`Self::retain_existing`] holds are consumed by
+/// the next publication attempt.
 pub struct MutationSession<'a, PS, SS> {
     pub(super) repository: &'a Repository<PS, SS>,
     pub(super) protection: Arc<DataProtection>,
     pub(super) pin: crate::metadata::DataPinLease,
+    retained: std::sync::Mutex<RetainedClosures>,
 }
 
 impl<PS, SS> MutationSession<'_, PS, SS> {
@@ -390,6 +397,82 @@ where
             .payloads
             .write_scope()
             .with_pin(self.pin.clone())
+    }
+
+    /// Verify and protect an existing object and its closure through the next
+    /// publication. See [`Self::retain_existing_batch`] for lifetime and errors.
+    pub async fn retain_existing(&self, key: &ObjectKey) -> Result<(), RepositoryError> {
+        self.retain_existing_batch(std::slice::from_ref(key)).await
+    }
+
+    /// Retain committed closures without staging payloads or creating roots.
+    ///
+    /// Each call and the distinct pending keys are bounded by `max_batch_objects`.
+    /// A failed batch adds no pins. [`RepositoryError::RootNotPublishable`]
+    /// distinguishes a missing record from an invalid closure. As in
+    /// [`Repository::verify_closure_incremental`], existing verification facts
+    /// are trusted. Use [`Repository::verify_closure`] for a fresh audit.
+    ///
+    /// The next publication attempt takes all pending keys, including unused
+    /// ones, and releases their protection on commit or abort. Rotating or
+    /// dropping the session also releases pending keys. Use separate sessions
+    /// for independent publications. Publish roots or links from rooted
+    /// objects for lasting reachability.
+    #[tracing::instrument(name = "repository.retain_existing", skip_all, fields(objects = keys.len()))]
+    pub async fn retain_existing_batch(&self, keys: &[ObjectKey]) -> Result<(), RepositoryError> {
+        let limit = self.repository.limits.max_batch_objects;
+        if keys.len() > limit {
+            return Err(RepositoryError::LimitExceeded(format!(
+                "retaining {} objects exceeds batch limit {limit}",
+                keys.len()
+            )));
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let roots = keys.iter().cloned().collect::<BTreeSet<_>>();
+        let hold = self.repository.retention_hold_for(&roots).await?;
+        let snapshot = hold.snapshot();
+        // A hit proves both presence and completeness without decoding links.
+        // None is ambiguous: run the normal incremental walks for those keys.
+        let mut walks = Vec::new();
+        for page in keys.chunks(TRAVERSAL_PAGE) {
+            let hits = snapshot.validated_payload_batch(page).await?;
+            traversal::check_batch_len("validated_payload_batch", page.len(), hits.len())?;
+            for (key, hit) in page.iter().zip(hits) {
+                if hit.is_none() {
+                    walks.push((key.clone(), false));
+                }
+            }
+        }
+        if !walks.is_empty() {
+            plan::verify_walks(
+                self.repository,
+                snapshot,
+                &BTreeMap::new(),
+                &walks,
+                &[],
+                &mut Vec::new(),
+            )
+            .await?;
+        }
+
+        let mut retained = self.retained.lock().unwrap();
+        let added = roots
+            .iter()
+            .filter(|key| !retained.contains_key(*key))
+            .count();
+        if retained.len() + added > limit {
+            return Err(RepositoryError::LimitExceeded(format!(
+                "pending retained objects exceed batch limit {limit}"
+            )));
+        }
+        for key in roots {
+            retained
+                .entry(key)
+                .or_insert_with(|| hold.protection.clone());
+        }
+        Ok(())
     }
 
     /// Retain selected objects and their closures before reading reusable state.
@@ -1055,8 +1138,26 @@ where
     pub async fn publish_root_batch(
         &self,
         staged: Vec<StagedObject<'_>>,
-        batch: RootBatch,
+        mut batch: RootBatch,
     ) -> Result<ConditionalPublishResult, RepositoryError> {
+        let metadata = self
+            .root_batch_metadata(&mut batch)
+            .inspect_err(|_| self.retained.lock().unwrap().clear())?;
+        self.publish_inner_with_metadata(
+            staged,
+            batch.expectations,
+            batch.changes,
+            batch.revision,
+            ClosurePublication::default(),
+            metadata,
+        )
+        .await
+    }
+
+    fn root_batch_metadata(
+        &self,
+        batch: &mut RootBatch,
+    ) -> Result<Option<MetadataMutation>, RepositoryError> {
         if batch.changes.len() > self.repository.limits.max_root_changes {
             return Err(RepositoryError::LimitExceeded(format!(
                 "mutation has {} root changes, limit is {}",
@@ -1076,20 +1177,14 @@ where
                 )));
             }
         }
-        let metadata = if batch.policies.is_empty() {
+        Ok(if batch.policies.is_empty() {
             None
         } else {
-            Some(MetadataMutation::with_metadata(Vec::new(), batch.policies)?)
-        };
-        self.publish_inner_with_metadata(
-            staged,
-            batch.expectations,
-            batch.changes,
-            batch.revision,
-            ClosurePublication::default(),
-            metadata,
-        )
-        .await
+            Some(MetadataMutation::with_metadata(
+                Vec::new(),
+                std::mem::take(&mut batch.policies),
+            )?)
+        })
     }
 
     /// Publish one batch whose complete filesystem closures were established
@@ -1203,10 +1298,13 @@ where
         checks: Vec<crate::MetadataCheck>,
         changes: Vec<crate::MetadataChange>,
     ) -> Result<CommitResult, RepositoryError> {
-        if !self.repository.state.supports_metadata_records() {
-            return Err(MetadataError::UnsupportedMetadata.into());
+        let mutation = if self.repository.state.supports_metadata_records() {
+            MetadataMutation::with_metadata(checks, changes)
+        } else {
+            Err(MetadataError::UnsupportedMetadata)
         }
-        let mutation = MetadataMutation::with_metadata(checks, changes)?;
+        // This validation precedes the common publication path.
+        .inspect_err(|_| self.retained.lock().unwrap().clear())?;
         self.publish_metadata_mutation(staged, mutation).await
     }
 
@@ -1277,6 +1375,9 @@ where
     ) -> Result<ConditionalPublishResult, RepositoryError> {
         self.write_scope()
             .run(async {
+                // Take the pins before even validating the plan: a rejected
+                // publication ends this attempt too. Keep them across retries.
+                let retained = Arc::new(std::mem::take(&mut *self.retained.lock().unwrap()));
                 let plan = PublicationPlan::new(
                     self.repository,
                     staged,
@@ -1286,7 +1387,7 @@ where
                     closures,
                     metadata,
                 )?;
-                self.pin.protect(plan.inputs()).await?;
+                self.pin.protect(plan.inputs(&retained)).await?;
                 #[cfg(test)]
                 let phase = self.repository.time_publication_phase(0);
                 let mut state_commit = self.repository.publication.lock().await;
@@ -1316,15 +1417,15 @@ where
                     }
                     let verified = match &cached {
                         Some(verified) => verified,
-                        None => cached.insert(closure_phase!("verify", 1, plan.verify(self.repository, admitted.view()).await?)),
+                        None => cached.insert(closure_phase!("verify", 1, plan.verify(self.repository, admitted.view(), &retained).await?)),
                     };
                     let mut mutation = closure_phase!("mutation", 1, verified.mutation());
                     let base = publication::PublicationBase::from_snapshot(admitted.view());
                     let (_, snapshot_pin) = admitted.into_commit(&mut mutation);
-                    let protection = Arc::new((self.protection.clone(), snapshot_pin));
+                    let protection = Arc::new((self.protection.clone(), snapshot_pin, retained.clone()));
                     #[cfg(test)]
                     drop(phase);
-                    let (guard, committed) = if verified.metadata_only() {
+                    let (guard, committed) = if verified.metadata_only(&retained) {
                         self.repository
                             .publication
                             .commit_existing(

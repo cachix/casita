@@ -127,6 +127,9 @@ async fn only_requested_directory_targets_are_marked_and_none_are_permanent_root
 #[path = "support/counting_blob_store.rs"]
 mod counting_blob_store;
 
+#[path = "closure_publication/retain_existing.rs"]
+mod retain_existing;
+
 #[tokio::test]
 async fn existing_targets_acquire_reusable_witnesses_without_new_objects() {
     use std::sync::atomic::Ordering;

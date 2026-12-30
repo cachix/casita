@@ -99,7 +99,7 @@ impl<'hold> PublicationPlan<'hold> {
     }
 
     /// The session already holds the closures it proved in earlier batches.
-    pub(super) fn inputs(&self) -> BTreeSet<PinResource> {
+    pub(super) fn inputs(&self, retained: &RetainedClosures) -> BTreeSet<PinResource> {
         let mut inputs = BTreeSet::new();
         for record in self.overlay.values() {
             inputs.insert(PinResource::Object(record.key().clone()));
@@ -108,6 +108,14 @@ impl<'hold> PublicationPlan<'hold> {
         for change in &self.root_changes {
             if let RootChange::Set { target, .. } = change {
                 inputs.insert(PinResource::Object(target.clone()));
+            }
+        }
+        // Do not extend an explicit, one-publication hold to the lifetime
+        // of the staging pin. Staged records and explicitly requested
+        // closure witnesses keep their usual staging protection.
+        for key in retained.keys() {
+            if !self.overlay.contains_key(key) {
+                inputs.remove(&PinResource::Object(key.clone()));
             }
         }
         inputs.extend(
@@ -163,6 +171,7 @@ impl<'hold> PublicationPlan<'hold> {
         &self,
         repository: &Repository<PS, SS>,
         snapshot: &dyn MetadataSnapshot,
+        retained: &RetainedClosures,
     ) -> Result<VerifiedPublication<'_>, RepositoryError> {
         let overlay = &self.overlay;
         let closures = &self.closures;
@@ -241,56 +250,83 @@ impl<'hold> PublicationPlan<'hold> {
                 walks.push((target, false));
             }
         }
-        // Every walk shares the objects earlier walks proved, so each object
-        // is read at most once per publication.
-        // Only walks that witness what they visit collect it: the proof set
-        // spills, but this list stays in memory until the commit.
-        let mut proven = SpillSet::new(repository.spill_area(), "publication");
-        let mut visited = Vec::new();
-        // Reserve room in a page for descendants as well as root records.
-        // Narrow spill budgets and single-root publications use the original walk.
-        let capacity = TRAVERSAL_PAGE.min(repository.spill_limits().max_memory_objects);
-        for group in walks.chunks((capacity / closure::PublicationPage::LEVELS).max(1)) {
-            let page = closure::PublicationPage::load(
+        // A retained key has already passed these same rules and its
+        // immutable graph has been pinned continuously since verification.
+        if !retained.is_empty() {
+            walks.retain(|(key, _)| !retained.contains_key(key));
+        }
+        if !walks.is_empty() {
+            verify_walks(
+                repository,
                 snapshot,
                 overlay,
-                formats,
-                group,
-                capacity,
-                repository.limits.max_traversal_objects,
+                &walks,
+                &retained.keys().cloned().collect::<Vec<_>>(),
+                &mut newly_verified,
             )
             .await?;
-            for (target, witness_visited) in group {
-                let mut verifier = repository.closure_verifier().with_proofs(&mut proven);
-                verifier.page = page.as_ref();
-                let status = verify_closure_with(
-                    verifier,
-                    snapshot,
-                    overlay,
-                    target,
-                    None,
-                    ClosureAudit::Incremental,
-                    witness_visited.then_some(&mut visited),
-                )
-                .await?;
-                #[cfg(test)]
-                repository.record_witness_inventory(visited.len());
-                match status {
-                    ClosureStatus::Complete { .. } => newly_verified.append(&mut visited),
-                    status => {
-                        return Err(RepositoryError::RootNotPublishable {
-                            root: target.clone(),
-                            status,
-                        });
-                    }
-                }
-            }
         }
         Ok(VerifiedPublication {
             plan: self,
             witnesses: newly_verified,
         })
     }
+}
+
+/// Share incremental proofs across a bounded batch. Only walks that request
+/// witnesses collect the objects visited. Discard all proofs on failure.
+pub(super) async fn verify_walks<PS: BlobStore, SS>(
+    repository: &Repository<PS, SS>,
+    snapshot: &dyn MetadataSnapshot,
+    overlay: &BTreeMap<ObjectKey, ObjectRecord>,
+    walks: &[(ObjectKey, bool)],
+    retained: &[ObjectKey],
+    newly_verified: &mut Vec<ObjectKey>,
+) -> Result<(), RepositoryError> {
+    let formats = &repository.formats;
+    let mut proven = SpillSet::new(repository.spill_area(), "publication");
+    proven.insert_batch(retained).await?;
+    let mut visited = Vec::new();
+    // Reserve room in a page for descendants as well as root records.
+    // Narrow spill budgets and single-root publications use the original walk.
+    let capacity = TRAVERSAL_PAGE.min(repository.spill_limits().max_memory_objects);
+    for group in walks.chunks((capacity / closure::PublicationPage::LEVELS).max(1)) {
+        let page = closure::PublicationPage::load(
+            snapshot,
+            overlay,
+            formats,
+            group,
+            capacity,
+            repository.limits.max_traversal_objects,
+        )
+        .await?;
+        for (target, witness_visited) in group {
+            let mut verifier = repository.closure_verifier().with_proofs(&mut proven);
+            verifier.page = page.as_ref();
+            let status = verify_closure_with(
+                verifier,
+                snapshot,
+                overlay,
+                target,
+                None,
+                ClosureAudit::Incremental,
+                witness_visited.then_some(&mut visited),
+            )
+            .await?;
+            #[cfg(test)]
+            repository.record_witness_inventory(visited.len());
+            match status {
+                ClosureStatus::Complete { .. } => newly_verified.append(&mut visited),
+                status => {
+                    return Err(RepositoryError::RootNotPublishable {
+                        root: target.clone(),
+                        status,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A commit must carry the witnesses for this exact set of staged records.
@@ -300,8 +336,8 @@ pub(super) struct VerifiedPublication<'a> {
 }
 
 impl VerifiedPublication<'_> {
-    pub(super) fn metadata_only(&self) -> bool {
-        self.plan.staged.is_empty() && self.plan.metadata.is_some()
+    pub(super) fn metadata_only(&self, retained: &RetainedClosures) -> bool {
+        self.plan.staged.is_empty() && (!retained.is_empty() || self.plan.metadata.is_some())
     }
 
     /// The backend consumes one owned mutation per attempt. Clone staged

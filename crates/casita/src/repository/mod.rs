@@ -119,6 +119,10 @@ use publication::Publication;
 
 /// Generic repository over one physical payload store and one logical state
 /// store.
+///
+/// Configure one handle and clone it for each in-process consumer. Clones
+/// share the backend handles, collection and publication locks, staging
+/// identity, retention ledger and caches. Profile edits are copy-on-write.
 pub struct Repository<PS, SS> {
     payloads: Arc<PS>,
     state: Arc<SS>,
@@ -157,18 +161,43 @@ impl<PS, SS> Clone for Repository<PS, SS> {
 }
 
 impl<PS, SS> Repository<PS, SS> {
-    /// Flush payload writes, await dropped leases, and compact transient metadata.
-    /// Release snapshots before the final flush; a checkpoint blocked by readers
-    /// returns a retryable busy error. Await cleanup before stopping the runtime.
-    pub async fn flush(&self) -> Result<(), RepositoryError>
+    /// Flush payload writes, drain tracked publication and lease cleanup, and
+    /// make acknowledged commits durable. Live readers can keep their snapshots.
+    /// This does not publish staged objects or request a metadata checkpoint.
+    pub async fn flush_committed(&self) -> Result<(), RepositoryError>
     where
         PS: BlobStore,
         SS: MetadataStore,
     {
         self.payloads().publication().flush().await?;
         crate::metadata::flush_repository_leases().await?;
+        // Local writers sync the WAL on commit. Some platforms also need
+        // a drive-cache flush after the last in-flight commit has settled.
+        if let Some(commits) = self.metadata().commit_durability() {
+            commits.ensure().await?;
+        }
+        Ok(())
+    }
+
+    /// Compact transient metadata. A live local snapshot can block WAL
+    /// truncation and return a retryable busy error. Retry after releasing it.
+    pub async fn checkpoint(&self) -> Result<(), RepositoryError>
+    where
+        SS: MetadataStore,
+    {
         self.metadata().compact_transient_state().await?;
         Ok(())
+    }
+
+    /// Run [`Self::flush_committed`] followed by [`Self::checkpoint`].
+    /// Release snapshots before the final flush and await it before shutdown.
+    pub async fn flush(&self) -> Result<(), RepositoryError>
+    where
+        PS: BlobStore,
+        SS: MetadataStore,
+    {
+        self.flush_committed().await?;
+        self.checkpoint().await
     }
 
     /// Erase backend types without rebuilding the repository's coordination,

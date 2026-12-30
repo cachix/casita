@@ -45,6 +45,16 @@ $ cargo doc --all-features --no-deps --open
 versus collection ownership to a custom composition sharing one local root.
 Only use it when every process opening those backends agrees on that root.
 
+### Sharing a repository
+
+Open and configure the repository once per process. Give each component a
+clone. Use `repo.clone().into_erased()` when a component needs type-erased
+backends. Both forms share the original payload and metadata handles, GC
+coordination, publication lock, staging identity, pin ledger and caches.
+Rebuilding a repository from its two backends creates a new staging identity
+and new in-process coordination. Separate processes can each open the same
+local path and coordinate through its durable pins and locks.
+
 ### Deployment profiles
 
 `RepositoryProfile` holds the deployment policy a repository applies on top of
@@ -128,6 +138,54 @@ Staging returns `StagedObject`, a sealed value tied to that exact repository
 instance. Namespace verification has already reproduced its identity and
 links. An arbitrary `ObjectRecord` is not accepted as a publication substitute.
 
+### Reusing committed objects
+
+Keep the producer's session or retention hold alive until the consumer has
+successfully retained the keys. This closes the gap in which collection
+could remove unnamed outputs. Use one session per independent publication.
+
+```rust
+# async fn example(path: &std::path::Path) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+use casita::experimental::{Repository, RootChange};
+
+let repo = Repository::local(path).await?;
+let consumer = repo.clone().into_erased();
+let producer = repo.mutation_session().await?;
+let object = producer.stage_blob(b"output").await?;
+let key = object.record().key().clone();
+producer.publish_unrooted(vec![object]).await?;
+
+let session = consumer.mutation_session().await?;
+session.retain_existing(&key).await?;
+drop(producer);
+let index = session.stage_blob(b"index").await?;
+let index_key = index.record().key().clone();
+session.publish(vec![index], vec![
+    RootChange::Set { name: "result/data".parse()?, target: key },
+    RootChange::Set { name: "result/index".parse()?, target: index_key },
+]).await?;
+drop(session);
+repo.flush_committed().await?;
+# Ok(())
+# }
+```
+
+`retain_existing_batch(&keys)` checks one pinned snapshot. Each call and the
+distinct pending keys are bounded by `FormatLimits::max_batch_objects`.
+Verified closures and intrinsically complete records need no payload I/O.
+Other keys use incremental verification. A failed batch adds no protection.
+Match `RepositoryError::RootNotPublishable` and its `ClosureStatus` to
+distinguish missing records from invalid graphs. Use `verify_closure` to
+audit stored bytes even when verification facts exist.
+
+Retention creates no root or commit. The next publication attempt consumes
+all pending holds, including on conflict or error. Dropping or successfully
+rotating the session releases unused holds. For lasting reachability, publish
+the keys as roots or link them from a rooted object. Opaque metadata bytes
+have no GC links.
+
+### Publication methods
+
 Publication choices include:
 
 - `publish_unrooted` for verified records only;
@@ -196,8 +254,8 @@ retention-policy change in the same commit. `expected: None` requires absence;
 `retention: None` preserves the policy. An explicit policy requires a backend
 that supports root retention.
 
-A session protects published objects and reused selections until its next
-successful rotation or until the session is dropped. `rotate`
+The staging pin protects staged objects and their published closures until
+the next successful rotation or until the session is dropped. `rotate`
 replaces the session's staging pin and payload batch within the same admitted
 operation, without repeating start-of-mutation maintenance or discovery, so a
 long writer can release what earlier publications pinned. Publish roots or
