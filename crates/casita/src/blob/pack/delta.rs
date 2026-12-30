@@ -284,13 +284,18 @@ pub(super) fn replay_index_delta(
     lazy: &mut LazyCatalogOverlay,
     bytes: &[u8],
 ) -> io::Result<()> {
-    let delta = decode_delta_metadata(bytes)?;
-    lazy.apply(&delta);
-    apply_decoded_index_delta(index, delta);
+    decode_delta_metadata(bytes)?.replay(index, lazy);
     Ok(())
 }
 
-fn decode_delta_metadata(bytes: &[u8]) -> io::Result<DecodedIndexDelta> {
+impl DecodedIndexDelta {
+    pub(super) fn replay(self, index: &mut Index, lazy: &mut LazyCatalogOverlay) {
+        lazy.apply(&self);
+        apply_decoded_index_delta(index, self);
+    }
+}
+
+pub(super) fn decode_delta_metadata(bytes: &[u8]) -> io::Result<DecodedIndexDelta> {
     if bytes.get(..8) != Some(INDEX_DELTA_MAGIC_V1.as_slice()) {
         return Err(io::Error::other("invalid pack index delta"));
     }

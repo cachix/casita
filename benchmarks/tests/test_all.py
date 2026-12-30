@@ -369,6 +369,8 @@ class AllSuiteTests(unittest.TestCase):
             module = importlib.import_module(entry["target"])
             if hasattr(module, "build_parser"):
                 extras = ["--s3-url", "s3://bucket/test"] if identifier == "s3-pack" else []
+                if identifier == "gcc-reopen":
+                    extras += ["--snapshot", "/snapshot"]
                 if identifier == "nixpkgs":
                     extras += ["--nixpkgs", "/source"]
                 module.build_parser().parse_args([*args, *extras, "--output", "/result.json"])

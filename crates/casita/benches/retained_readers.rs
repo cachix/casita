@@ -203,14 +203,72 @@ fn reopen(runtime: &tokio::runtime::Runtime, publications: usize) {
     }
 }
 
+// The GCC snapshot runner gives each process an independently synced clone.
+// Keep the two-worker runtime and direct repository calls of the original probe.
+#[cfg(target_os = "linux")]
+async fn measure_gcc(path: &Path) {
+    fn cpu() -> Duration {
+        use rustix::time::{ClockId, clock_gettime};
+        let now = clock_gettime(ClockId::ProcessCPUTime);
+        Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+    }
+
+    let ledger = path.join("casita.sqlite.online-pins");
+    let initialized = ledger.try_exists().unwrap();
+    let wall = Instant::now();
+    let start = cpu();
+    let repo = CoreRepository::local(path).await.unwrap();
+    let open_cpu = cpu() - start;
+    let open = wall.elapsed();
+    assert_eq!(ledger.try_exists().unwrap(), initialized);
+
+    let wall = Instant::now();
+    let start = cpu();
+    let reader = repo.retained_reader().await.unwrap();
+    let retain_cpu = cpu() - start;
+    let retain = wall.elapsed();
+    assert!(ledger.metadata().unwrap().len() >= 2 * 1024 * 1024);
+    let name = "obrador/config/store-dir".parse().unwrap();
+    let key = reader.root(&name).await.unwrap().unwrap();
+    let mut stream = reader.open(&key).await.unwrap().unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"/nix/store");
+    drop(stream);
+    drop(reader);
+    repo.flush().await.unwrap();
+    println!(
+        "{}",
+        json!({
+            "scenario": "gcc-reopen", "ledger_initialized": initialized,
+            "repository_open_cpu_seconds": open_cpu.as_secs_f64(),
+            "first_reader_cpu_seconds": retain_cpu.as_secs_f64(),
+            "repository_open_seconds": open.as_secs_f64(),
+            "first_reader_seconds": retain.as_secs_f64(), "correctness": "passed"
+        })
+    );
+}
+
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    #[cfg(target_os = "linux")]
+    if mode.as_deref() == Some("--measure-gcc".as_ref()) {
+        let path = args.next().unwrap();
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(measure_gcc(Path::new(&path)));
+        return;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
         .build()
         .unwrap();
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "--measure-reopen") {
+    if mode.is_some_and(|arg| arg == "--measure-reopen") {
         let path = args.next().unwrap();
         let count = args.next().unwrap().into_string().unwrap().parse().unwrap();
         runtime.block_on(measure_reopen(Path::new(&path), count));

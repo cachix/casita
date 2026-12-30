@@ -513,7 +513,9 @@ pub(super) fn lookup_catalog_run_chunk_block(
     }))
 }
 
-pub(super) fn decode_catalog_run(bytes: &[u8]) -> io::Result<CatalogRun> {
+/// Retain the encoded run for the catalog witness and pass its validated
+/// metadata directly to replay. Only encoding a query index needs patch.chunks.
+pub(super) fn decode_catalog_run(bytes: &[u8]) -> io::Result<(CatalogRun, DecodedIndexDelta)> {
     const HEADER_LEN: usize = 8 + 8 + 8 + DIGEST_LEN + 8;
     if bytes.len() < HEADER_LEN
         || (bytes[..8] != CATALOG_RUN_MAGIC_V1 && bytes[..8] != CATALOG_RUN_MAGIC_V2)
@@ -541,12 +543,15 @@ pub(super) fn decode_catalog_run(bytes: &[u8]) -> io::Result<CatalogRun> {
         let tail = catalog_run_query_tail(bytes.len() as u64)?;
         decode_catalog_run_query_tail(&bytes[tail.clone()], tail.start, bytes.len())?;
     }
-    decode_index_delta(&delta)?;
-    Ok(CatalogRun {
-        first_generation,
-        last_generation,
-        delta,
-    })
+    let metadata = delta::decode_delta_metadata(&delta)?;
+    Ok((
+        CatalogRun {
+            first_generation,
+            last_generation,
+            delta,
+        },
+        metadata,
+    ))
 }
 
 pub(super) fn merge_catalog_runs(runs: &[CatalogRun]) -> io::Result<CatalogRun> {
@@ -636,7 +641,7 @@ mod tests {
             delta,
         };
         let encoded = encode_catalog_run(&run).unwrap();
-        assert!(decode_catalog_run(&encoded).is_ok_and(|decoded| decoded == run));
+        assert!(decode_catalog_run(&encoded).is_ok_and(|(decoded, _)| decoded == run));
         let mut corrupt = encoded.to_vec();
         *corrupt.last_mut().unwrap() ^= 1;
         assert!(decode_catalog_run(&corrupt).is_err());
@@ -655,6 +660,12 @@ mod tests {
             delta: encode_index_delta(&Index::default(), &next).unwrap(),
         };
         let encoded = encode_catalog_run(&run).unwrap();
+        let (_, metadata) = decode_catalog_run(&encoded).unwrap();
+        assert_eq!(metadata.patch.chunks.len(), 0);
+        let mut replayed = Index::default();
+        metadata.replay(&mut replayed, &mut LazyCatalogOverlay::default());
+        assert_eq!(replayed.chunks.get(&wanted.digest).unwrap().pack, pack);
+
         let query = catalog_run_query_ref(&encoded).unwrap();
         let start = usize::try_from(query.offset).unwrap();
         let index = decode_catalog_run_query_tail(&encoded[start..], start, encoded.len()).unwrap();

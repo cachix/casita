@@ -1652,6 +1652,16 @@
       ]
     },
     {
+      "id": "gcc-reopen",
+      "suite_id": "repository-e2e",
+      "title": "GCC store reopen and first retained reader CPU time on Linux",
+      "kind": "module",
+      "target": "benchmarks.suites.gcc_reopen",
+      "boundaries": {"ledger_initialized": [false, true], "clone_synced": [true, false]},
+      "profiles": ["smoke", "standard"],
+      "correctness": ["unchanged named roots including the pinned GCC wrapper", "exact store directory bytes", "absent and initialized pin ledgers"]
+    },
+    {
       "id": "retained-readers",
       "suite_id": "repository-e2e",
       "title": "Local repository reopen, first reader, process-owned sessions, durable holds, reader fanout and GC",

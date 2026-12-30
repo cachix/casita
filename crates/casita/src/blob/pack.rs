@@ -2447,10 +2447,6 @@ impl PackedChunks {
         decode_shard_map(&bytes)
     }
 
-    async fn load_catalog_run(&self, reference: CatalogRunRef) -> io::Result<CatalogRun> {
-        self.reader().load_catalog_run(reference).await
-    }
-
     /// Download and authenticate one immutable run into bounded local scratch
     /// space. A carry performs one whole-object GET per input run, avoiding
     /// both range-request amplification and a run-sized heap allocation.

@@ -266,8 +266,8 @@ impl PackReader {
             ..LazyCatalogOverlay::default()
         };
         for (level, reference) in ordered {
-            let run = self.load_catalog_run(reference.clone()).await?;
-            delta::replay_index_delta(&mut overlay, &mut materialized, &run.delta)?;
+            let (run, metadata) = self.load_catalog_run(reference.clone()).await?;
+            metadata.replay(&mut overlay, &mut materialized);
             loaded.insert(*level, run);
         }
         for delta in &snapshot.root_deltas {
@@ -389,7 +389,7 @@ impl PackReader {
     pub(super) async fn load_catalog_run(
         &self,
         reference: CatalogRunRef,
-    ) -> io::Result<CatalogRun> {
+    ) -> io::Result<(CatalogRun, DecodedIndexDelta)> {
         self.read_counters
             .index_requests
             .fetch_add(1, Ordering::Relaxed);
@@ -422,7 +422,7 @@ impl PackReader {
             ));
         }
         let started = Instant::now();
-        let run = decode_catalog_run(&bytes)?;
+        let (run, metadata) = decode_catalog_run(&bytes)?;
         self.read_counters.index_decode_nanos.fetch_add(
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -432,7 +432,7 @@ impl PackReader {
         {
             return Err(io::Error::other("catalog run generation mismatch"));
         }
-        Ok(run)
+        Ok((run, metadata))
     }
 
     pub(super) async fn load_catalog_run_query_index(
@@ -789,7 +789,7 @@ impl PackReader {
             let mut run_refs = root.runs.iter().collect::<Vec<_>>();
             run_refs.sort_unstable_by_key(|(_, run)| run.first_generation);
             for (level, reference) in run_refs {
-                let run = match self.load_catalog_run(reference.clone()).await {
+                let (run, metadata) = match self.load_catalog_run(reference.clone()).await {
                     Ok(run) => run,
                     Err(_) => {
                         return Ok(LoadedIndexCatalog {
@@ -799,7 +799,7 @@ impl PackReader {
                         });
                     }
                 };
-                delta::replay_index_delta(&mut index, &mut lazy, &run.delta)?;
+                metadata.replay(&mut index, &mut lazy);
                 witness.runs.insert(*level, run);
             }
         }

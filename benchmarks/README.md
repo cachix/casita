@@ -2542,9 +2542,11 @@ separate dashboard observations.
 ## Local repository reopen and retained readers
 
 The [retained reader benchmark](retained-readers.md) times opening a local
-repository and acquiring its first reader in separate processes with and
-without an initialized pin ledger. Run its startup cases with
-`benchmark run retained-readers -- --reopen`.
+repository and acquiring its first reader in fresh processes with and
+without an initialized pin ledger. Run the synthetic startup cases with
+`benchmark run retained-readers -- --reopen`. The [GCC snapshot
+comparison](retained-readers.md#gcc-store-reopen-on-linux) also records
+process CPU time on Linux and supports alternating pairs of binaries.
 
 ## Online holds under contention
 

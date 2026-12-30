@@ -93,6 +93,7 @@ SMOKE = {
     "native-fskit-launch-density-explicit-xattrs": ["--profile", "smoke"],
     "memory-snapshots": ["--profile", "smoke"],
     "obrador-reads": ["--profile", "smoke"],
+    "gcc-reopen": [],
     "ledger-boundaries": ["--profile", "smoke"],
     "pin-protocol": ["--profile", "smoke"],
     "pin-protocol-s3": ["--profile", "smoke"],
@@ -195,6 +196,8 @@ def build_commands(selected, build_dir):
     for suite in selected:
         if suite == "core-primitives":
             names.update(CORE_BENCHES)
+        elif suite == "gcc-reopen":
+            names.add("retained_readers")
         elif suite in {"online-holds", "retained-readers", "transfer-holds", "root-prefix"}:
             names.add(suite.replace("-", "_"))
         elif suite in SUITE_BUILD_SPECS:
@@ -273,7 +276,11 @@ def suite_arguments(identifier, binary_dir, profile, repetitions):
             arguments += ["--compare-file-workers", *limits]
     if identifier == "fsck":
         arguments += ["--seed-probe", str(binary_dir / "casita-lib-test")]
-    if identifier in LIBRARY_PROBES:
+    if identifier == "gcc-reopen":
+        arguments += ["--probe-binary", str(binary_dir / "retained_readers")]
+        if profile == "standard":
+            arguments.append("--include-unsynced")
+    elif identifier in LIBRARY_PROBES:
         arguments += ["--probe-binary", str(binary_dir / "casita-lib-test")]
     elif identifier in {"casitar", "file-publication", "casitar-scaling", "casitar-import-profile", "casitar-pin-profile", "casitar-quiet-import", "fault-and-recovery", "generations", "process-contention"}:
         arguments += ["--casita-bin", str(binary_dir / "casita")]
@@ -371,6 +378,7 @@ def main(argv=None):
     parser.add_argument("--bin-dir", type=pathlib.Path, help="retain prebuilt binaries in the shared artifact store instead of compiling")
     parser.add_argument("--build-dir", type=pathlib.Path, default=cli.ROOT / "target" / "benchmark-build")
     parser.add_argument("--nixpkgs", type=pathlib.Path)
+    parser.add_argument("--gcc-snapshot", type=pathlib.Path, help="closed GCC store for gcc-reopen on Linux")
     parser.add_argument("--cdcs-store-names", help="comma-separated Nix store names with rebuilt copies for the cdcs-corpus suite")
     parser.add_argument("--obrador-source", type=pathlib.Path, default=os.environ.get("CASITA_OBRADOR_SOURCE"))
     parser.add_argument("--timeout", type=int, default=3600)
@@ -458,6 +466,9 @@ def main(argv=None):
                     raise common.BenchmarkError("remote pin cost probe must emit all 40 cases")
                 save(output / "remote-pin-cost.json", {"samples": rows})
                 record.update(run)
+                continue
+            if suite == "gcc-reopen" and (sys.platform != "linux" or args.gcc_snapshot is None):
+                record.update(status="skipped", reason="gcc-reopen requires Linux and --gcc-snapshot")
                 continue
             if suite == "obrador-reads" and args.obrador_source is None:
                 record.update(status="skipped", reason="--obrador-source is required for the external application workload")
@@ -563,6 +574,8 @@ def main(argv=None):
                     collect_criterion(output, output / "criterion")
                 continue
             arguments = suite_arguments(suite, binary_dir, args.profile, args.repetitions)
+            if suite == "gcc-reopen":
+                arguments += ["--snapshot", str(args.gcc_snapshot.resolve())]
             if suite == "nixpkgs":
                 arguments += ["--nixpkgs", str(args.nixpkgs.resolve())]
             if suite in ("git-fetch-s3", "git-fetch-local", "git-pack-cached") and args.nixpkgs is not None:

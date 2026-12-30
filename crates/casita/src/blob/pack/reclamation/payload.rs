@@ -238,8 +238,8 @@ impl PackedChunks {
             }
         }
         for reference in loaded.lazy.run_refs.values() {
-            let run = self.load_catalog_run(reference.clone()).await?;
-            self.mark_index_payloads(&decode_index_delta(&run.delta)?.patch, retained);
+            let (_, metadata) = self.reader().load_catalog_run(reference.clone()).await?;
+            self.mark_index_payloads(&metadata.patch, retained);
         }
         Ok(())
     }
