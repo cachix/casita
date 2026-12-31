@@ -646,6 +646,18 @@
       ]
     },
     {
+      "id": "touch-roots",
+      "suite_id": "state-and-publication",
+      "title": "Checked local retention updates across the 64-root commit boundary",
+      "kind": "command",
+      "target": [
+        "cargo", "test", "--release", "-p", "casita", "--features", "experimental", "--lib",
+        "repository::tests::benchmark_touch_roots", "--", "--exact", "--ignored", "--nocapture"
+      ],
+      "root_counts": [1, 8, 31, 63, 64, 65],
+      "correctness": ["unchanged targets", "only consumed policies refreshed", "commit count"]
+    },
+    {
       "id": "remote-pin-cost",
       "suite_id": "state-and-publication",
       "title": "Production remote pin edit and wire-codec request accounting",

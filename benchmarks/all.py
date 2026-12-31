@@ -368,6 +368,14 @@ def collect_criterion(output, criterion_home):
         "configuration": {"profile": "criterion", "statistic": "per-process Criterion median"}, "samples": samples})
 
 
+def command_samples(output, suite):
+    # With one test thread, libtest may print its test label and the
+    # first sample on the same line.
+    prefix = suite.replace("-", "_") + "_sample "
+    return [json.loads(line.partition(prefix)[2])
+            for line in output.splitlines() if prefix in line]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=pathlib.Path, help="fresh result directory; default: benchmarks/results/<UTC time>-<unique ID>")
@@ -414,7 +422,7 @@ def main(argv=None):
             binary_dir.mkdir()
             save(output / "artifacts.json", {path.name: storage.retain_binary(path, binary_dir / path.name)
                  for path in args.bin_dir.resolve().iterdir() if path.is_file()})
-        elif set(selected) <= {"filesystem-transports", "erofs-transports", "pin-protocol", "pin-protocol-s3", "pin-http", "remote-pin-cost", "native-fskit", "native-fskit-portable", "native-fskit-repository", "native-fskit-launch", "native-fskit-launch-uncached", "native-fskit-launch-eager", "native-fskit-launch-enumeration-uncached", "native-fskit-launch-density-enumeration-uncached", "native-fskit-launch-density", "native-fskit-launch-density-phases", "native-fskit-launch-capabilities", "native-fskit-launch-zero-times", "native-fskit-first-launch", "native-fskit-workloads", "native-fskit-workloads-readers-16", "native-fskit-workloads-uncached", "native-fskit-workloads-read-trace", "native-fskit-first-launch-uncached", "native-fskit-launch-density-filename-bytes", "native-fskit-launch-profile", "native-fskit-launch-explicit-xattrs", "native-fskit-launch-density-explicit-xattrs"}:
+        elif set(selected) <= {"filesystem-transports", "erofs-transports", "pin-protocol", "pin-protocol-s3", "pin-http", "remote-pin-cost", "touch-roots", "native-fskit", "native-fskit-portable", "native-fskit-repository", "native-fskit-launch", "native-fskit-launch-uncached", "native-fskit-launch-eager", "native-fskit-launch-enumeration-uncached", "native-fskit-launch-density-enumeration-uncached", "native-fskit-launch-density", "native-fskit-launch-density-phases", "native-fskit-launch-capabilities", "native-fskit-launch-zero-times", "native-fskit-first-launch", "native-fskit-workloads", "native-fskit-workloads-readers-16", "native-fskit-workloads-uncached", "native-fskit-workloads-read-trace", "native-fskit-first-launch-uncached", "native-fskit-launch-density-filename-bytes", "native-fskit-launch-profile", "native-fskit-launch-explicit-xattrs", "native-fskit-launch-density-explicit-xattrs"}:
             # These suites need no shared build or build their own probe.
             binary_dir = output / "bin"
             binary_dir.mkdir()
@@ -455,16 +463,15 @@ def main(argv=None):
                     record.update(runs=[run, control], status="passed" if
                                   all(r["status"] == "passed" for r in (run, control)) else "failed")
                 continue
-            if suite == "remote-pin-cost":
+            if suite in {"remote-pin-cost", "touch-roots"}:
                 entry = next(entry for entry in entries if entry["id"] == suite)
-                log = output / "remote-pin-cost.log"
+                log = output / f"{suite}.log"
                 run = execute(entry["target"], log, args.timeout, run_environment)
-                rows = [json.loads(line.removeprefix("remote_pin_cost_sample "))
-                        for line in log.read_text().splitlines()
-                        if line.startswith("remote_pin_cost_sample ")]
-                if run["status"] == "passed" and len(rows) != 40:
-                    raise common.BenchmarkError("remote pin cost probe must emit all 40 cases")
-                save(output / "remote-pin-cost.json", {"samples": rows})
+                rows = command_samples(log.read_text(), suite)
+                expected = 40 if suite == "remote-pin-cost" else 2 * len(entry["root_counts"])
+                if run["status"] == "passed" and len(rows) != expected:
+                    raise common.BenchmarkError(f"{suite} probe must emit all {expected} cases")
+                save(output / f"{suite}.json", {"samples": rows})
                 record.update(run)
                 continue
             if suite == "gcc-reopen" and (sys.platform != "linux" or args.gcc_snapshot is None):

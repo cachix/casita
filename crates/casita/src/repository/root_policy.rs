@@ -135,37 +135,68 @@ where
         name: &RootName,
         target: &ObjectKey,
     ) -> Result<(), RepositoryError> {
+        self.touch_roots(&[(name, target)]).await
+    }
+
+    /// Record successful uses in input order. Each bounded transaction checks
+    /// both the target and the previous policy. A stale hit is skipped without
+    /// losing the other updates. Earlier groups can commit before an error.
+    pub async fn touch_roots(
+        &self,
+        mut roots: &[(&RootName, &ObjectKey)],
+    ) -> Result<(), RepositoryError> {
         if !self.state.supports_root_retention() {
             return Ok(());
         }
-        let key = policy_key(name);
-        let current = self.state.get_records(std::slice::from_ref(&key)).await?;
-        let Some(current) = current.into_iter().next().flatten() else {
-            return Ok(());
-        };
-        if last_use(&current).is_none() {
-            return Ok(());
+        while !roots.is_empty() {
+            // A mutation may change a policy only once. Start a new group at
+            // a repeated name so even different targets retain request order.
+            let mut seen = BTreeSet::new();
+            let count = roots
+                .iter()
+                .take(64)
+                .take_while(|(name, _)| seen.insert(*name))
+                .count();
+            let (group, rest) = roots.split_at(count);
+            roots = rest;
+            let keys: Vec<_> = group.iter().map(|(name, _)| policy_key(name)).collect();
+            let current = self.state.get_records(&keys).await?;
+            let mut pending = Vec::new();
+            for ((&(name, target), key), value) in group.iter().zip(keys).zip(current) {
+                if let Some(old) = value.filter(|v| last_use(v).is_some()) {
+                    pending.push((name, target, key, old));
+                }
+            }
+            while !pending.is_empty() {
+                let mut checks = Vec::with_capacity(2 * pending.len());
+                let mut changes = Vec::with_capacity(pending.len());
+                for &(name, target, ref key, ref old) in &pending {
+                    checks.push(MetadataCheck::Root {
+                        name: name.clone(),
+                        expected: Some(target.clone()),
+                    });
+                    checks.push(MetadataCheck::Record {
+                        key: key.clone(),
+                        expected: Some(old.clone()),
+                    });
+                    changes.push(MetadataChange::Set {
+                        key: key.clone(),
+                        value: policy_value(),
+                    });
+                }
+                let mutation = MetadataMutation::with_metadata(checks, changes)?;
+                match self.state.commit_checked(mutation).await {
+                    Ok(_) => break,
+                    Err(MetadataError::CheckFailed { index }) => {
+                        // Each hit has two checks in the same order as pending.
+                        // Preserve the newer policy and retry only unaffected hits.
+                        pending.remove(index / 2);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
         }
-        let mutation = MetadataMutation::with_metadata(
-            vec![
-                MetadataCheck::Root {
-                    name: name.clone(),
-                    expected: Some(target.clone()),
-                },
-                MetadataCheck::Record {
-                    key: key.clone(),
-                    expected: Some(current),
-                },
-            ],
-            vec![MetadataChange::Set {
-                key,
-                value: policy_value(),
-            }],
-        )?;
-        match self.state.commit_checked(mutation).await {
-            Ok(_) | Err(MetadataError::CheckFailed { .. }) => Ok(()),
-            Err(error) => Err(error.into()),
-        }
+        Ok(())
     }
 }
 

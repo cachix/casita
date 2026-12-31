@@ -2,6 +2,133 @@ use super::collection::{mark_named_roots, mark_pin_scopes};
 use super::*;
 
 #[tokio::test]
+async fn touch_roots_preserves_stale_and_permanent_entries_and_refreshes_peers() {
+    let repository = Repository::memory().unwrap();
+    let session = repository.mutation_session().await.unwrap();
+    let blob = session.stage_blob(b"first").await.unwrap();
+    let first = blob.record().key().clone();
+    let permanent: RootName = "keep".parse().unwrap();
+    session
+        .publish_rooted(vec![blob], permanent.clone(), first.clone())
+        .await
+        .unwrap();
+    let other = session.stage_blob(b"other").await.unwrap();
+    let second = other.record().key().clone();
+    let replaced: RootName = "old".parse().unwrap();
+    session
+        .publish_rooted(vec![other], replaced.clone(), second.clone())
+        .await
+        .unwrap();
+    repository
+        .set_root_retention(&replaced, RootRetention::Evictable)
+        .await
+        .unwrap();
+    let names: Vec<RootName> = ["left", "right"]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+    for name in &names {
+        repository
+            .set_root_with_retention(name.clone(), first.clone(), RootRetention::Evictable)
+            .await
+            .unwrap();
+    }
+    let missing: RootName = "missing".parse().unwrap();
+    let keys = [&names[0], &replaced, &names[1], &permanent, &missing].map(root_policy::policy_key);
+    let read = || repository.metadata().get_records(&keys);
+    let before = read().await.unwrap();
+    repository.touch_roots(&[]).await.unwrap();
+    repository
+        .touch_roots(&[
+            (&names[0], &first),
+            (&replaced, &first),
+            (&permanent, &first),
+            (&missing, &first),
+            (&names[1], &first),
+            (&names[0], &second),
+        ])
+        .await
+        .unwrap();
+    let after = read().await.unwrap();
+    for i in [0, 2] {
+        assert!(after[i] > before[i]);
+    }
+    for i in [1, 3, 4] {
+        assert_eq!(before[i], after[i]);
+    }
+    assert_eq!(
+        repository
+            .metadata()
+            .snapshot()
+            .await
+            .unwrap()
+            .root(&replaced)
+            .await
+            .unwrap(),
+        Some(second)
+    );
+}
+
+#[tokio::test]
+#[ignore = "local checked root update benchmark"]
+async fn benchmark_touch_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::local(dir.path()).await.unwrap();
+    let session = repo.mutation_session().await.unwrap();
+    let blob = session.stage_blob(b"shared").await.unwrap();
+    let target = blob.record().key().clone();
+    session
+        .publish_rooted(vec![blob], "keep".parse().unwrap(), target.clone())
+        .await
+        .unwrap();
+    let names: Vec<RootName> = (0..65)
+        .map(|i| format!("cache/{i}").parse().unwrap())
+        .collect();
+    for name in &names {
+        repo.set_root_with_retention(name.clone(), target.clone(), RootRetention::Evictable)
+            .await
+            .unwrap();
+    }
+    for count in [1, 8, 31, 63, 64, 65] {
+        let hits: Vec<_> = names[..count].iter().map(|name| (name, &target)).collect();
+        let keys: Vec<_> = names.iter().map(root_policy::policy_key).collect();
+        for width in [1, 64] {
+            let before = repo.metadata().get_records(&keys).await.unwrap();
+            let generation = repo
+                .metadata()
+                .snapshot()
+                .await
+                .unwrap()
+                .generation()
+                .unwrap();
+            let start = std::time::Instant::now();
+            for group in hits.chunks(width) {
+                repo.touch_roots(group).await.unwrap();
+            }
+            let elapsed = start.elapsed();
+            let snapshot = repo.metadata().snapshot().await.unwrap();
+            let commits = snapshot.generation().unwrap() - generation;
+            assert_eq!(commits, count.div_ceil(width) as u64);
+            let after = repo.metadata().get_records(&keys).await.unwrap();
+            for (i, name) in names.iter().enumerate() {
+                assert_eq!(snapshot.root(name).await.unwrap().as_ref(), Some(&target));
+                if i < count {
+                    assert!(after[i] > before[i]);
+                } else {
+                    assert_eq!(after[i], before[i]);
+                }
+            }
+            println!(
+                "touch_roots_sample {}",
+                serde_json::json!({
+                    "roots": count, "width": width, "commits": commits, "elapsed_us": elapsed.as_micros()
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn pressure_eviction_selects_oldest_opted_in_root_and_preserves_shared_data() {
     let repository = Repository::new(
         crate::MemoryBlobStore::new(),
