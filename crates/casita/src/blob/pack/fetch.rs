@@ -5,6 +5,7 @@ use crate::blob::chunked_reader::{ChunkSource, ChunkedReader};
 use crate::byte_budget::ByteBudget;
 
 const WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+const SEEK_WINDOW_BYTES: u64 = 128 * 1024;
 const BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) struct Cache {
@@ -130,6 +131,7 @@ struct Cursor {
 struct Source {
     context: Arc<Context>,
     cursor: Mutex<Cursor>,
+    after_seek: bool,
     #[cfg(test)]
     profile: Option<Arc<SeekProfile>>,
 }
@@ -157,6 +159,7 @@ pub(super) fn reader(
         .map(|c| (c.digest, c.size))
         .collect::<Vec<_>>();
     let source = Source {
+        after_seek: false,
         #[cfg(test)]
         profile: None,
         context: Arc::new(Context {
@@ -197,7 +200,7 @@ pub(super) fn stream(
         decode,
     });
     Box::pin(async_stream::try_stream! {
-        let mut frames = context.frames(0);
+        let mut frames = context.frames(0, false);
         let mut hasher = blake3::Hasher::new();
         while let Some(frame) = frames.try_next().await? {
             let size = usize::try_from(frame.chunk.size).map_err(io::Error::other)?;
@@ -235,6 +238,10 @@ struct Request {
     members: Vec<usize>,
 }
 
+fn within_gap_budget(gap: u64, useful: u64) -> bool {
+    gap.saturating_mul(4) <= useful
+}
+
 fn plan(needs: &[Need], window: u64) -> Vec<Request> {
     let mut packs: BTreeMap<PackId, Vec<usize>> = BTreeMap::new();
     let mut seen = HashSet::new();
@@ -250,7 +257,7 @@ fn plan(needs: &[Need], window: u64) -> Vec<Request> {
         let last = needs[*members.last().unwrap()].location;
         let end = last.offset + last.framed_len;
         let useful: u64 = members.iter().map(|i| needs[*i].location.framed_len).sum();
-        if end - start <= window && (end - start - useful).saturating_mul(4) <= useful {
+        if end - start <= window && within_gap_budget(end - start - useful, useful) {
             requests.push(Request {
                 pack,
                 start,
@@ -498,25 +505,68 @@ impl Context {
             .expect("a demanded window fetches at least its first chunk"))
     }
 
-    fn frames(self: &Arc<Self>, start: usize) -> BoxStream<'static, io::Result<Frame>> {
+    // A single large frame must always make progress, even in a small window.
+    fn window_end(&self, begin: usize, limit: u64) -> usize {
+        let mut bytes = 0u64;
+        for (at, chunk) in self.plan.chunks.iter().enumerate().skip(begin) {
+            let next = self.plan.frozen[&chunk.digest].0;
+            let total = bytes.saturating_add(next.framed_len);
+            if at > begin && total > limit {
+                // In logical order A C | B, a covering read for A C can
+                // pull in B, then the next window can read C again. Keep
+                // C and B together when growing a post-seek window. The
+                // window's total is an upper bound on useful bytes per pack.
+                if limit < WINDOW_BYTES && at - begin >= 2 {
+                    let location = |i: usize| self.plan.frozen[&self.plan.chunks[i].digest].0;
+                    let left = location(at - 2);
+                    let tail = location(at - 1);
+                    let left_end = left.offset.saturating_add(left.framed_len);
+                    if left.pack == next.pack
+                        && tail.pack == next.pack
+                        && left_end <= next.offset
+                        && next.offset.saturating_add(next.framed_len) <= tail.offset
+                        && within_gap_budget(tail.offset - left_end, bytes)
+                    {
+                        return at - 1;
+                    }
+                }
+                return at;
+            }
+            bytes = total;
+        }
+        self.plan.chunks.len()
+    }
+
+    fn frames(
+        self: &Arc<Self>,
+        start: usize,
+        after_seek: bool,
+    ) -> BoxStream<'static, io::Result<Frame>> {
         let context = self.clone();
         Box::pin(async_stream::try_stream! {
             if start < context.plan.chunks.len() {
                 for frame in context.demand(start..start + 1).await? { yield frame; }
             }
-            let mut windows = Vec::new();
             let mut begin = start + 1;
-            let mut bytes = 0u64;
-            for (at, chunk) in context.plan.chunks.iter().enumerate().skip(begin) {
-                let size = context.plan.frozen[&chunk.digest].0.framed_len;
-                if at > begin && bytes.saturating_add(size) > WINDOW_BYTES {
-                    windows.push(begin..at);
-                    begin = at;
-                    bytes = 0;
+            // After a jump, only a consumer crossing the first frame starts
+            // a window. Grow after draining it, including any budget-limited
+            // prefixes. A new seek drops this stream and its progress.
+            let mut limit = if after_seek { SEEK_WINDOW_BYTES } else { WINDOW_BYTES };
+            while begin < context.plan.chunks.len() && limit < WINDOW_BYTES {
+                let end = context.window_end(begin, limit);
+                while begin < end {
+                    let frames = context.demand(begin..end).await?;
+                    begin += frames.len();
+                    for frame in frames { yield frame; }
                 }
-                bytes = bytes.saturating_add(size);
+                limit *= 2;
             }
-            if begin < context.plan.chunks.len() { windows.push(begin..context.plan.chunks.len()); }
+            let mut windows = Vec::new();
+            while begin < context.plan.chunks.len() {
+                let end = context.window_end(begin, WINDOW_BYTES);
+                windows.push(begin..end);
+                begin = end;
+            }
             if !windows.is_empty() {
                 let (send, receive) = tokio::sync::mpsc::channel(1);
                 let ahead = context.clone();
@@ -572,6 +622,21 @@ impl Context {
 
 #[async_trait::async_trait]
 impl ChunkSource for Source {
+    fn after_seek(&self, index: usize) -> Option<Arc<dyn ChunkSource>> {
+        // Keep the admitted plan and pin. The old cursor owns any queued
+        // windows, and a repeated digest may occur at several plan offsets.
+        Some(Arc::new(Self {
+            context: self.context.clone(),
+            cursor: Mutex::new(Cursor {
+                at: index,
+                frames: None,
+            }),
+            after_seek: true,
+            #[cfg(test)]
+            profile: self.profile.clone(),
+        }))
+    }
+
     async fn park(&self) {
         // Dropping frames also drops the pump, aborting queued/in-flight windows.
         // Keep the frozen plan and pin so this reader can resume without reopening.
@@ -599,7 +664,7 @@ impl ChunkSource for Source {
                     .ok_or_else(|| io::Error::other("chunk outside admitted read plan"))?;
             }
             if cursor.frames.is_none() {
-                cursor.frames = Some(context.frames(cursor.at));
+                cursor.frames = Some(context.frames(cursor.at, self.after_seek));
             }
             let frame = cursor
                 .frames

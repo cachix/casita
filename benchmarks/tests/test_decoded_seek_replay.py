@@ -11,6 +11,10 @@ class ReplayTests(unittest.TestCase):
                  chunk_range_requests=0,cache_bytes=1024,cache_entries=1,returned_bytes=1)
         def output(value): return 'seek_replay_sample '+json.dumps(value)+'\n1 passed;'
         self.assertEqual(suite.parse_sample(output(row),'launch',2097152,17),row)
+        serial = f'test {suite.PROBE} ... ' + output(row)
+        self.assertEqual(suite.parse_sample(serial, 'launch', 2097152, 17), row)
+        with self.assertRaises(BenchmarkError):
+            suite.parse_sample(serial + '\n' + output(row), 'launch', 2097152, 17)
         for change in ({'case':'sequential'},{'release':'failed'},{'cache_bytes':2097153},
                        {'cache_entries':65},{'shared_cache_bytes':33554433},{'reader_count':2},{'decode_ns':-1},{'elapsed_ns':0}):
             with self.assertRaises(BenchmarkError): suite.parse_sample(output({**row,**change}),'launch',2097152,17)
@@ -28,8 +32,29 @@ class ReplayTests(unittest.TestCase):
         for changes in ({'warm_cache_bytes':0},{'phase_warm_bytes':2097153},{'warm_elapsed_ns':0}):
             with self.assertRaises(BenchmarkError): parse({**row,**changes})
 
+    def test_pack_cases_require_cold_traffic(self):
+        row = dict(case='pack-random', capacity=0, cycles=1, correctness='passed', release='passed',
+                   reader_count=1, shared_cache_bytes=0, elapsed_ns=1, decode_calls=16, decoded_bytes=1024,
+                   fetch_ns=1, admission_ns=1, decode_ns=1, chunk_range_requests=16, chunk_range_bytes=1024,
+                   compressed_cache_cold=True, cache_bytes=0, cache_entries=0, returned_bytes=1)
+        def parse(value):
+            return suite.parse_sample('seek_replay_sample '+json.dumps(value)+'\n1 passed;', 'pack-random', 0, 1)
+        self.assertEqual(parse(row), row)
+        for change in ({'compressed_cache_cold':False}, {'chunk_range_bytes':0}, {'chunk_range_requests':0}):
+            with self.assertRaises(BenchmarkError):
+                parse({**row, **change})
+
+        def parse_gap(value):
+            return suite.parse_sample('seek_replay_sample '+json.dumps(value)+'\n1 passed;', 'pack-gap-at', 0, 1)
+        gap = {**row, 'case':'pack-gap-at', 'pack_gap_frames':2, 'compressed_frame_bytes':1024}
+        self.assertEqual(parse_gap(gap), gap)
+        for change in ({'pack_gap_frames':1}, {'chunk_range_bytes':1025}, {'compressed_frame_bytes':0}):
+            with self.assertRaises(BenchmarkError):
+                parse_gap({**gap, **change})
+
     def test_permanent_matrix_covers_byte_and_entry_limits(self):
-        for limit in ('chunk','working','entries','shared','phase','phase-history','phase-demand','parked'):
+        self.assertTrue({'pack-random','pack-sequential','pack-resumed'} <= set(suite.CASES))
+        for limit in ('chunk','working','entries','shared','phase','phase-history','phase-demand','parked','pack-window','pack-gap'):
             self.assertTrue({limit+'-'+side for side in ('below','at','above')} <= set(suite.CASES))
         args=all_suites.suite_arguments('decoded-seek-replay',suite.Path('/bin'),'smoke',1)
         self.assertIn('--probe-binary',args)

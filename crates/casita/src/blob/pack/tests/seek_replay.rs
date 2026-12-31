@@ -4,6 +4,9 @@ use crate::blob::BlobReader;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+// Four incompressible frames fit the first 128 KiB window, five do not.
+const PACK_CHUNK: usize = 32 * 1024 - 64;
+
 async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> Value {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../../../benchmarks/fixtures/native-launch-ranges.json"
@@ -40,7 +43,9 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
         "phase-above" => Some(crate::blob::chunked_reader::DECODED_CACHE_BYTES + 1),
         _ => None,
     };
+    let cold_pack = case.starts_with("pack-");
     let size = match case {
+        _ if cold_pack => 32 * PACK_CHUNK,
         _ if phase_warm_size.is_some() => phase_hot_bytes + phase_warm_size.unwrap(),
         "shared-below" | "shared-at" | "shared-above" => {
             crate::blob::chunked_reader::DECODED_CACHE_BYTES
@@ -87,6 +92,11 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
         || (case.starts_with("parked-") && case != "parked-working")
     {
         vec![(0, data.len())]
+    } else if cold_pack {
+        (0..size)
+            .step_by(PACK_CHUNK)
+            .map(|at| (at, PACK_CHUNK))
+            .collect()
     } else if case.starts_with("entries-") {
         (0..data.len())
             .step_by(16384)
@@ -119,30 +129,62 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
     )
     .await
     .unwrap();
-    let mut chunks = Vec::new();
-    for &(at, len) in &pieces {
-        let bytes = &data[at..at + len];
-        let chunk = ChunkMeta {
-            digest: ChunkId::new(blake3::hash(bytes).into()),
+    let chunks: Vec<_> = pieces
+        .iter()
+        .map(|&(at, len)| ChunkMeta {
+            digest: ChunkId::new(blake3::hash(&data[at..at + len]).into()),
             size: len as u64,
-        };
+        })
+        .collect();
+    // The second growing window holds eight frames (indices 5..13).
+    // Write its final frame after one, two or three of the following
+    // frames, leaving the manifest and all requested bytes unchanged.
+    let gap = match case {
+        "pack-gap-below" => 1,
+        "pack-gap-at" => 2,
+        "pack-gap-above" => 3,
+        _ => 0,
+    };
+    let mut order: Vec<_> = (0..chunks.len()).collect();
+    if gap != 0 {
+        order[12..=12 + gap].rotate_left(1);
+    }
+    for i in order {
+        let (at, len) = pieces[i];
+        let bytes = &data[at..at + len];
         packed
             .put(
-                chunk.clone(),
+                chunks[i].clone(),
                 Bytes::from(zstd::encode_all(bytes, 0).unwrap()),
             )
             .await
             .unwrap();
-        chunks.push(chunk);
     }
     packed.flush().await.unwrap();
-    // Keep compressed cache policy identical; both modes start with it warm.
-    for chunk in &chunks {
-        packed.get(&chunk.digest).await.unwrap().unwrap();
+    if cold_pack {
+        // Publishing may populate the compressed cache. Keep its capacity
+        // identical and measure the first pass with an empty cache.
+        *packed.fetch.cache.lock().unwrap() = Cache::new(8 * 1024 * 1024);
+    } else {
+        for chunk in &chunks {
+            packed.get(&chunk.digest).await.unwrap().unwrap();
+        }
     }
     let frozen = packed.freeze_manifest(&chunks).await.unwrap().unwrap();
+    let frame_sizes: Vec<_> = chunks
+        .iter()
+        .map(|c| frozen[&c.digest].0.framed_len)
+        .collect();
+    if gap != 0 {
+        let location = |i: usize| frozen[&chunks[i].digest].0;
+        let gap_bytes = location(12).offset - (location(11).offset + location(11).framed_len);
+        assert_eq!(gap_bytes, frame_sizes[13..13 + gap].iter().sum::<u64>());
+        let useful: u64 = frame_sizes[5..13].iter().sum();
+        assert_eq!((4 * gap_bytes).cmp(&useful), gap.cmp(&2));
+    }
     let profile = Arc::new(SeekProfile::default());
     let source = Arc::new(Source {
+        after_seek: false,
         context: Arc::new(Context {
             packed: packed.reader(),
             plan: ReadPlan {
@@ -170,7 +212,24 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
         })
         .collect();
     drop(source);
-    let ranges: Vec<(u64, usize)> = if case.starts_with("parked-") {
+    let ranges: Vec<(u64, usize)> = if cold_pack {
+        assert_eq!(cycles, 1);
+        match case {
+            "pack-random" => (0..16)
+                .map(|i| (((i * 13 % 32) * PACK_CHUNK + 1) as u64, 4096))
+                .collect(),
+            "pack-sequential" => vec![(0, size)],
+            "pack-resumed" | "pack-gap-below" | "pack-gap-at" | "pack-gap-above" => {
+                vec![(1, size - 1)]
+            }
+            // Stop one byte before, at, and one byte past the end of the
+            // first window following the initial single-frame demand.
+            "pack-window-below" => vec![(1, 5 * PACK_CHUNK - 2)],
+            "pack-window-at" => vec![(1, 5 * PACK_CHUNK - 1)],
+            "pack-window-above" => vec![(1, 5 * PACK_CHUNK)],
+            _ => panic!("unknown pack replay"),
+        }
+    } else if case.starts_with("parked-") {
         (0..data.len())
             .step_by(8192)
             .map(|at| (at as u64, (data.len() - at).min(8192)))
@@ -269,6 +328,25 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
         assert_eq!(cache.0, 0);
     }
     let stats = packed.read_stats();
+    if cold_pack {
+        let expected_bytes = match case {
+            "pack-random" => ranges
+                .iter()
+                .map(|&(at, _)| frame_sizes[at as usize / PACK_CHUNK])
+                .sum::<u64>(),
+            "pack-window-below" | "pack-window-at" => frame_sizes[..5].iter().sum(),
+            "pack-window-above" => frame_sizes[..13].iter().sum(),
+            _ => frame_sizes.iter().sum(),
+        };
+        // Above the gap allowance the planner splits the first range.
+        // The following, larger window can still span the single tail frame.
+        let allowance = if gap > 2 { frame_sizes[12] } else { 0 };
+        assert!(
+            (expected_bytes..=expected_bytes + allowance).contains(&stats.chunk_range_bytes),
+            "{case}: expected {expected_bytes} + up to {allowance}, got {}",
+            stats.chunk_range_bytes
+        );
+    }
     drop(inputs);
     crate::flush_repository_leases().await.unwrap();
     assert!(
@@ -286,6 +364,8 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
         "decode_calls":profile.calls.load(Ordering::Relaxed)-decodes_before,"decoded_bytes":profile.decoded_bytes.load(Ordering::Relaxed)-bytes_before,
         "fetch_ns":profile.fetch_ns.load(Ordering::Relaxed)-fetch_before,"admission_ns":profile.admission_ns.load(Ordering::Relaxed)-admission_before,
         "decode_ns":profile.decode_ns.load(Ordering::Relaxed)-decode_before,"chunk_range_requests":stats.chunk_range_requests,
+        "chunk_range_bytes":stats.chunk_range_bytes,"compressed_cache_cold":cold_pack,
+        "pack_gap_frames":gap,"compressed_frame_bytes":frame_sizes.iter().sum::<u64>(),
         "cache_bytes":cache.0,"cache_entries":cache.1,"correctness":"passed","release":"passed"})
 }
 
@@ -303,6 +383,24 @@ async fn benchmark_seek_replay() {
         .unwrap();
     let result = run_case(&case, capacity, cycles, 64 * 1024 * 1024).await;
     println!("seek_replay_sample {result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn packed_seeks_read_one_frame_then_recover_coalescing() {
+    for (case, requests) in [
+        ("pack-random", 16),
+        ("pack-window-below", 2),
+        ("pack-window-at", 2),
+        ("pack-window-above", 3),
+        ("pack-sequential", 2),
+        ("pack-resumed", 5),
+        ("pack-gap-below", 5),
+        ("pack-gap-at", 5),
+        ("pack-gap-above", 6),
+    ] {
+        let result = run_case(case, 0, 1, BUFFER_BYTES).await;
+        assert_eq!(result["chunk_range_requests"], requests, "{case}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
