@@ -13,6 +13,11 @@ and will use [Semantic Versioning](https://semver.org/) for tagged releases.
 
 ### Added
 
+- The experimental `MutationSession::transfer_from_with_options` lets callers
+  skip source traversal below verified destination closures while keeping
+  transferred content protected by the session. `transfer_from` continues to
+  discover the full source closure.
+
 - The experimental `RootBatch` and `MutationSession::publish_root_batch` APIs
   commit each root and its retention policy together on local and in-memory
   repositories. Batches can check root targets or an exact revision.

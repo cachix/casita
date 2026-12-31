@@ -730,6 +730,69 @@ async fn caller_owned_transfer_retains_reused_closures() {
     }
 }
 
+#[cfg(feature = "experimental")]
+#[tokio::test]
+async fn session_discovery_can_reuse_a_verified_subtree_without_losing_retention() {
+    let (source, _, root, sub, leaf, _) = filesystem_source().await;
+    let destination = repository();
+    let request = |key| TransferRequest {
+        objects: vec![ObjectRequest {
+            key,
+            recursive: true,
+        }],
+        roots: vec![],
+    };
+    let seed = destination.mutation_session().await.unwrap();
+    seed.transfer_from(&source, request(sub.clone()))
+        .await
+        .unwrap();
+    // Completing a rootless transfer checks the graph but does not persist
+    // the closure proof that permits a later receiver to skip it.
+    seed.publish_closures(Vec::new(), BTreeSet::from([sub]))
+        .await
+        .unwrap();
+
+    // The parent and its other child are new. Only the subtree has already
+    // been verified, so its hidden leaf need not be available at the source.
+    let probe = DiscoveryProbe {
+        inner: source
+            .begin_transfer(TransferSelection::Snapshot)
+            .await
+            .unwrap(),
+        lookups: AtomicUsize::new(0),
+        hidden: Some(leaf.clone()),
+    };
+    let receiver = destination.mutation_session().await.unwrap();
+    let result = receiver
+        .transfer_from_with_options(
+            &HeldSession(&probe),
+            request(root.clone()),
+            TransferOptions::default().with_discovery(TransferDiscovery::ReuseVerified),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe.lookups.load(Ordering::Relaxed), 3);
+    assert_eq!(result.progress.published_objects, 2);
+    drop(seed);
+    destination.collect().await.unwrap();
+    assert!(matches!(
+        destination.verify_closure(&root).await.unwrap(),
+        ClosureStatus::Complete { .. }
+    ));
+
+    // Even on a complete destination, the original API audits the source.
+    assert!(matches!(
+        receiver.transfer_from(&HeldSession(&probe), request(root)).await,
+        Err(TransferError::IncompleteSource { key }) if key == leaf
+    ));
+    drop(receiver);
+    destination.collect().await.unwrap();
+    assert!(matches!(
+        destination.verify_closure(&leaf).await.unwrap(),
+        ClosureStatus::Missing { .. }
+    ));
+}
+
 #[tokio::test]
 async fn incremental_discovery_reuses_only_complete_destination_closures() {
     let (source, name, root, sub, leaf, _) = filesystem_source().await;

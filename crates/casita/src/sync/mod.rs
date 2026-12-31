@@ -1438,28 +1438,41 @@ where
 }
 
 impl<PS: BlobStore, SS: MetadataStore> MutationSession<'_, PS, SS> {
-    /// Transfer verified content within this mutation lifetime. Reused selections
-    /// and published checkpoints remain retained until the next successful
-    /// rotation or until the session is dropped. For transfers without
-    /// destination roots, acquire a hold before either event to keep them live.
+    /// Transfer verified content with exhaustive source discovery.
+    ///
+    /// Equivalent to [`Self::transfer_from_with_options`] with default options.
     #[cfg(feature = "experimental")]
     pub async fn transfer_from(
         &self,
         source: &dyn TransferSource,
         request: TransferRequest,
     ) -> Result<TransferResult, TransferError> {
+        self.transfer_from_with_options(source, request, TransferOptions::default())
+            .await
+    }
+
+    /// Transfer verified content within this mutation lifetime.
+    ///
+    /// [`TransferDiscovery::ReuseVerified`] skips source descendants below
+    /// matching, verified destination closures. Use exhaustive discovery to
+    /// check that all descendants are present at the source.
+    ///
+    /// Reused selections and published checkpoints remain retained until the
+    /// next successful rotation or until the session is dropped. For transfers
+    /// without destination roots, acquire a hold before either event to keep
+    /// them live.
+    #[cfg(feature = "experimental")]
+    pub async fn transfer_from_with_options(
+        &self,
+        source: &dyn TransferSource,
+        request: TransferRequest,
+        options: TransferOptions,
+    ) -> Result<TransferResult, TransferError> {
         validate_request(self.repository(), &request)?;
         let source = source
             .begin_transfer(TransferSelection::from_request(&request))
             .await?;
-        transfer_into_mutation(
-            source.as_ref(),
-            self,
-            request,
-            None,
-            TransferDiscovery::Exhaustive,
-        )
-        .await
+        transfer_into_mutation(source.as_ref(), self, request, None, options.discovery).await
     }
 }
 
