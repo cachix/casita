@@ -26,7 +26,7 @@ PROBES = {
     "s3wal-checkpoint-memory": "metadata::s3wal::experiments::benchmark_checkpoint_memory",
     "s3wal-checkpoint-replay": "metadata::s3wal::experiments::benchmark_checkpoint_replay",
     "s3wal-checkpoint-traversal": "metadata::s3wal::experiments::benchmark_checkpoint_traversal",
-    "s3wal-staging": "metadata::s3wal::tests::benchmark_staging_admission",
+    "s3wal-staging": "metadata::s3wal::tests::staging::benchmark_staging_admission",
     "s3wal-recovered-append": "metadata::s3wal::tests::recovery::benchmark_recovered_append",
     "s3wal-publication-checkpoints": "repository::s3wal_publication_benchmark::benchmark_s3wal_publication_checkpoints",
     "concurrent-publication": "repository::closure_benchmarks::benchmark_concurrent_publication",
