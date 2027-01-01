@@ -128,10 +128,34 @@ async fn populate(path: &Path, publications: usize) {
     }
     repo.flush().await.unwrap();
     drop(repo);
-    // Drain catalog maintenance from the last publication. Otherwise the
-    // collector creates the ledger during open, before we time the reader.
+    // Time the first open separately. Cleanup can initialize the pin
+    // ledger, so the two reader cases below use a fresh snapshot.
+    let marker = path.join("blobs/pack-index-reclaim-needed");
+    assert!(marker.try_exists().unwrap());
+    let indexes = path.join("blobs/pack-indexes/b3");
+    let before = count_objects(&indexes);
+    let started = Instant::now();
     let repo = casita::Repository::local(path).await.unwrap();
+    let open = started.elapsed();
+    assert!(!marker.try_exists().unwrap());
+    let after = count_objects(&indexes);
+    assert!(after < before, "cleanup removed no obsolete index objects");
     repo.flush().await.unwrap();
+    println!(
+        "{}",
+        json!({
+            "scenario": "cleanup", "publications": publications, "indexes_removed": before - after,
+            "repository_open_seconds": open.as_secs_f64(), "correctness": "passed"
+        })
+    );
+}
+
+fn count_objects(prefix: &Path) -> usize {
+    fs::read_dir(prefix)
+        .unwrap()
+        .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
+        .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_file())
+        .count()
 }
 
 async fn measure_reopen(path: &Path, publications: usize) {
@@ -150,11 +174,7 @@ async fn measure_reopen(path: &Path, publications: usize) {
     let admission = started.elapsed();
     assert!(ledger.is_file());
 
-    let packs = fs::read_dir(path.join("blobs/packs/b3"))
-        .unwrap()
-        .flat_map(|shard| fs::read_dir(shard.unwrap().path()).unwrap())
-        .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_file())
-        .count();
+    let packs = count_objects(&path.join("blobs/packs/b3"));
     assert!(packs >= publications);
     assert_eq!(reader.roots().await.unwrap().len(), publications);
     for index in 0..publications {
@@ -274,7 +294,8 @@ fn main() {
         runtime.block_on(measure_reopen(Path::new(&path), count));
         return;
     }
-    let sizes = std::env::var("CASITA_BENCH_REOPEN_PUBLICATIONS").unwrap_or_else(|_| "1,4".into());
+    let sizes =
+        std::env::var("CASITA_BENCH_REOPEN_PUBLICATIONS").unwrap_or_else(|_| "1,4,16".into());
     for count in sizes.split(',') {
         reopen(&runtime, count.parse().unwrap());
     }

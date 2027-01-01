@@ -287,16 +287,19 @@ class AllSuiteTests(unittest.TestCase):
 
     def test_retained_readers_requires_complete_reopen_matrix_and_existing_scenarios(self):
         suite = next(entry for entry in cli.entrypoints() if entry["id"] == "retained-readers")
-        self.assertEqual(suite["reopen_publications"]["smoke"], [1, 4])
+        self.assertEqual(suite["reopen_publications"]["smoke"], [1, 4, 16])
         counts = suite["reopen_publications"]["standard"]
         self.assertIn(225, counts)
         rows = [dict(ownership=owner, readers_per_session=fanout, concurrent_gc=gc, correctness="passed")
                 for owner in ("process", "durable") for fanout in (1, 32) for gc in (True, False)]
+        rows.extend(dict(scenario="cleanup", publications=count, indexes_removed=count,
+                         correctness="passed", repository_open_seconds=0.1) for count in counts)
         rows.extend(dict(scenario="reopen", publications=count, ledger_initialized=initialized, packs=count,
                          correctness="passed", repository_open_seconds=0.1, first_reader_seconds=0.01)
                     for count in counts for initialized in (False, True))
         runner.check_retained_readers(rows, counts)
-        for invalid in [rows[1:], rows[:-1], [*rows[:-1], rows[-2]], [*rows[:-1], dict(rows[-1], packs=1)]]:
+        for invalid in [rows[1:], rows[:-1], [*rows[:-1], rows[-2]], [*rows[:-1], dict(rows[-1], packs=1)],
+                        rows[:8] + rows[9:], rows[:8] + [dict(rows[8], indexes_removed=0)] + rows[9:]]:
             with self.assertRaises(runner.common.BenchmarkError):
                 runner.check_retained_readers(invalid, counts)
 

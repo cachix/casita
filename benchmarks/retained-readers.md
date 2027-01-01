@@ -26,9 +26,14 @@ devenv shell benchmark run retained-readers -- --reopen
 CASITA_BENCH_REOPEN_PUBLICATIONS=225 devenv shell benchmark run retained-readers -- --reopen
 ```
 
-Each import publishes a unique 4 KiB blob under a distinct root. An untimed
-reopen drains catalog cleanup from the last publication. After flushing
-and closing the fixture, the harness moves the checkpointed database
+Each import publishes a unique 4 KiB blob under a distinct root. The
+`cleanup` sample times the first `Repository::local` after publication in
+the writer process. It checks that the reclaim marker exists before open
+and disappears during open. Cleanup must remove at least one obsolete
+index object in addition to the marker. The timer excludes both directory
+scans and the final flush.
+
+After closing the fixture, the harness moves the checkpointed database
 and blob directory into an empty directory. One fresh process opens this
 store without a pin ledger. A second fresh process reopens the same store
 with its ledger initialized. Filesystem caches stay warm.
@@ -39,9 +44,34 @@ creation, pack counting, verification and shutdown are outside the timers.
 Each process checks that opening left the ledger state unchanged and
 that a ledger exists after reader admission. It verifies at least one pack
 per publication, the exact root count and every named payload's bytes.
-The standalone default and smoke profile use 1 and 4 publications. The
-standard profile adds 225. Use `benchmark all --repetitions 5` with the
-suite selection above to repeat the matrix.
+The standalone default and smoke profile use 1, 4 and 16 publications
+to exercise single deletions and batches below and above the eight-worker
+limit for Btrfs shard syncs. The standard profile adds 225. Use
+`benchmark all --repetitions 5` with the suite selection above to repeat
+the matrix.
+
+### Btrfs measurements
+
+Median wall time in milliseconds across five paired trials on a shared
+Linux host. The baseline was `994b223e` with the same cleanup timer. The
+two binaries alternated order each trial. Both used the unoptimized Cargo
+dev profile with debug info disabled and the `native,experimental` features.
+
+| Publications | Indexes removed | Cleanup before | Cleanup after | First reader before | First reader after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 25.08 | 26.34 | 7.51 | 6.15 |
+| 4 | 3 | 29.44 | 26.90 | 7.41 | 5.97 |
+| 16 | 15 | 40.65 | 33.90 | 7.89 | 6.29 |
+
+Cleanup includes repository open. The single deletion still uses the
+serial path. Its timings varied from 20 to 46 ms across both builds.
+The 16-publication case improved in all five pairs.
+
+First reader times use the initialized ledger after the previous process
+exited. The new owner publishes its reservation and the previous owner's
+revision fence in a single journal frame. An independent syscall trace
+on a closed eight-path Obrador store measured three file syncs across the
+pin ledger and owner lock, down from four.
 
 ## GCC store reopen on Linux
 
