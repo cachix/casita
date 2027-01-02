@@ -20,8 +20,10 @@ CASES = ('launch','sequential','one-seek','two-seeks','chunk-below','chunk-at','
 CAPACITIES = (0, 2*1024*1024)
 CASES += ('parked-below', 'parked-at', 'parked-above', 'parked-working')
 PACK_GAPS = {'pack-gap-below': 1, 'pack-gap-at': 2, 'pack-gap-above': 3}
+PIPELINE_REQUESTS = {'pack-pipeline-below': 8, 'pack-pipeline-at': 8,
+                     'pack-pipeline-above': 9, 'pack-pipeline-full': 10}
 PACK_CASES = ('pack-random', 'pack-sequential', 'pack-resumed',
-              'pack-window-below', 'pack-window-at', 'pack-window-above', *PACK_GAPS)
+              'pack-window-below', 'pack-window-at', 'pack-window-above', *PACK_GAPS, *PIPELINE_REQUESTS)
 CASES += PACK_CASES
 FIXTURE = cli.ROOT/'benchmarks/fixtures/native-launch-ranges.json'
 
@@ -57,6 +59,16 @@ def parse_sample(stdout, case, capacity, cycles):
                 or not isinstance(row.get('chunk_range_bytes'), int)
                 or row['chunk_range_bytes'] <= 0 or row['chunk_range_requests'] <= 0):
             raise common.BenchmarkError('missing cold pack reads')
+    if case in PIPELINE_REQUESTS:
+        frames = row.get('compressed_frame_bytes')
+        if (row['chunk_range_requests'] != PIPELINE_REQUESTS[case]
+                or not isinstance(frames, int) or frames <= 16 * 1024 * 1024):
+            raise common.BenchmarkError('invalid full-window recovery')
+        if case in ('pack-pipeline-below', 'pack-pipeline-at'):
+            if row['chunk_range_bytes'] >= frames:
+                raise common.BenchmarkError('premature full-window read')
+        elif row['chunk_range_bytes'] != frames:
+            raise common.BenchmarkError('missing or repeated full-window bytes')
     if case in PACK_GAPS:
         frames = row.get('compressed_frame_bytes')
         if (row.get('pack_gap_frames') != PACK_GAPS[case]
