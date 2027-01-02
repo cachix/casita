@@ -6,6 +6,10 @@
 
 use super::*;
 use crate::metadata::RepositoryLease;
+use crate::metadata::contention::{CONTENTION_RETRY_POLICY, REGISTRATION_RETRY_INTERVAL};
+
+#[cfg(test)]
+mod tests;
 
 const MAX_HOLDS: usize = 4096;
 const MAX_WRITER_BYTES: usize = 120;
@@ -30,6 +34,13 @@ pub(super) struct Coordination {
     last_blocker_report: std::sync::Mutex<Option<Instant>>,
     #[cfg(test)]
     admission_pause: std::sync::Mutex<Option<Arc<CheckpointPause>>>,
+    #[cfg(test)]
+    contention: Option<tests::HoldContention>,
+}
+
+enum HoldCommit {
+    Committed,
+    Contended,
 }
 
 impl Coordination {
@@ -59,6 +70,8 @@ impl Coordination {
             last_blocker_report: std::sync::Mutex::new(None),
             #[cfg(test)]
             admission_pause: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            contention: None,
         }))
     }
 
@@ -127,7 +140,8 @@ impl Coordination {
         ))
         .map_err(|error| MetadataError::Backend(error.to_string()))?;
         let mut lease = None;
-        for attempt in 0..32 {
+        let mut retries = CONTENTION_RETRY_POLICY.start();
+        while retries.next().await.is_some() {
             let (snapshot, _pin) = self.pinned_snapshot().await?;
             let holds = self.holds_at(snapshot.as_ref()).await?;
             if holds.iter().any(|hold| hold.token == token) {
@@ -150,30 +164,19 @@ impl Coordination {
             let mut mutation = MetadataMutation::new();
             mutation.add_object(self.anchor.clone());
             mutation.set_root(token.clone(), self.anchor.record().key().clone());
-            match self.store.commit(&snapshot.revision(), mutation).await {
-                Ok(_) => {
-                    tracing::info!(token = %token, writer = ?self.store.writer_name,
-                        process_id = std::process::id(),
-                        prefix = %self.store.prefix, "repository hold acquired");
-                    #[cfg(test)]
-                    {
-                        let pause = self.admission_pause.lock().unwrap().take();
-                        if let Some(pause) = pause {
-                            pause.reached.notify_one();
-                            pause.resume.notified().await;
-                        }
+            if let HoldCommit::Committed = self.commit_hold(snapshot.revision(), mutation).await? {
+                tracing::info!(token = %token, writer = ?self.store.writer_name,
+                    process_id = std::process::id(),
+                    prefix = %self.store.prefix, "repository hold acquired");
+                #[cfg(test)]
+                {
+                    let pause = self.admission_pause.lock().unwrap().take();
+                    if let Some(pause) = pause {
+                        pause.reached.notify_one();
+                        pause.resume.notified().await;
                     }
-                    return Ok(lease);
                 }
-                Err(
-                    MetadataError::StaleRevision { .. }
-                    | MetadataError::MaintenanceFenced
-                    | MetadataError::Transient(_),
-                ) => {
-                    tokio::time::sleep(Duration::from_millis(1 << attempt.min(6))).await;
-                    continue;
-                }
-                Err(error) => return Err(error),
+                return Ok(lease);
             }
         }
         Err(MetadataError::Transient(
@@ -181,29 +184,42 @@ impl Coordination {
         ))
     }
 
+    /// Only the hold protocol can reconcile a transient commit failure by
+    /// rereading the same token and fencing its removal at a fresh revision.
+    async fn commit_hold(
+        &self,
+        revision: RepositoryRevision,
+        mutation: MetadataMutation,
+    ) -> Result<HoldCommit, MetadataError> {
+        #[cfg(test)]
+        let revision = match &self.contention {
+            Some(contention) => contention.expected_revision(revision, &mutation),
+            None => revision,
+        };
+        match self.store.commit(&revision, mutation).await {
+            Ok(_) => Ok(HoldCommit::Committed),
+            Err(
+                MetadataError::StaleRevision { .. }
+                | MetadataError::MaintenanceFenced
+                | MetadataError::Transient(_),
+            ) => Ok(HoldCommit::Contended),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) async fn release(&self, token: &RootName) -> Result<bool, MetadataError> {
         decode_hold(token)?;
-        for attempt in 0..32 {
+        let mut retries = CONTENTION_RETRY_POLICY.start();
+        while retries.next().await.is_some() {
             let (snapshot, _pin) = self.pinned_snapshot().await?;
             let present = snapshot.root(token).await?.is_some();
             let mut mutation = MetadataMutation::new();
             mutation.remove_root(token.clone());
             // Even an absent token requires a CAS. This fences an admission
             // whose append outcome was ambiguous at the preceding revision.
-            match self.store.commit(&snapshot.revision(), mutation).await {
-                Ok(_) => {
-                    tracing::info!(token = %token, present, prefix = %self.store.prefix, "repository hold released");
-                    return Ok(present);
-                }
-                Err(
-                    MetadataError::StaleRevision { .. }
-                    | MetadataError::MaintenanceFenced
-                    | MetadataError::Transient(_),
-                ) => {
-                    tokio::time::sleep(Duration::from_millis(1 << attempt.min(6))).await;
-                    continue;
-                }
-                Err(error) => return Err(error),
+            if let HoldCommit::Committed = self.commit_hold(snapshot.revision(), mutation).await? {
+                tracing::info!(token = %token, present, prefix = %self.store.prefix, "repository hold released");
+                return Ok(present);
             }
         }
         Err(MetadataError::Transient(
@@ -346,7 +362,7 @@ impl S3WalMetadataStore {
             if let Some(hold) = self.try_collection_lease().await? {
                 break hold;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            REGISTRATION_RETRY_INTERVAL.wait().await;
         };
         // Both logs use the parent repository's collector admission, acquired
         // before opening the target log and moved into the tracked task.
