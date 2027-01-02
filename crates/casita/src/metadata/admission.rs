@@ -1,6 +1,7 @@
 //! A snapshot can depend on immutable files outside the metadata transaction.
 //! Register those paths, then check the head again before exposing the view.
 
+use super::contention::CONTENTION_RETRY_POLICY;
 use super::*;
 
 /// A confirmed snapshot and the lease covering its external dependencies.
@@ -55,14 +56,19 @@ impl AdmittedSnapshot {
 pub(crate) async fn read_snapshot(
     store: &(impl MetadataStore + ?Sized),
 ) -> Result<(Arc<dyn MetadataSnapshot>, Option<DataPinLease>), MetadataError> {
-    for attempt in 0..32 {
-        let candidate = store.snapshot().await?;
-        let revision = candidate.revision();
-        let resources = candidate.retention_resources();
-        if resources.is_empty() {
-            return Ok((candidate, None));
-        }
-        drop(candidate);
+    let mut retries = CONTENTION_RETRY_POLICY.start();
+    while retries.next().await.is_some() {
+        // A denied claim may already have deleted the previous candidate.
+        // Reload instead of waiting to register its obsolete shard paths.
+        let (revision, resources) = {
+            let candidate = store.snapshot().await?;
+            let revision = candidate.revision();
+            let resources = candidate.retention_resources();
+            if resources.is_empty() {
+                return Ok((candidate, None));
+            }
+            (revision, resources)
+        };
         if let Some(pin) = DataPinLease::try_acquire(
             store.pin_store().await?,
             DataPin {
@@ -77,9 +83,6 @@ pub(crate) async fn read_snapshot(
         {
             return Ok((admitted.snapshot, Some(admitted.pin)));
         }
-        // A denied claim may already have deleted this candidate. Reload
-        // instead of waiting to register its obsolete shard paths.
-        tokio::time::sleep(std::time::Duration::from_millis(1 << attempt.min(6))).await;
     }
     Err(MetadataError::Transient(
         "metadata snapshot remained contended".to_owned(),

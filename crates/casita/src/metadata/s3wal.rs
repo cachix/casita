@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +21,7 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 
 use super::closure::{ClosureVisit, ClosureWalk, ClosureWitness, WitnessedClosureRecord};
+use super::contention::CONTENTION_BACKOFF;
 #[cfg(test)]
 use super::s3wal_shard::MAX_STATE_MAP_BYTES;
 #[cfg(test)]
@@ -35,6 +37,7 @@ use super::{
     RetainedObjects, RootChange, fresh_revision,
 };
 use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootRecord};
+use crate::retry::RetryPolicy;
 
 #[cfg(test)]
 #[path = "s3wal/experiments.rs"]
@@ -53,7 +56,9 @@ const STATE_MAGIC_V4: &[u8] = b"casita.wal3.state.v4\0";
 const STATE_MAGIC_V3: &[u8] = b"casita.wal3.state.v3\0";
 const DELTA_MAGIC_V1: &[u8] = b"casita.wal3.delta.v1\0";
 const MAX_PAYLOAD_CATALOG_BYTES: usize = 8 * 1024 * 1024;
-const MAX_COMMIT_CONTENTION_ATTEMPTS: usize = 12;
+const MAX_COMMIT_CONTENTION_ATTEMPTS: NonZeroU32 = NonZeroU32::new(12).unwrap();
+const APPEND_RETRY_POLICY: RetryPolicy =
+    CONTENTION_BACKOFF.for_attempts(MAX_COMMIT_CONTENTION_ATTEMPTS);
 const MAX_TAIL_DELTAS: usize = 8;
 // Bound temporary lookup work, not the caller's result vector. This matches
 // block capacity, but a batch can span many blocks and shards.
@@ -250,6 +255,8 @@ pub struct S3WalMetadataStore {
     is_coordination: bool,
     #[cfg(test)]
     checkpoint_pause: Option<Arc<CheckpointPause>>,
+    #[cfg(test)]
+    append_race: Option<Arc<tests::append::AppendRace>>,
 }
 
 #[cfg(test)]
@@ -358,6 +365,8 @@ impl S3WalMetadataStore {
             read_metrics,
             #[cfg(test)]
             checkpoint_pause: None,
+            #[cfg(test)]
+            append_race: None,
         };
         let loaded = store.ensure_initialized(manifest_and_witness).await?;
         store.cache_loaded(loaded)?;
@@ -606,7 +615,7 @@ impl S3WalMetadataStore {
         mut loaded: LoadedState,
         lease: &super::s3wal_shard::ShardBarrierLease,
     ) -> Result<LoadedState, MetadataError> {
-        for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
+        for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS.get() {
             if !self.object_shards.owns_barrier(lease).await? {
                 return Err(MetadataError::Transient(
                     "logical shard GC was fenced by another maintenance runner".to_owned(),
@@ -794,7 +803,7 @@ impl S3WalMetadataStore {
     #[tracing::instrument(name = "state.s3wal.load", level = "debug", skip_all)]
     async fn load_state_at_manifest(&self) -> Result<LoadedState, MetadataError> {
         let reader = self.reader().await?;
-        for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
+        for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS.get() {
             self.read_metrics
                 .manifest_load_requests
                 .fetch_add(1, Ordering::Relaxed);
@@ -1706,8 +1715,15 @@ impl S3WalMetadataStore {
                 pause.reached.notify_one();
                 pause.resume.notified().await;
             }
-            for attempt in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
-                match self
+            let mut retries = APPEND_RETRY_POLICY.start();
+            let mut pending = retries.reserve();
+            while let Some(scheduled) = pending {
+                let attempt = scheduled.begin().await.number().get();
+                #[cfg(test)]
+                if let Some(race) = &self.append_race {
+                    race.before_append(&self.writer).await;
+                }
+                let outcome = self
                     .writer
                     .append_with_options_outcome(
                         plan.record.clone(),
@@ -1716,10 +1732,15 @@ impl S3WalMetadataStore {
                                 .with_required_fragment_start(plan.required_position),
                         ),
                     )
-                    .await
-                {
+                    .await;
+                #[cfg(test)]
+                let outcome = match &self.append_race {
+                    Some(race) => outcome.map(|outcome| race.observe(outcome)),
+                    None => outcome,
+                };
+                match outcome {
                     Ok(s3wal::AppendOutcome::Committed(_)) => {
-                        tracing::debug!(attempt = attempt + 1, "s3wal append committed");
+                        tracing::debug!(attempt, "s3wal append committed");
                         self.record_successful_append();
                         let manifest_and_witness = self
                             .writer
@@ -1752,12 +1773,12 @@ impl S3WalMetadataStore {
                     Ok(s3wal::AppendOutcome::Contended(contention)) => {
                         match contention {
                             s3wal::AppendContention::Indeterminate => tracing::warn!(
-                                attempt = attempt + 1,
+                                attempt,
                                 ?contention,
                                 "reconciling s3wal append contention"
                             ),
                             _ => tracing::debug!(
-                                attempt = attempt + 1,
+                                attempt,
                                 ?contention,
                                 "reconciling s3wal append contention"
                             ),
@@ -1775,7 +1796,10 @@ impl S3WalMetadataStore {
                         else {
                             return Ok(result);
                         };
-                        if !view.describes_same_log(&reloaded) {
+                        // Reconcile every append, including the last. Only replan
+                        // when there is another attempt available to submit it.
+                        pending = retries.reserve();
+                        if pending.is_some() && !view.describes_same_log(&reloaded) {
                             // An append kept the revision but moved the log,
                             // typically a WAL collection's checkpoint. The
                             // record and the view it would cache belong to
@@ -1806,8 +1830,6 @@ impl S3WalMetadataStore {
                                 .plan_append(&mut view, next, &intent, &mut checkpoint_lease)
                                 .await?;
                         }
-                        let delay_ms = 1_u64 << attempt.min(6);
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     }
                     Err(error) => return Err(s3wal_error(error)),
                 }
@@ -1838,7 +1860,7 @@ impl S3WalMetadataStore {
         mut loaded: LoadedState,
         mut admitted: Option<&super::pins::SnapshotPin>,
     ) -> Result<(LoadedState, Option<super::DataPinLease>), MetadataError> {
-        for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS {
+        for _ in 0..MAX_COMMIT_CONTENTION_ATTEMPTS.get() {
             let state = loaded.state.as_ref().ok_or_else(|| {
                 MetadataError::Corruption("initialized s3wal log has no state record".into())
             })?;
@@ -1891,6 +1913,10 @@ impl S3WalMetadataStore {
         intent: &CommitIntent,
         checkpoint_lease: &mut Option<super::s3wal_shard::ShardBarrierLease>,
     ) -> Result<PlannedAppend, MetadataError> {
+        #[cfg(test)]
+        if let Some(race) = &self.append_race {
+            race.record_plan();
+        }
         // Collection is an exact replacement and must not retain or republish
         // pre-collection additions from the old cumulative tail.
         let base_position = view.base_position()?;
@@ -3496,6 +3522,7 @@ mod rustfs_server;
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod append;
     include!("s3wal/coordination_tests.rs");
     include!("s3wal/lookup_tests.rs");
     include!("s3wal/rustfs_http.rs");

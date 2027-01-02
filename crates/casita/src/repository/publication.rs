@@ -3,6 +3,7 @@
 use super::RepositoryError;
 use crate::RepositoryRevision;
 use crate::blob::{BlobBatchGuard, BlobStore};
+use crate::metadata::contention::REGISTRATION_RETRY_INTERVAL;
 use crate::metadata::{
     CommitResult, DataPin, DataPinLease, MetadataMutation, MetadataSnapshot, MetadataStore,
     PinResource, PinScope,
@@ -181,7 +182,7 @@ impl Publication {
                 };
                 if !admitted {
                     // A deletion claim can outlive the selected head.
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    REGISTRATION_RETRY_INTERVAL.wait().await;
                 }
                 candidate = self.metadata.snapshot().await?;
                 // Compaction can change shard paths without advancing the
