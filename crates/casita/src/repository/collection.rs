@@ -1,6 +1,7 @@
 //! Logical and physical collection, recovery, and vacuum.
 
 use super::*;
+use crate::metadata::contention::REGISTRATION_RETRY_INTERVAL;
 
 /// Candidate counts from a mark pass, shared by dry-run and real collection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -289,7 +290,7 @@ where
                     "another runner holds repository ownership".to_owned(),
                 ));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            REGISTRATION_RETRY_INTERVAL.wait().await;
         }
     }
 
