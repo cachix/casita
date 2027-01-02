@@ -85,6 +85,7 @@ pub enum TransferDiscovery {
     #[default]
     Exhaustive,
     /// Stop below matching objects whose destination closure is verified.
+    /// Skip speculative source traversal, including SSH tree pairing for slices.
     /// Descendants below such objects are neither fetched nor audited at the
     /// source. Incomplete destination closures are always discovered normally.
     ReuseVerified,
@@ -1438,28 +1439,41 @@ where
 }
 
 impl<PS: BlobStore, SS: MetadataStore> MutationSession<'_, PS, SS> {
-    /// Transfer verified content within this mutation lifetime. Reused selections
-    /// and published checkpoints remain retained until the next successful
-    /// rotation or until the session is dropped. For transfers without
-    /// destination roots, acquire a hold before either event to keep them live.
+    /// Transfer verified content with exhaustive source discovery.
+    ///
+    /// Equivalent to [`Self::transfer_from_with_options`] with default options.
     #[cfg(feature = "experimental")]
     pub async fn transfer_from(
         &self,
         source: &dyn TransferSource,
         request: TransferRequest,
     ) -> Result<TransferResult, TransferError> {
+        self.transfer_from_with_options(source, request, TransferOptions::default())
+            .await
+    }
+
+    /// Transfer verified content within this mutation lifetime.
+    ///
+    /// [`TransferDiscovery::ReuseVerified`] skips source descendants below
+    /// matching, verified destination closures. Use exhaustive discovery to
+    /// check that all descendants are present at the source.
+    ///
+    /// Reused selections and published checkpoints remain retained until the
+    /// next successful rotation or until the session is dropped. For transfers
+    /// without destination roots, acquire a hold before either event to keep
+    /// them live.
+    #[cfg(feature = "experimental")]
+    pub async fn transfer_from_with_options(
+        &self,
+        source: &dyn TransferSource,
+        request: TransferRequest,
+        options: TransferOptions,
+    ) -> Result<TransferResult, TransferError> {
         validate_request(self.repository(), &request)?;
         let source = source
             .begin_transfer(TransferSelection::from_request(&request))
             .await?;
-        transfer_into_mutation(
-            source.as_ref(),
-            self,
-            request,
-            None,
-            TransferDiscovery::Exhaustive,
-        )
-        .await
+        transfer_into_mutation(source.as_ref(), self, request, None, options.discovery).await
     }
 }
 
@@ -1567,34 +1581,38 @@ impl<'a, 'r, PS: BlobStore, SS: MetadataStore> Receiver<'a, 'r, PS, SS> {
         // both stale and prohibitively expensive on request-priced object stores.
         let snapshot = destination.synchronized_snapshot().await?;
 
-        // The roots this transfer will replace are complete verified closures the
-        // destination holds, so the source may slice new payloads against them.
-        let mut pairs = Vec::new();
-        for root in &request.roots {
-            let current = snapshot
-                .root(&root.name)
-                .await
-                .map_err(RepositoryError::from)?;
-            if let Some(held) = current
-                && held != root.target
-            {
-                let pair = SliceBasePair {
-                    held,
-                    wanted: root.target.clone(),
-                };
-                if !pairs.contains(&pair) {
-                    pairs.push(pair);
+        // Pairing slice bases can walk the wanted tree before we know which
+        // destination closures will let us stop discovery.
+        if discovery == TransferDiscovery::Exhaustive {
+            // The roots this transfer will replace are complete verified closures the
+            // destination holds, so the source may slice new payloads against them.
+            let mut pairs = Vec::new();
+            for root in &request.roots {
+                let current = snapshot
+                    .root(&root.name)
+                    .await
+                    .map_err(RepositoryError::from)?;
+                if let Some(held) = current
+                    && held != root.target
+                {
+                    let pair = SliceBasePair {
+                        held,
+                        wanted: root.target.clone(),
+                    };
+                    if !pairs.contains(&pair) {
+                        pairs.push(pair);
+                    }
                 }
             }
-        }
-        if !pairs.is_empty()
-            && let Some(paired) = source.offer_slice_bases(&pairs).await?
-        {
-            tracing::debug!(
-                roots = pairs.len(),
-                hints = paired.hints,
-                "source paired destination closures as slice bases"
-            );
+            if !pairs.is_empty()
+                && let Some(paired) = source.offer_slice_bases(&pairs).await?
+            {
+                tracing::debug!(
+                    roots = pairs.len(),
+                    hints = paired.hints,
+                    "source paired destination closures as slice bases"
+                );
+            }
         }
 
         let area = destination.spill_area();
@@ -1723,7 +1741,13 @@ impl<'a, 'r, PS: BlobStore, SS: MetadataStore> Receiver<'a, 'r, PS, SS> {
             .filter(|key| !self.discovered.records.contains_key(*key))
             .cloned()
             .collect();
-        let answer = if !missing.is_empty() && source.supports_discovery() {
+        // An expanding source (e.g. SSH) can send records and payloads from
+        // below a verified subtree before we have checked its root. Keep
+        // incremental requests on the exact-key batch paths.
+        let answer = if self.discovery == TransferDiscovery::Exhaustive
+            && !missing.is_empty()
+            && source.supports_discovery()
+        {
             source.discover(&missing, &self.slice_sources).await?
         } else {
             None
@@ -1958,6 +1982,7 @@ impl<'a, 'r, PS: BlobStore, SS: MetadataStore> Receiver<'a, 'r, PS, SS> {
                 "transfer requires a nonzero mutation batch limit".to_owned(),
             )));
         }
+        let mut first_new = self.staged.len();
         let mut transferred = 0;
         while transferred < transferable.len() {
             // Always take at least one record, so a full staging batch that
@@ -2094,6 +2119,7 @@ impl<'a, 'r, PS: BlobStore, SS: MetadataStore> Receiver<'a, 'r, PS, SS> {
                 // destination records are immutable under the mutation hold.
                 drop(self.snapshot.take());
                 let result = self.publish_staged().await?;
+                first_new = 0;
                 tracing::debug!(
                     revision = %result.revision,
                     objects_inserted = result.objects_inserted,
@@ -2102,6 +2128,20 @@ impl<'a, 'r, PS: BlobStore, SS: MetadataStore> Receiver<'a, 'r, PS, SS> {
             }
         }
         drop(prefetch_permit);
+
+        // A pin on an unpublished parent cannot reach its existing children.
+        // Protect the verified links before the next round can reuse them.
+        // Published checkpoints already protect their links. Reopen the view
+        // after pinning in case collection won the race with staging.
+        let links: Vec<_> = self.staged[first_new..]
+            .iter()
+            .flat_map(|object| object.record().links())
+            .cloned()
+            .collect();
+        if !links.is_empty() {
+            drop(self.snapshot.take());
+            self.mutation.retain_objects(links).await?;
+        }
 
         // This round is done with its keys, so any payload still cached for
         // one of them was never wanted: a record already present at the
