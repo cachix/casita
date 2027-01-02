@@ -2,6 +2,7 @@
 //! Unknown write outcomes leave protection recorded, with no timeout or
 //! unconditional PUT fallback.
 use super::*;
+use crate::metadata::contention::CONTENTION_RETRY_POLICY;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod benchmarks;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -551,12 +552,6 @@ async fn edit(store: &impl Backend, operation: Operation) -> Result<Outcome, Met
     store.edit(operation).await
 }
 
-const EDIT_ATTEMPTS: u32 = 32;
-
-fn edit_backoff(attempt: u32) -> std::time::Duration {
-    std::time::Duration::from_millis(1 << attempt.min(6))
-}
-
 impl Outcome {
     /// The token this outcome created, if it created one.
     fn token(&self) -> Option<&PinToken> {
@@ -677,14 +672,16 @@ async fn optimistic_edit<B: Backend + ?Sized>(
     operation: Operation,
 ) -> Result<Outcome, MetadataError> {
     let mut unconfirmed = Vec::new();
+    let mut retries = CONTENTION_RETRY_POLICY.start();
     let mut failure = None;
-    for attempt in 0..EDIT_ATTEMPTS {
+    while let Some(attempt) = retries.next().await {
         let mut guard = match queue {
             Some(queue) => Some(queue.lock().await),
             None => None,
         };
         let mut uncached = None;
         let candidate = guard.as_deref_mut().unwrap_or(&mut uncached);
+        // A speculative miss needs an authoritative read in the same attempt.
         failure = loop {
             match attempt_edit(store, candidate, &operation, &mut unconfirmed).await? {
                 Attempt::Reload => continue,
@@ -692,8 +689,10 @@ async fn optimistic_edit<B: Backend + ?Sized>(
                 Attempt::Retry(error) => break error,
             }
         };
-        drop(guard);
-        tokio::time::sleep(edit_backoff(attempt)).await;
+        tracing::trace!(
+            attempt = attempt.number().get(),
+            "pin ledger edit did not settle"
+        );
     }
     Err(failure.unwrap_or_else(|| MetadataError::Transient("pin ledger remained contended".into())))
 }
@@ -853,6 +852,7 @@ fn remote_edits(client: usize, path: &str) -> Arc<RemoteQueue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retry::testing::RetryIntervalRecording;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn staging(path: &str) -> DataPin {
@@ -976,6 +976,7 @@ mod tests {
     /// A ledger where every write that protects `stuck` loses its conditional
     /// store, as if another process kept winning the same CAS.
     struct StuckBackend {
+        conflicts: AtomicUsize,
         inner: ObjectPinStore,
         queue: Arc<RemoteQueue>,
     }
@@ -1002,6 +1003,7 @@ mod tests {
                     .contains(&PinResource::StorageObject("stuck".into()))
             });
             if stuck {
+                self.conflicts.fetch_add(1, Ordering::SeqCst);
                 return Ok(Exchange::Conflict);
             }
             self.inner.compare_exchange(expected, state).await
@@ -1009,14 +1011,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn contended_edit_stops_after_the_last_conditional_write() {
+        let store = StuckBackend {
+            conflicts: AtomicUsize::new(0),
+            inner: object_store(),
+            queue: Arc::new(RemoteQueue::default()),
+        };
+        let recording = RetryIntervalRecording::capture(store.register(staging("stuck"))).await;
+        assert_eq!(
+            recording.intervals(),
+            CONTENTION_RETRY_POLICY.expected_waits()
+        );
+        assert!(matches!(
+            recording.into_output(),
+            Err(MetadataError::Transient(_))
+        ));
+        assert_eq!(
+            store.conflicts.load(Ordering::SeqCst),
+            CONTENTION_RETRY_POLICY.attempt_limit()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn queued_edit_releases_the_queue_while_backing_off() {
         let inner = object_store();
         let queue = Arc::new(RemoteQueue::default());
         let stuck = Arc::new(StuckBackend {
+            conflicts: AtomicUsize::new(0),
             inner: inner.clone(),
             queue: queue.clone(),
         });
         let free = StuckBackend {
+            conflicts: AtomicUsize::new(0),
             inner: inner.clone(),
             queue,
         };

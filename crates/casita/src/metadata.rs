@@ -17,6 +17,7 @@ use crate::object::{ObjectKey, ObjectRecord, RepositoryRevision, RootName, RootR
 
 pub(crate) mod cache;
 mod closure;
+pub(crate) mod contention;
 pub(crate) mod records;
 pub use records::{
     MetadataChange, MetadataCheck, MetadataCommitResult, MetadataCursor, MetadataKey, MetadataPage,

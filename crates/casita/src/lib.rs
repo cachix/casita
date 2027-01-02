@@ -186,7 +186,7 @@ mod oci;
 mod path;
 #[cfg(feature = "native")]
 mod repository;
-#[cfg(all(test, feature = "native"))]
+#[cfg(feature = "native")]
 mod retry;
 #[cfg(feature = "native")]
 mod spill;
