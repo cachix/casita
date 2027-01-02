@@ -219,6 +219,21 @@ impl FilePinStore {
         &self,
         durable: &mut PinInventory,
     ) -> Result<ReaderState, MetadataError> {
+        let revision = durable.revision;
+        let readers = self.prepare_readers_locked(durable)?;
+        if durable.revision != revision {
+            // A collector must persist the reset before using the new clock.
+            self.persist_inventory(durable)?;
+        }
+        Ok(readers)
+    }
+
+    // Stage any last-owner reset under the ledger lock. The caller must
+    // persist the new revision before exposing the recovered inventory.
+    fn prepare_readers_locked(
+        &self,
+        durable: &mut PinInventory,
+    ) -> Result<ReaderState, MetadataError> {
         if durable.reader_owners.is_empty() {
             // Clearing the last durable owner fences every revision it could
             // have used. Orphan sidecar bytes are now irrelevant. In particular,
@@ -259,7 +274,6 @@ impl FilePinStore {
             .checked_add(RESERVATION)
             .ok_or_else(|| backend("pin revision exhausted"))?;
         durable.reader_owners.clear();
-        self.persist_inventory(durable)?;
         let state = ReaderState {
             revision: durable.revision,
             ..Default::default()
@@ -331,7 +345,9 @@ impl FilePinStore {
         lock.lock().map_err(backend)?;
         let result: Result<Arc<ReaderOwner>, MetadataError> = (|| {
             let mut durable = self.read_locked()?;
-            let mut readers = self.readers_locked(&mut durable)?;
+            // The same lock covers recovery and registration. Publish the
+            // old clock's fence and the new owner in one durable update.
+            let mut readers = self.prepare_readers_locked(&mut durable)?;
             let token = PinToken::fresh()?;
             let owner_lock = std::fs::File::options()
                 .create_new(true)
@@ -916,6 +932,31 @@ mod tests {
     async fn reader_recovery_worker() {
         missing_reader_inventory_fails_closed_until_owner_stops_then_fences_old_revisions().await;
         last_owner_exit_fences_an_intact_but_stale_reader_clock().await;
+        replacing_the_last_owner_fences_and_registers_together().await;
+    }
+
+    async fn replacing_the_last_owner_fences_and_registers_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        let store = FilePinStore::new(&path);
+        store.register_reader(snapshot()).await.unwrap().unwrap();
+        let previous = store.read_locked().unwrap();
+        drop(store);
+
+        let store = FilePinStore::new(path);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let before = store.test_stats()["journal_frames"];
+        let token = store.register_reader(snapshot()).await.unwrap().unwrap();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(store.test_stats()["journal_frames"] - before, 1);
+        let durable = store.read_locked().unwrap();
+        assert!(durable.revision > previous.reader_revision_ceiling);
+        assert!(durable.reader_owners.is_disjoint(&previous.reader_owners));
+        assert_eq!(durable.reader_owners.len(), 1);
+        let inventory = store.inventory().await.unwrap();
+        assert_eq!(inventory.pins.len(), 1);
+        assert!(inventory.pins.contains_key(&token));
+        store.release(&token).await.unwrap();
     }
 
     async fn missing_reader_inventory_fails_closed_until_owner_stops_then_fences_old_revisions() {
