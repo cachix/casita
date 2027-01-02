@@ -809,6 +809,13 @@ impl Repository {
         self.inner.touch_root(name, target).await.app()
     }
 
+    /// Record successful uses of evictable roots in order, in bounded groups.
+    /// Missing, replaced and permanent roots are skipped. A concurrent change
+    /// of policy wins. Earlier groups can commit before an error.
+    pub async fn touch_roots(&self, roots: &[(&RootName, &ObjectKey)]) -> Result<(), Error> {
+        self.inner.touch_roots(roots).await.app()
+    }
+
     /// Create or replace a name only while its current target matches `expected`.
     ///
     /// `None` requires an absent name; `Some(key)` requires that exact target.

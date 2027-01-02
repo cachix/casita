@@ -647,6 +647,13 @@ costs, existing coalescing, a writer-owned collection barrier, RustFS lock
 timeouts and checkpoint retry classification. Four permanent entrypoints run
 in `benchmark all`:
 
+* `touch-roots` compares individual and grouped last-use updates on a local
+  repository with 1, 8, 31, 63, 64 and 65 evictable names. Each group uses
+  one `touch_roots` call over all names, compared with one `touch_root` call
+  per name. It checks the commit count, every target and every policy record
+  after each operation, including the two commits required for 65 names.
+  Run `benchmark run touch-roots` or
+  `benchmark all --suites touch-roots --output /tmp/touch-roots`.
 * `remote-pin-cost`: actual optimistic pin edits and wire-codec request/byte
   accounting at 1/10/32/64/100 active pins. Each case checks one cold GET,
   the exact conditional PUT count, complete protection and final release

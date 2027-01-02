@@ -11,6 +11,12 @@ from benchmarks import all as runner
 from benchmarks import cli
 
 class AllSuiteTests(unittest.TestCase):
+    def test_command_samples_with_single_threaded_libtest(self):
+        log = ('test benchmark_touch_roots ... touch_roots_sample {"roots": 1}\n'
+               'touch_roots_sample {"roots": 8}\nok\n')
+        rows = runner.command_samples(log, "touch-roots")
+        self.assertEqual(rows, [{"roots": 1}, {"roots": 8}])
+
     def test_pressure_suites_share_the_library_probe_in_all(self):
         probes = ["root-eviction", "build-cache-batches", "build-cache-retention", "build-cache-vacuum"]
         commands = runner.build_commands(probes, pathlib.Path("/build"))
@@ -363,10 +369,10 @@ class AllSuiteTests(unittest.TestCase):
         self.assertEqual(selected, set(runner.CORE_BENCHES))
 
     def test_every_suite_has_a_bounded_configuration(self):
-        self.assertEqual(set(runner.SMOKE) | {"core-primitives", "online-holds", "retained-readers", "transfer-holds", "remote-pin-cost", "root-prefix"}, {entry["id"] for entry in cli.entrypoints()})
+        self.assertEqual(set(runner.SMOKE) | {"core-primitives", "online-holds", "retained-readers", "transfer-holds", "remote-pin-cost", "touch-roots", "root-prefix"}, {entry["id"] for entry in cli.entrypoints()})
         for entry in cli.entrypoints():
             identifier = entry["id"]
-            if identifier in {"core-primitives", "online-holds", "retained-readers", "transfer-holds", "remote-pin-cost", "root-prefix"}:
+            if identifier in {"core-primitives", "online-holds", "retained-readers", "transfer-holds", "remote-pin-cost", "touch-roots", "root-prefix"}:
                 continue
             args = runner.suite_arguments(identifier, pathlib.Path("/binaries"), "smoke", 1)
             module = importlib.import_module(entry["target"])
