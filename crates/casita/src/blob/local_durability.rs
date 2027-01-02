@@ -439,6 +439,15 @@ impl LocalDurability {
             .collect::<io::Result<Vec<_>>>()?;
         let root = Arc::clone(&self.root);
         self.deletions.before_deletion().await?;
+        #[cfg(unix)]
+        if self.btrfs && destinations.len() > 1 {
+            let directories = tokio::task::spawn_blocking(move || {
+                directory_chains(&root, remove_many(&root, destinations)?)
+            })
+            .await
+            .map_err(io::Error::other)??;
+            return sync_deleted_directories(directories).await;
+        }
         tokio::task::spawn_blocking(move || durable_delete_many(&root, destinations))
             .await
             .map_err(io::Error::other)?
@@ -617,11 +626,14 @@ fn durable_delete(root: &FsPath, destination: &FsPath) -> io::Result<()> {
 }
 
 fn durable_delete_many(root: &FsPath, destinations: Vec<PathBuf>) -> io::Result<()> {
-    let mut parents = Vec::with_capacity(destinations.len());
-    for destination in destinations {
-        parents.push(remove_file_for_sync(root, &destination)?);
-    }
-    sync_directory_chains(root, parents)
+    sync_directory_chains(root, remove_many(root, destinations)?)
+}
+
+fn remove_many(root: &FsPath, destinations: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
+    destinations
+        .into_iter()
+        .map(|destination| remove_file_for_sync(root, &destination))
+        .collect()
 }
 
 fn remove_file_for_sync(root: &FsPath, destination: &FsPath) -> io::Result<PathBuf> {
@@ -680,6 +692,14 @@ fn sync_directory_chains(
     root: &FsPath,
     parents: impl IntoIterator<Item = PathBuf>,
 ) -> io::Result<()> {
+    sync_directories(directory_chains(root, parents)?)
+}
+
+#[cfg(unix)]
+fn directory_chains(
+    root: &FsPath,
+    parents: impl IntoIterator<Item = PathBuf>,
+) -> io::Result<Vec<PathBuf>> {
     let mut directories = std::collections::BTreeSet::new();
     for parent in parents {
         if !parent.starts_with(root) {
@@ -703,6 +723,35 @@ fn sync_directory_chains(
     }
     let mut directories = directories.into_iter().collect::<Vec<_>>();
     directories.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
+    Ok(directories)
+}
+
+// Catalog batches normally have many shard directories and one shared
+// ancestor chain. Overlap the deepest syncs on Btrfs, then flush the rest
+// in child-before-parent order. Join every worker even on a sync error.
+#[cfg(unix)]
+async fn sync_deleted_directories(mut directories: Vec<PathBuf>) -> io::Result<()> {
+    const WORKERS: usize = 8;
+    let depth = directories[0].components().count();
+    let leaves = directories.partition_point(|path| path.components().count() == depth);
+    if leaves > 1 {
+        let ancestors = directories.split_off(leaves);
+        let workers = directories.chunks(leaves.div_ceil(WORKERS)).map(|chunk| {
+            let paths = chunk.to_vec();
+            tokio::task::spawn_blocking(move || sync_directories(paths))
+        });
+        for result in futures::future::join_all(workers).await {
+            result.map_err(io::Error::other)??;
+        }
+        directories = ancestors;
+    }
+    tokio::task::spawn_blocking(move || sync_directories(directories))
+        .await
+        .map_err(io::Error::other)?
+}
+
+#[cfg(unix)]
+fn sync_directories(directories: Vec<PathBuf>) -> io::Result<()> {
     for directory in directories {
         #[cfg(test)]
         super::crash_tests::checkpoint("before-directory-component-sync");
@@ -908,6 +957,32 @@ mod tests {
         let synced = SYNCED_DIRECTORIES.with_borrow_mut(|record| record.take().unwrap());
         assert!(synced.contains(&left.parent().unwrap().to_path_buf()));
         assert!(synced.contains(&root.to_path_buf()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn catalog_deletion_waits_for_both_shards_before_syncing_ancestors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let filesystem = LocalFileSystem::new_with_prefix(root).unwrap();
+        let mut durability = LocalDurability::new(filesystem, root).unwrap();
+        durability.btrfs = true;
+        let paths = vec![Path::from("index/aa/object"), Path::from("index/bb/object")];
+        for path in &paths {
+            let file = root.join(path.as_ref());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"index").unwrap();
+        }
+        // Both shard failures must be consumed before returning the error.
+        // On retry the unlinks are already complete, but the parent still
+        // needs its own sync.
+        for directory in ["index/aa", "index/bb", "index"] {
+            crate::directory_sync::fail_next_sync(&durability.root.join(directory));
+        }
+        assert!(durability.delete_many(paths.clone()).await.is_err());
+        assert!(paths.iter().all(|path| !root.join(path.as_ref()).exists()));
+        assert!(durability.delete_many(paths.clone()).await.is_err());
+        durability.delete_many(paths).await.unwrap();
     }
 
     #[tokio::test]

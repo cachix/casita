@@ -327,7 +327,13 @@ def pin_protocol_s3_matrix(path):
 
 
 def check_retained_readers(rows, counts):
-    sessions = [row for row in rows if row.get("scenario") != "reopen"]
+    cleanups = [row for row in rows if row.get("scenario") == "cleanup"]
+    if [row["publications"] for row in cleanups] != counts or any(
+            row["correctness"] != "passed" or row["indexes_removed"] <= 0
+            or row["repository_open_seconds"] < 0 for row in cleanups):
+        raise common.BenchmarkError("catalog cleanup must pass for every publication count")
+
+    sessions = [row for row in rows if row.get("scenario") not in {"cleanup", "reopen"}]
     expected = {(owner, fanout, gc) for owner in ("durable", "process") for fanout in (1, 32) for gc in (False, True)}
     observed = {(row["ownership"], row["readers_per_session"], row["concurrent_gc"]) for row in sessions}
     if len(sessions) != len(expected) or observed != expected or any(row["correctness"] != "passed" for row in sessions):
