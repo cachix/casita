@@ -70,6 +70,36 @@ async fn touch_roots_preserves_stale_and_permanent_entries_and_refreshes_peers()
 }
 
 #[tokio::test]
+async fn touch_roots_splits_one_call_after_64_distinct_names() {
+    let repo = Repository::memory().unwrap();
+    let session = repo.mutation_session().await.unwrap();
+    let blob = session.stage_blob(b"shared").await.unwrap();
+    let target = blob.record().key().clone();
+    let names: Vec<RootName> = (0..65)
+        .map(|i| format!("cache/{i}").parse().unwrap())
+        .collect();
+    let mut batch = RootBatch::new();
+    for name in &names {
+        batch.set_with_retention(name.clone(), target.clone(), RootRetention::Evictable);
+    }
+    session.publish_root_batch(vec![blob], batch).await.unwrap();
+    let hits: Vec<_> = names.iter().map(|name| (name, &target)).collect();
+    let generation = || async {
+        repo.metadata()
+            .snapshot()
+            .await
+            .unwrap()
+            .generation()
+            .unwrap()
+    };
+    for (count, commits) in [(64, 1), (65, 2)] {
+        let before = generation().await;
+        repo.touch_roots(&hits[..count]).await.unwrap();
+        assert_eq!(generation().await - before, commits);
+    }
+}
+
+#[tokio::test]
 #[ignore = "local checked root update benchmark"]
 async fn benchmark_touch_roots() {
     let dir = tempfile::tempdir().unwrap();
@@ -102,8 +132,13 @@ async fn benchmark_touch_roots() {
                 .generation()
                 .unwrap();
             let start = std::time::Instant::now();
-            for group in hits.chunks(width) {
-                repo.touch_roots(group).await.unwrap();
+            if width == 1 {
+                for &(name, target) in &hits {
+                    repo.touch_root(name, target).await.unwrap();
+                }
+            } else {
+                // Let the API split the 65th hit into a second transaction.
+                repo.touch_roots(&hits).await.unwrap();
             }
             let elapsed = start.elapsed();
             let snapshot = repo.metadata().snapshot().await.unwrap();
