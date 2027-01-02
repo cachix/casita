@@ -14,6 +14,7 @@ use std::{
 pub struct Counts {
     pub pin_gets: AtomicU64,
     pub pin_puts: AtomicU64,
+    pub pin_put_bytes: AtomicU64,
     pub payload_read: AtomicU64,
     pub metadata_read: AtomicU64,
     pub payload_write: AtomicU64,
@@ -24,6 +25,7 @@ impl Counts {
         for counter in [
             &self.pin_gets,
             &self.pin_puts,
+            &self.pin_put_bytes,
             &self.payload_read,
             &self.metadata_read,
             &self.payload_write,
@@ -62,6 +64,9 @@ impl ObjectStore for Counted {
     ) -> Result<PutResult> {
         if path.filename() == Some("online-pins-v1") {
             self.counts.pin_puts.fetch_add(1, Ordering::Relaxed);
+            self.counts
+                .pin_put_bytes
+                .fetch_add(payload.content_length() as u64, Ordering::Relaxed);
         }
         let counter = if path.as_ref().starts_with("chunks/") {
             &self.counts.payload_write

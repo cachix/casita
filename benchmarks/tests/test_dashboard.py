@@ -329,6 +329,48 @@ class CatalogTests(unittest.TestCase):
                     self.assertEqual(len(run["observations"]), 1)
                     self.assertEqual(run["release_status"], "development")
 
+    def test_s3_import_sizes_keep_separate_workloads_and_match_legacy_results(self):
+        sample = {"files": 64, "target_mib": 1, "file_concurrency": 16,
+                  "metrics": {"import_pin_puts": 24}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "s3-pack-index.json"
+            path.write_text(json.dumps({
+                "result_schema": "casita.s3-pack-index.v8",
+                "configuration": {"file_kib": 127}, "samples": [sample],
+            }))
+            legacy = dashboard.normalize_result(path)["observations"][0]
+            path.write_text(json.dumps({
+                "result_schema": "casita.s3-pack-index.v9",
+                "samples": [dict(sample, file_kib=size) for size in (127, 128, 129)],
+            }))
+            cases = dashboard.normalize_result(path)["observations"]
+        self.assertEqual(len({case["workload"] for case in cases}), 3)
+        self.assertEqual({case["scale"]["file_bytes"] for case in cases},
+                         {127 * 1024, 128 * 1024, 129 * 1024})
+        self.assertIn(legacy["workload"], {case["workload"] for case in cases})
+
+    def test_s3_import_concurrency_keeps_separate_workloads(self):
+        samples = [
+            {"files": 128, "target_mib": 1, "file_concurrency": limit,
+             "metrics": {"import_wall_nanos": 2_000_000, "import_pin_puts": puts,
+                         "import_pin_gets": 1, "import_pin_put_bytes": 4096}}
+            for limit, puts in [(16, 24), (64, 10)]
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "s3-pack-index.json"
+            path.write_text(json.dumps({"result_schema": "casita.s3-pack-index.v8", "samples": samples}))
+            run = dashboard.normalize_result(path)
+        observations = run["observations"]
+        self.assertEqual(len({o["workload"] for o in observations}), 2)
+        self.assertEqual({o["scale"]["file_concurrency"]: o["metrics"]["import_pin_puts"]
+                          for o in observations}, {16: 24, 64: 10})
+        registry = metrics.load_metric_registry(dashboard.load_manifest(MANIFEST))
+        registered = metrics.registered_metrics(observations[0], registry)
+        self.assertIn("import_pin_put_bytes", registered)
+        self.assertIn("import_pin_gets", registered)
+        self.assertIn("import_pin_puts", registered)
+        self.assertEqual(observations[0]["metrics"]["import_wall_seconds"], 0.002)
+
     def test_s3_pack_index_exposes_cost_and_latency_metrics_for_comparison(self):
         raw = {
             "result_schema": "casita.s3-pack-index.v5",
