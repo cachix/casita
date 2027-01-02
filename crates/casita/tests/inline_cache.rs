@@ -502,7 +502,11 @@ async fn local_batch_clears_a_stale_policy_even_with_no_named_roots() {
 #[cfg(feature = "experimental")]
 mod population {
     use super::*;
-    use casita::{MetadataRecord, RootName, experimental::cache_population_batches as plan};
+    use casita::experimental::{
+        CachePopulationSource, MetadataError, cache_population_batches as plan,
+        cache_population_batches_with as plan_with,
+    };
+    use casita::{MetadataRecord, RootName};
 
     fn entry(i: u32) -> (MetadataRecord, Option<RootName>) {
         (
@@ -512,6 +516,99 @@ mod population {
             },
             Some(format!("old/{i}").parse().unwrap()),
         )
+    }
+
+    fn source(i: u32) -> CachePopulationSource<u32> {
+        let (record, old_root) = entry(i);
+        CachePopulationSource {
+            key: record.key,
+            value_len: record.value.len(),
+            source: i,
+            old_root,
+        }
+    }
+
+    #[test]
+    fn lazy_values_are_loaded_only_for_the_current_batch() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let mut input = vec![source(3), source(0), source(2), source(1)];
+        input[2].old_root = None;
+        input[3].value_len = 2;
+        let mut lazy = plan_with(input, 3, 10, |key, i| {
+            assert_eq!(key, &entry(i).0.key);
+            calls.borrow_mut().push(i);
+            Ok::<_, MetadataError>(if i == 1 { "xx".into() } else { "x".into() })
+        })
+        .unwrap();
+        let mut eager_input = vec![entry(0), entry(1), entry(2), entry(3)];
+        eager_input[1].0.value = "xx".into();
+        eager_input[2].1 = None;
+        let mut eager = plan(eager_input, 3, 10).unwrap();
+        assert!(calls.borrow().is_empty());
+        for expected in [1, 2, 4] {
+            assert_eq!(lazy.next().transpose().unwrap(), eager.next());
+            assert_eq!(calls.borrow().len(), expected);
+        }
+        assert!(lazy.next().is_none());
+        assert_eq!(*calls.borrow(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn invalid_sources_fail_before_loading_any_values() {
+        let mut huge = source(1);
+        huge.value_len = usize::MAX;
+        let mut duplicate_root = source(1);
+        duplicate_root.old_root = source(0).old_root;
+        for bad in [huge, duplicate_root, source(0)] {
+            let result = plan_with(
+                vec![source(0), source(2), bad],
+                1,
+                5,
+                |_, _| -> Result<_, MetadataError> { panic!("premature load") },
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn a_failed_load_discards_the_incomplete_batch_and_stops() {
+        for failure in ["short", "long", "loader"] {
+            let mut batches = plan_with((0..6).rev().map(source).collect(), 2, 10, |_, i| {
+                assert!(i <= 3);
+                if i < 3 {
+                    return Ok("x".into());
+                }
+                match failure {
+                    "short" => Ok("".into()),
+                    "long" => Ok("xx".into()),
+                    _ => Err(MetadataError::Busy("load failed".into())),
+                }
+            })
+            .unwrap();
+            assert_eq!(batches.next().unwrap().unwrap().len(), 4);
+            let error = batches.next().unwrap().unwrap_err();
+            if failure == "loader" {
+                assert!(matches!(error, MetadataError::Busy(_)));
+            } else {
+                assert!(matches!(error, MetadataError::InvalidMetadata(_)));
+            }
+            assert!(batches.next().is_none());
+        }
+    }
+
+    #[test]
+    fn stopping_after_one_batch_never_loads_remaining_sources() {
+        let mut batches = plan_with(
+            (0..2049).rev().map(source).collect(),
+            4096,
+            65536,
+            |_, i| {
+                assert!(i < 2048);
+                Ok::<_, MetadataError>("x".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(batches.next().unwrap().unwrap().len(), 4096);
     }
 
     #[test]

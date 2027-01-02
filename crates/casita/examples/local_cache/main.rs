@@ -6,7 +6,10 @@ use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use casita::experimental::{MetadataMutation, MetadataStore, Repository as Core};
+use casita::experimental::{
+    CachePopulationSource, MetadataError, MetadataMutation, MetadataStore, Repository as Core,
+    cache_population_batches, cache_population_batches_with,
+};
 use casita::{
     MetadataChange, MetadataCheck, MetadataCommitResult, MetadataKey, Repository, RootName,
 };
@@ -133,6 +136,19 @@ fn changes(i: usize, size: usize, version: u8) -> [MetadataChange; 2] {
     ]
 }
 
+fn memory_kib(field: &str) -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(field)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+}
+
 struct Fixture<'a> {
     path: &'a Path,
     count: usize,
@@ -140,6 +156,7 @@ struct Fixture<'a> {
     width: usize,
     order: Vec<usize>,
     mode: &'a str,
+    population: Vec<Value>,
     samples: Vec<Value>,
 }
 
@@ -147,27 +164,53 @@ impl Fixture<'_> {
     async fn write(&mut self, repo: &Repository, operation: &str, version: u8, step: usize) {
         if matches!(
             (self.mode, operation),
-            ("planned" | "planned-all", "insert") | ("planned-all", "unchanged" | "changed")
+            ("planned", "insert") | ("planned-all" | "lazy", "insert" | "unchanged" | "changed")
         ) {
-            let entries = (0..self.count)
-                .map(|i| {
-                    (
-                        casita::MetadataRecord {
-                            key: key(i),
-                            value: value(i, self.size, version),
-                        },
-                        Some(name(i)),
-                    )
+            // The inclusive timer covers input construction for both paths, including
+            // values generated while iterating. Keep the existing per-commit timers.
+            let before = memory_kib("VmRSS:");
+            let total = Timer::start();
+            let size = self.size;
+            let budget = 4 * 1024 * 1024 / if size == 0 { 3 } else { 1 };
+            let loaded = std::cell::Cell::new(0);
+            let timer;
+            let batches: Box<dyn Iterator<Item = Vec<MetadataChange>> + '_> = if self.mode == "lazy"
+            {
+                let entries = (0..self.count)
+                    .map(|i| CachePopulationSource {
+                        key: key(i),
+                        value_len: length(i, size),
+                        old_root: Some(name(i)),
+                        source: i,
+                    })
+                    .collect();
+                timer = Timer::start();
+                let plan = cache_population_batches_with(entries, self.width, budget, |_, i| {
+                    loaded.set(loaded.get() + 1);
+                    Ok::<_, MetadataError>(value(i, size, version))
                 })
-                .collect();
-            // The planner counts keys too. Reserve 3x expansion for mixed values.
-            let budget = 4 * 1024 * 1024 / if self.size == 0 { 3 } else { 1 };
-            let timer = Timer::start();
-            let batches =
-                casita::experimental::cache_population_batches(entries, self.width, budget)
-                    .unwrap();
+                .unwrap();
+                Box::new(plan.map(Result::unwrap))
+            } else {
+                let entries = (0..self.count)
+                    .map(|i| {
+                        (
+                            casita::MetadataRecord {
+                                key: key(i),
+                                value: value(i, size, version),
+                            },
+                            Some(name(i)),
+                        )
+                    })
+                    .collect();
+                timer = Timer::start();
+                Box::new(cache_population_batches(entries, self.width, budget).unwrap())
+            };
             self.samples
                 .push(timer.finish(self.path, "plan", self.count));
+            let planned = memory_kib("VmRSS:");
+            assert_eq!(loaded.get(), 0);
+            let mut published = 0;
             let mut last = None;
             for input in batches {
                 for pair in input.chunks(2) {
@@ -182,12 +225,21 @@ impl Fixture<'_> {
                     last = Some(key.clone());
                 }
                 let records = input.len() / 2;
+                published += records;
+                if self.mode == "lazy" {
+                    assert_eq!(loaded.get(), published, "loader read outside the batch");
+                }
                 let timer = Timer::start();
                 let result = repo.commit_cache(vec![], input).await.unwrap();
                 self.samples
                     .push(timer.finish(self.path, operation, records));
                 assert!(matches!(result, MetadataCommitResult::Committed { .. }));
             }
+            assert_eq!(published, self.count);
+            let mut timing = total.finish(self.path, operation, self.count);
+            timing["rss_before_kib"] = json!(before);
+            timing["rss_planned_kib"] = json!(planned);
+            self.population.push(timing);
             return;
         }
         let mut next = 0;
@@ -369,7 +421,7 @@ impl Fixture<'_> {
         self.samples.push(timer.finish(self.path, "trim", trimmed));
         assert_eq!(trimmed, self.count.min(256));
         repo.flush().await.unwrap();
-        json!({"samples":self.samples, "commits":commits,"initial_generation":initial,
+        json!({"samples":self.samples, "population":self.population, "commits":commits,"initial_generation":initial,
             "payload_bytes":(0..self.count).map(|i|length(i,self.size)).sum::<usize>()})
     }
 }
@@ -557,7 +609,7 @@ async fn main() {
         "child" | "threads" | "processes" => contention::run(path, n, &args[1]).await,
         "controls" => controls(path, n).await,
         "transition" => transition(path, n).await,
-        "cache" | "held" | "sorted" | "planned" | "planned-all" | "refresh" => {
+        "cache" | "held" | "sorted" | "planned" | "planned-all" | "refresh" | "lazy" => {
             let mut samples = Vec::new();
             let mut order = Vec::new();
             if args[1] == "sorted" {
@@ -573,6 +625,7 @@ async fn main() {
                 width,
                 order,
                 mode: &args[1],
+                population: Vec::new(),
                 samples,
             };
             if args[1] == "refresh" {
@@ -583,15 +636,7 @@ async fn main() {
         }
         _ => panic!("unknown fixture"),
     };
-    result["peak_rss_kib"] = json!(std::fs::read_to_string("/proc/self/status").ok().and_then(
-        |s| s.lines().find_map(|line| {
-            line.strip_prefix("VmHWM:")?
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-    ));
+    result["peak_rss_kib"] = json!(memory_kib("VmHWM:"));
     result["correctness"] = json!("passed");
     println!("{result}");
 }
