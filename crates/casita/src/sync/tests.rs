@@ -650,6 +650,11 @@ async fn split_source_missing_or_wrong_blobs_do_not_fallback_or_move_roots() {
 struct DiscoveryProbe<'a> {
     inner: Box<dyn TransferReadSession + 'a>,
     lookups: AtomicUsize,
+    expansions: AtomicUsize,
+    collect_at: Option<(
+        &'a Repository<MemoryBlobStore, MemoryMetadataStore>,
+        &'a ObjectKey,
+    )>,
     hidden: Option<ObjectKey>,
 }
 
@@ -661,10 +666,36 @@ impl TransferReadSession for DiscoveryProbe<'_> {
 
     async fn object(&self, key: &ObjectKey) -> Result<Option<ObjectRecord>, TransferError> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
+        if let Some((destination, trigger)) = self.collect_at
+            && trigger == key
+        {
+            destination.collect_logical().await.unwrap();
+        }
         if self.hidden.as_ref() == Some(key) {
             return Ok(None);
         }
         self.inner.object(key).await
+    }
+
+    fn supports_discovery(&self) -> bool {
+        true
+    }
+
+    async fn discover(
+        &self,
+        _keys: &[ObjectKey],
+        _sources: &dyn SliceSources,
+    ) -> Result<Option<TransferDiscoveryAnswer>, TransferError> {
+        self.expansions.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+
+    async fn offer_slice_bases(
+        &self,
+        _pairs: &[SliceBasePair],
+    ) -> Result<Option<SliceBases>, TransferError> {
+        self.expansions.fetch_add(1, Ordering::Relaxed);
+        Ok(None)
     }
 
     async fn root(&self, name: &RootName) -> Result<Option<ObjectKey>, TransferError> {
@@ -748,9 +779,10 @@ async fn session_discovery_can_reuse_a_verified_subtree_without_losing_retention
         .unwrap();
     // Completing a rootless transfer checks the graph but does not persist
     // the closure proof that permits a later receiver to skip it.
-    seed.publish_closures(Vec::new(), BTreeSet::from([sub]))
+    seed.publish_closures(Vec::new(), BTreeSet::from([sub.clone()]))
         .await
         .unwrap();
+    drop(seed);
 
     // The parent and its other child are new. Only the subtree has already
     // been verified, so its hidden leaf need not be available at the source.
@@ -760,6 +792,10 @@ async fn session_discovery_can_reuse_a_verified_subtree_without_losing_retention
             .await
             .unwrap(),
         lookups: AtomicUsize::new(0),
+        expansions: AtomicUsize::new(0),
+        // Collect after the receiver reads the subtree record but before
+        // it checks the proof or publishes the new parent.
+        collect_at: Some((&destination, &sub)),
         hidden: Some(leaf.clone()),
     };
     let receiver = destination.mutation_session().await.unwrap();
@@ -772,8 +808,12 @@ async fn session_discovery_can_reuse_a_verified_subtree_without_losing_retention
         .await
         .unwrap();
     assert_eq!(probe.lookups.load(Ordering::Relaxed), 3);
+    assert_eq!(probe.expansions.load(Ordering::Relaxed), 0);
     assert_eq!(result.progress.published_objects, 2);
-    drop(seed);
+    assert_eq!(
+        result.progress.requested,
+        [RequestedStatus::Complete(root.clone())]
+    );
     destination.collect().await.unwrap();
     assert!(matches!(
         destination.verify_closure(&root).await.unwrap(),
@@ -785,6 +825,7 @@ async fn session_discovery_can_reuse_a_verified_subtree_without_losing_retention
         receiver.transfer_from(&HeldSession(&probe), request(root)).await,
         Err(TransferError::IncompleteSource { key }) if key == leaf
     ));
+    assert!(probe.expansions.load(Ordering::Relaxed) > 0);
     drop(receiver);
     destination.collect().await.unwrap();
     assert!(matches!(
@@ -806,11 +847,20 @@ async fn incremental_discovery_reuses_only_complete_destination_closures() {
             target: root.clone(),
         }],
     };
-    for memory_objects in [2, 250_000] {
+    for (memory_objects, collect_first) in [(2, false), (250_000, false), (2, true)] {
         let destination = repository().with_spill_limits(crate::SpillLimits {
             max_memory_objects: memory_objects,
             max_spill_bytes: 64 * 1024 * 1024,
         });
+        // Give the source a potential slice base. Pairing trees would
+        // expand the selection before the destination checks its proofs.
+        let seed = destination.mutation_session().await.unwrap();
+        let old = seed.stage_blob(b"old").await.unwrap();
+        let old_key = old.record().key().clone();
+        seed.publish_rooted(vec![old], request.roots[0].name.clone(), old_key)
+            .await
+            .unwrap();
+        drop(seed);
         // A shallow record cannot stand in for a complete local closure.
         transfer(
             &source,
@@ -832,6 +882,10 @@ async fn incremental_discovery_reuses_only_complete_destination_closures() {
                 .await
                 .unwrap(),
             lookups: AtomicUsize::new(0),
+            expansions: AtomicUsize::new(0),
+            // This time collection wins before the parent has been staged.
+            // A stale snapshot would incorrectly skip the shallow record.
+            collect_at: collect_first.then_some((&destination, &root)),
             hidden: None,
         };
         transfer(
@@ -842,6 +896,7 @@ async fn incremental_discovery_reuses_only_complete_destination_closures() {
         )
         .await
         .unwrap();
+        assert_eq!(session.expansions.load(Ordering::Relaxed), 0);
         assert_eq!(session.lookups.load(Ordering::Relaxed), 5);
         assert!(
             destination
@@ -863,6 +918,8 @@ async fn incremental_discovery_reuses_only_complete_destination_closures() {
                 .await
                 .unwrap(),
             lookups: AtomicUsize::new(0),
+            expansions: AtomicUsize::new(0),
+            collect_at: None,
             hidden: Some(leaf.clone()),
         };
         let result = transfer(
