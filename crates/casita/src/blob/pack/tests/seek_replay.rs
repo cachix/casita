@@ -7,6 +7,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 // Four incompressible frames fit the first 128 KiB window, five do not.
 const PACK_CHUNK: usize = 32 * 1024 - 64;
 
+// Leave space for framing so the growing windows hold 1, 2, ..., 64
+// frames. Including the initial demand, the pump starts at frame 128.
+const PIPELINE_CHUNK: usize = 128 * 1024 - 64;
+const PIPELINE_START: usize = 128 * PIPELINE_CHUNK;
+
 async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> Value {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../../../../benchmarks/fixtures/native-launch-ranges.json"
@@ -44,7 +49,12 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
         _ => None,
     };
     let cold_pack = case.starts_with("pack-");
+    let pipeline = case.starts_with("pack-pipeline-");
     let size = match case {
+        // Only the full scan has a second pumped window. Partial reads
+        // then have deterministic byte counts even if the pump runs ahead.
+        "pack-pipeline-full" => 257 * PIPELINE_CHUNK,
+        _ if pipeline => 256 * PIPELINE_CHUNK,
         _ if cold_pack => 32 * PACK_CHUNK,
         _ if phase_warm_size.is_some() => phase_hot_bytes + phase_warm_size.unwrap(),
         "shared-below" | "shared-at" | "shared-above" => {
@@ -93,10 +103,8 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
     {
         vec![(0, data.len())]
     } else if cold_pack {
-        (0..size)
-            .step_by(PACK_CHUNK)
-            .map(|at| (at, PACK_CHUNK))
-            .collect()
+        let chunk = if pipeline { PIPELINE_CHUNK } else { PACK_CHUNK };
+        (0..size).step_by(chunk).map(|at| (at, chunk)).collect()
     } else if case.starts_with("entries-") {
         (0..data.len())
             .step_by(16384)
@@ -123,7 +131,11 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
     let packed = PackedChunks::open_with_cache_and_durability(
         Arc::new(filesystem),
         Path::default(),
-        4 * 1024 * 1024,
+        if pipeline {
+            64 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        },
         8 * 1024 * 1024,
         Some(durability),
     )
@@ -182,6 +194,27 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
         let useful: u64 = frame_sizes[5..13].iter().sum();
         assert_eq!((4 * gap_bytes).cmp(&useful), gap.cmp(&2));
     }
+    if pipeline {
+        // Check the actual encoded sizes against the intended boundaries.
+        for n in [1, 2, 4, 8, 16, 32, 64, 128] {
+            let bytes: u64 = frame_sizes[n..2 * n].iter().sum();
+            let limit = n as u64 * SEEK_WINDOW_BYTES;
+            assert!(bytes <= limit);
+            if let Some(next) = frame_sizes.get(2 * n) {
+                assert!(bytes + next > limit);
+            }
+        }
+        assert_eq!(128 * SEEK_WINDOW_BYTES, WINDOW_BYTES);
+    }
+    let decode = ByteBudget::new(budget);
+    let available = || {
+        (
+            packed.fetch.requests.available_permits(),
+            packed.fetch.buffers.free_bytes(),
+            decode.free_bytes(),
+        )
+    };
+    let initial_permits = available();
     let profile = Arc::new(SeekProfile::default());
     let source = Arc::new(Source {
         after_seek: false,
@@ -192,7 +225,7 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
                 frozen,
                 _pin: None,
             },
-            decode: ByteBudget::new(budget),
+            decode: decode.clone(),
         }),
         cursor: Mutex::new(Cursor {
             at: 0,
@@ -219,6 +252,10 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
                 .map(|i| (((i * 13 % 32) * PACK_CHUNK + 1) as u64, 4096))
                 .collect(),
             "pack-sequential" => vec![(0, size)],
+            "pack-pipeline-below" => vec![(1, PIPELINE_START - 2)],
+            "pack-pipeline-at" => vec![(1, PIPELINE_START - 1)],
+            "pack-pipeline-above" => vec![(1, PIPELINE_START)],
+            "pack-pipeline-full" => vec![(1, size - 1)],
             "pack-resumed" | "pack-gap-below" | "pack-gap-at" | "pack-gap-above" => {
                 vec![(1, size - 1)]
             }
@@ -336,8 +373,17 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
                 .sum::<u64>(),
             "pack-window-below" | "pack-window-at" => frame_sizes[..5].iter().sum(),
             "pack-window-above" => frame_sizes[..13].iter().sum(),
+            "pack-pipeline-below" | "pack-pipeline-at" => frame_sizes[..128].iter().sum(),
             _ => frame_sizes.iter().sum(),
         };
+        if pipeline {
+            let requests = match case {
+                "pack-pipeline-full" => 10,
+                "pack-pipeline-above" => 9,
+                _ => 8,
+            };
+            assert_eq!(stats.chunk_range_requests, requests, "{case}");
+        }
         // Above the gap allowance the planner splits the first range.
         // The following, larger window can still span the single tail frame.
         let allowance = if gap > 2 { frame_sizes[12] } else { 0 };
@@ -349,6 +395,7 @@ async fn run_case(case: &str, capacity: usize, cycles: usize, budget: usize) -> 
     }
     drop(inputs);
     crate::flush_repository_leases().await.unwrap();
+    assert_eq!(available(), initial_permits, "{case} leaked permits");
     assert!(
         owner.upgrade().is_none(),
         "reader retained packed source after release"

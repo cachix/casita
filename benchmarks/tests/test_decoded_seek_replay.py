@@ -52,9 +52,22 @@ class ReplayTests(unittest.TestCase):
             with self.assertRaises(BenchmarkError):
                 parse_gap({**gap, **change})
 
+        for case, requests in suite.PIPELINE_REQUESTS.items():
+            def parse_pipeline(value):
+                return suite.parse_sample('seek_replay_sample '+json.dumps(value)+'\n1 passed;', case, 0, 1)
+            total = 32 * 1024 * 1024
+            expected = total // 2 if requests == 8 else total
+            sample = {**row, 'case':case, 'chunk_range_requests':requests,
+                      'chunk_range_bytes':expected, 'compressed_frame_bytes':total}
+            self.assertEqual(parse_pipeline(sample), sample)
+            for change in ({'chunk_range_requests':requests + 1}, {'chunk_range_bytes':total + 1},
+                           {'compressed_frame_bytes':0}):
+                with self.assertRaises(BenchmarkError):
+                    parse_pipeline({**sample, **change})
+
     def test_permanent_matrix_covers_byte_and_entry_limits(self):
-        self.assertTrue({'pack-random','pack-sequential','pack-resumed'} <= set(suite.CASES))
-        for limit in ('chunk','working','entries','shared','phase','phase-history','phase-demand','parked','pack-window','pack-gap'):
+        self.assertTrue({'pack-random','pack-sequential','pack-resumed','pack-pipeline-full'} <= set(suite.CASES))
+        for limit in ('chunk','working','entries','shared','phase','phase-history','phase-demand','parked','pack-window','pack-gap','pack-pipeline'):
             self.assertTrue({limit+'-'+side for side in ('below','at','above')} <= set(suite.CASES))
         args=all_suites.suite_arguments('decoded-seek-replay',suite.Path('/bin'),'smoke',1)
         self.assertIn('--probe-binary',args)
