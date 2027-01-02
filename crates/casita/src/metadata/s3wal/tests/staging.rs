@@ -1,3 +1,5 @@
+use super::*;
+
 // Measure admission alone. Setup, inspection and release use the same ledger.
 #[tokio::test]
 #[ignore = "benchmark run s3wal-staging"]

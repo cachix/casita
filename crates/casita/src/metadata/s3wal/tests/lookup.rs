@@ -1,4 +1,4 @@
-// Included in s3wal::tests to share the checkpoint fixtures.
+use super::*;
 
 #[tokio::test]
 async fn closure_failures_follow_fifo_order_even_when_shards_are_read_out_of_order() {

@@ -1,4 +1,4 @@
-// Included in s3wal::tests to share the isolated RustFS fixtures.
+use super::*;
 
 #[tokio::test]
 async fn remote_cancelled_commit_keeps_its_hold_until_publication_finishes() {

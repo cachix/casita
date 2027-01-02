@@ -187,6 +187,8 @@ mod path;
 #[cfg(feature = "native")]
 mod repository;
 #[cfg(feature = "native")]
+mod retry;
+#[cfg(feature = "native")]
 mod spill;
 
 #[cfg(feature = "native")]

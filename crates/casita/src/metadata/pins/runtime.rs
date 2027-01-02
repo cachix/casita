@@ -2,6 +2,7 @@
 //! requests run to completion even when their receiving caller is cancelled.
 
 use super::*;
+use crate::metadata::contention::REGISTRATION_RETRY_INTERVAL;
 use crate::metadata::{run_lease_task, spawn_lease_task};
 use futures::FutureExt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -305,7 +306,7 @@ impl DataPinLease {
             if let Some(lease) = Self::try_acquire(store.clone(), pin.clone()).await? {
                 return Ok(lease);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            REGISTRATION_RETRY_INTERVAL.wait().await;
         }
     }
 
@@ -317,7 +318,7 @@ impl DataPinLease {
             if let Some(lease) = Self::try_acquire_reader(store.clone(), pin.clone()).await? {
                 return Ok(lease);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            REGISTRATION_RETRY_INTERVAL.wait().await;
         }
     }
 
@@ -333,7 +334,7 @@ impl DataPinLease {
     /// of already protected identities avoid durable ledger round trips.
     pub async fn protect(&self, resources: BTreeSet<PinResource>) -> Result<(), MetadataError> {
         while !self.try_protect(resources.clone()).await? {
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            REGISTRATION_RETRY_INTERVAL.wait().await;
         }
         Ok(())
     }

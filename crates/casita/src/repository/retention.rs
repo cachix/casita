@@ -1,6 +1,7 @@
 //! Snapshot admission, durable pins, and retained reader lifetimes.
 
 use super::*;
+use crate::metadata::contention::REGISTRATION_RETRY_INTERVAL;
 
 impl<PS, SS> Repository<PS, SS>
 where
@@ -203,7 +204,7 @@ pub(super) async fn pin_metadata_snapshot_kind(
             }
             // GC may have retired this candidate while admission was pending.
             // Reload its head rather than waiting on an obsolete claimed path.
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            REGISTRATION_RETRY_INTERVAL.wait().await;
             continue;
         };
         if let Some(admitted) =
