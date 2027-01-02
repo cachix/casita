@@ -152,7 +152,7 @@ async fn parked_pump_allows_another_demand() {
         let before = packed.read_stats().chunk_range_bytes;
         // Stop after the first window. The second fills the channel and
         // the pump blocks delivering the first uncached window.
-        let mut frames = parked.frames(0);
+        let mut frames = parked.frames(0, false);
         for _ in 0..16 {
             let frame = frames.try_next().await.unwrap().unwrap();
             assert_eq!(frame.bytes, encoded[0]);

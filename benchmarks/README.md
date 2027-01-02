@@ -3729,6 +3729,37 @@ Phase-changing cases fill the cache with an initial chunk just below, at, or abo
 2 MiB, then measure repeated seeks through a disjoint working set. Cases also
 cover the 64-target miss-history limit, the demand-byte threshold, and doubled
 reads in a 65-chunk cyclic scan.
+
+The `pack-*` controls start with an empty compressed cache. Nine measure
+compressed range requests and bytes on a single pass through 32 distinct
+frames. Sixteen disjoint 4 KiB probes should fetch exactly the frames they
+touch. Compare a full scan with a scan starting one byte in to check how
+quickly the reader resumes coalescing. The three window cases end one byte
+before, exactly at, and one byte past the first 128 KiB window's last frame.
+The last case must fetch the next 256 KiB window. The probe checks actual
+frame lengths so the totals exclude unused capacity in each window.
+
+The three `pack-gap-*` cases change only the physical order of the frames.
+They place the last frame of an eight-frame window after one, two or three
+frames of the next window. These gaps fall below, at and above the 25%
+allowance for merging adjacent ranges. In the first two cases a resumed scan
+must read every compressed frame exactly once with the same request count as
+the ordered control. Above the allowance the first range splits and the
+next window may reread one frame. Compare `chunk_range_bytes` with
+`compressed_frame_bytes` to quantify the excess on these full scans.
+
+The four `pack-pipeline-*` cases use a single pack of roughly 32 MiB.
+After the initial frame, seven growing windows consume 1, 2, 4, 8, 16, 32
+and 64 frames. Reads ending one byte before or exactly at that boundary
+require eight requests. Reading one byte further fetches the first 16 MiB
+window in a ninth request. A full scan with one extra frame needs a tenth
+request. The probe checks the actual compressed sizes, exact bytes fetched
+and return of all request, buffer and decode permits after dropping the reader.
+
+```sh
+benchmark run decoded-seek-replay --profile smoke --repetitions 1 --output /tmp/decoded-seek-replay.json
+```
+
 Every returned byte, resident-cache bound and reader release is checked.
 The case is included in `benchmark all` and revision comparisons. Synthetic
 inputs are portable; `--input` accepts the hash-matched measured GNU awk binary.

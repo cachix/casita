@@ -2,8 +2,8 @@
 //! chunks on demand.
 //!
 //! Given the ordered `(digest, size)` chunk list of a blob, it lazily fetches
-//! each chunk from a [`ChunkSource`] as it is read (prefetching one chunk
-//! ahead), and supports seeking by re-opening the read stream at the chunk
+//! each chunk from a [`ChunkSource`] as it is read, normally prefetching one
+//! chunk ahead. Seeking re-opens the read stream at the chunk
 //! containing the target offset (skipping within that chunk).
 //!
 //! Chunks are fetched through [`ChunkSource`], not the public [`BlobStore`]
@@ -189,6 +189,12 @@ pub(crate) trait ChunkSource: Send + Sync + 'static {
     /// and `size`.
     async fn fetch_chunk(&self, digest: ChunkId, size: u64) -> io::Result<Bytes>;
 
+    /// Sources that manage their own read-ahead after a jump can supply a
+    /// fresh cursor. Only ask that cursor for chunks the caller has reached.
+    fn after_seek(&self, _index: usize) -> Option<Arc<dyn ChunkSource>> {
+        None
+    }
+
     /// Release prefetch state once the reader has dropped pending chunk fetches.
     async fn park(&self) {}
 }
@@ -213,6 +219,7 @@ pub(crate) struct ChunkedReader {
     verify: Option<Verify>,
     decoded: Arc<DecodedCache>,
     seeks: u8,
+    concurrency: usize,
 }
 
 #[async_trait]
@@ -237,6 +244,7 @@ impl BlobReader for ChunkedReader {
             self.total_len,
             self.pos,
             &self.decoded,
+            self.concurrency,
         );
         self.source.park().await;
     }
@@ -291,7 +299,7 @@ impl ChunkedReader {
             budget: CacheBudget::shared(),
             missed_seeks: Mutex::default(),
         });
-        let r = reader_from_offset(&source, &table, offset, 0, &decoded);
+        let r = reader_from_offset(&source, &table, offset, 0, &decoded, CHUNK_READAHEAD);
         Self {
             source,
             chunks: table,
@@ -299,6 +307,7 @@ impl ChunkedReader {
             r,
             decoded,
             seeks: 0,
+            concurrency: CHUNK_READAHEAD,
             pos: 0,
             verify: whole_blob.map(|expected| Verify {
                 hasher: blake3::Hasher::new(),
@@ -330,6 +339,7 @@ fn reader_from_offset(
     total_len: u64,
     offset: u64,
     decoded: &Arc<DecodedCache>,
+    concurrency: usize,
 ) -> Box<dyn AsyncRead + Send + Unpin> {
     if offset >= total_len {
         return Box::new(io::Cursor::new(Vec::<u8>::new()));
@@ -365,9 +375,7 @@ fn reader_from_offset(
             }
         });
 
-    Box::new(StreamReader::new(Box::pin(
-        stream.buffered(CHUNK_READAHEAD),
-    )))
+    Box::new(StreamReader::new(Box::pin(stream.buffered(concurrency))))
 }
 
 impl AsyncRead for ChunkedReader {
@@ -435,9 +443,16 @@ impl AsyncSeek for ChunkedReader {
         if this.seeks >= 2 {
             this.decoded.active.store(true, Ordering::Relaxed);
         }
-        if let Some(index) = chunk_index_for(&this.chunks, new_pos) {
+        let target = chunk_index_for(&this.chunks, new_pos);
+        if let Some(index) = target {
             let (_, size, digest) = this.chunks[index];
             this.decoded.observe_seek(digest, size);
+        }
+        // Drop the previous cursor even on a decoded cache hit or seek to EOF.
+        // A second speculative fetch here would look like sequential demand.
+        if let Some(source) = this.source.after_seek(target.unwrap_or(this.chunks.len())) {
+            this.source = source;
+            this.concurrency = 1;
         }
         this.pos = new_pos;
         this.r = reader_from_offset(
@@ -446,6 +461,7 @@ impl AsyncSeek for ChunkedReader {
             this.total_len,
             new_pos,
             &this.decoded,
+            this.concurrency,
         );
         Ok(())
     }

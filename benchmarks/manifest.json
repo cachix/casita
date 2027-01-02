@@ -1441,7 +1441,7 @@
     {
       "id": "decoded-seek-replay",
       "suite_id": "repository-e2e",
-      "title": "Measured launch ranges, parked sequential reads, changing working sets, and decoded-cache capacity boundaries",
+      "title": "Measured launch ranges, cold reads across reordered pack frames, recovery to 16 MiB read-ahead, parked sequential reads, changing working sets, and decoded-cache capacity boundaries",
       "kind": "module",
       "target": "benchmarks.suites.decoded_seek_replay",
       "profiles": [

@@ -19,11 +19,19 @@ PROBE = 'blob::pack::fetch::seek_replay::benchmark_seek_replay'
 CASES = ('launch','sequential','one-seek','two-seeks','chunk-below','chunk-at','chunk-above','working-below','working-at','working-above','entries-below','entries-at','entries-above','shared-below','shared-at','shared-above','phase-below','phase-at','phase-above','phase-history-below','phase-history-at','phase-history-above','entries-above-repeated','phase-demand-below','phase-demand-at','phase-demand-above')
 CAPACITIES = (0, 2*1024*1024)
 CASES += ('parked-below', 'parked-at', 'parked-above', 'parked-working')
+PACK_GAPS = {'pack-gap-below': 1, 'pack-gap-at': 2, 'pack-gap-above': 3}
+PIPELINE_REQUESTS = {'pack-pipeline-below': 8, 'pack-pipeline-at': 8,
+                     'pack-pipeline-above': 9, 'pack-pipeline-full': 10}
+PACK_CASES = ('pack-random', 'pack-sequential', 'pack-resumed',
+              'pack-window-below', 'pack-window-at', 'pack-window-above', *PACK_GAPS, *PIPELINE_REQUESTS)
+CASES += PACK_CASES
 FIXTURE = cli.ROOT/'benchmarks/fixtures/native-launch-ranges.json'
 
 
 def parse_sample(stdout, case, capacity, cycles):
-    rows = [json.loads(line.removeprefix('seek_replay_sample ')) for line in stdout.splitlines()
+    # With one available CPU libtest prints the test name on the sample line.
+    lines = (line.removeprefix(f'test {PROBE} ... ') for line in stdout.splitlines())
+    rows = [json.loads(line.removeprefix('seek_replay_sample ')) for line in lines
             if line.startswith('seek_replay_sample ')]
     if len(rows)!=1 or '1 passed;' not in stdout:
         raise common.BenchmarkError('replay probe did not execute exactly one passing case')
@@ -46,6 +54,29 @@ def parse_sample(stdout, case, capacity, cycles):
         raise common.BenchmarkError('invalid timing or exceeded cache bound')
     if case in ('parked-below', 'parked-at') and capacity == 2*1024*1024 and row['decode_calls'] != 2:
         raise common.BenchmarkError('parked sequential reads repeatedly decoded the same chunk')
+    if case in PACK_CASES:
+        if (row.get('compressed_cache_cold') is not True or cycles != 1
+                or not isinstance(row.get('chunk_range_bytes'), int)
+                or row['chunk_range_bytes'] <= 0 or row['chunk_range_requests'] <= 0):
+            raise common.BenchmarkError('missing cold pack reads')
+    if case in PIPELINE_REQUESTS:
+        frames = row.get('compressed_frame_bytes')
+        if (row['chunk_range_requests'] != PIPELINE_REQUESTS[case]
+                or not isinstance(frames, int) or frames <= 16 * 1024 * 1024):
+            raise common.BenchmarkError('invalid full-window recovery')
+        if case in ('pack-pipeline-below', 'pack-pipeline-at'):
+            if row['chunk_range_bytes'] >= frames:
+                raise common.BenchmarkError('premature full-window read')
+        elif row['chunk_range_bytes'] != frames:
+            raise common.BenchmarkError('missing or repeated full-window bytes')
+    if case in PACK_GAPS:
+        frames = row.get('compressed_frame_bytes')
+        if (row.get('pack_gap_frames') != PACK_GAPS[case]
+                or not isinstance(frames, int) or frames <= 0
+                or row['chunk_range_bytes'] < frames):
+            raise common.BenchmarkError('invalid reordered pack measurement')
+        if PACK_GAPS[case] <= 2 and row['chunk_range_bytes'] != frames:
+            raise common.BenchmarkError('overlapping reads within pack gap budget')
     if case.startswith('phase-'):
         warm={'phase-below':2097151,'phase-at':2097152,'phase-above':2097153}.get(case,2097152)
         if row.get('phase_warm_bytes') != warm or row.get('warm_cache_bytes') != (warm if warm <= capacity else 0):
@@ -86,7 +117,7 @@ def main(argv=None):
     binary=Path(binary).resolve()
     result={'schema_version':1,'result_schema':'casita.decoded-seek-replay.v1','complete':False,
             'configuration':{'profile':args.profile,'repetitions':args.repetitions,'cases':CASES,'capacities':CAPACITIES,
-                             'order':fixture['order'],'compressed_cache_bytes':8*1024*1024,'compressed_cache':'warmed before timing',
+                             'order':fixture['order'],'compressed_cache_bytes':8*1024*1024,'compressed_cache':'cold for pack cases, otherwise warmed before timing',
                              'decode_budget_bytes':64*1024*1024,'shared_decoded_cache_bytes':32*1024*1024},
             'input':input_receipt,'fixture':fixture,'artifacts':[{'path':str(binary),'sha256':hashlib.sha256(binary.read_bytes()).hexdigest()}],
             'source_sha256':{str(p.relative_to(cli.ROOT)):hashlib.sha256(p.read_bytes()).hexdigest()
@@ -105,7 +136,8 @@ def main(argv=None):
         random.Random(0xCA517A).shuffle(schedule)
         try:
             for repetition,case,capacity in schedule:
-                cycles={'phase-demand-below':7,'phase-demand-at':8,'phase-demand-above':9}.get(case) or (1 if case in ('sequential','one-seek','two-seeks') or case.startswith('parked-') else 3 if args.profile=='smoke' else 17)
+                single_pass = case in PACK_CASES or case in ('sequential','one-seek','two-seeks') or case.startswith('parked-')
+                cycles={'phase-demand-below':7,'phase-demand-at':8,'phase-demand-above':9}.get(case) or (1 if single_pass else 3 if args.profile=='smoke' else 17)
                 env={k:v for k,v in os.environ.items() if k!='CASITA_SEEK_INPUT'}
                 env.update(CASITA_SEEK_CASE=case,CASITA_SEEK_CAPACITY=str(capacity),CASITA_SEEK_CYCLES=str(cycles))
                 if args.input: env['CASITA_SEEK_INPUT']=str(args.input)
