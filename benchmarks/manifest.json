@@ -1680,7 +1680,7 @@
     {
       "id": "retained-readers",
       "suite_id": "repository-e2e",
-      "title": "Local repository reopen, first reader, process-owned sessions, durable holds, reader fanout and GC",
+      "title": "Local repository reopen, deferred catalog cleanup, first reader, process-owned sessions, durable holds, reader fanout and GC",
       "kind": "command",
       "target": [
         "cargo",
@@ -1691,8 +1691,8 @@
         "retained_readers"
       ],
       "reopen_publications": {
-        "smoke": [1, 4],
-        "standard": [1, 4, 225]
+        "smoke": [1, 4, 16],
+        "standard": [1, 4, 16, 225]
       },
       "profiles": [
         "experiment"
